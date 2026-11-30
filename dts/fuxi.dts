@@ -339,10 +339,6 @@
             reg = <0x0 0xb8000000 0x0 0x2b00000>;
         };
 
-        apple_pmgr_dummy@82000000 {
-            no-map;
-            reg = <0x0 0x82000000 0x0 0x10000>;
-        };
 
         // Source nodes with undetermined or zero extent:
         // xbl_dt_log_merged@81a00000
@@ -421,11 +417,11 @@
 };
 
 / {
-    apple_pmgr_stub@82000000 {
+    apple_pmgr_stub@f800000 {
         unixnu,adt-name = "pmgr";
         compatible = "pmgr1,bring-up";
         device_type = "pmgr";
-        reg = <0x0 0x82000000 0x0 0x10000>;
+        reg = <0x0 0x0f800000 0x0 0x10000>;
         status = "okay";
     };
 };
