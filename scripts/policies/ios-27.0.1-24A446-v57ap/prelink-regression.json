@@ -1,0 +1,67 @@
+{
+  "kernelcache_sha256": "349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3",
+  "description": "iPhone18,3 24A446 fuxi prelink ceilings per importer and original donor target, including the reviewed native monitor query.",
+  "source_report_sha256": "1ffc58d2ff54569552967d69b187840bdc251d5339b19322974b308860ced508",
+  "required_original_branches": [],
+  "missing": {
+    "com.apple.driver.AppleARMWatchdogTimer": {
+      "0xfffffe00070446b8": 1
+    }
+  },
+  "stubbed": {
+    "com.apple.driver.AppleARMPlatform": {
+      "0xfffffe000b2c66cc": 1
+    },
+    "com.apple.driver.AppleMobileFileIntegrity": {
+      "0xfffffe000b0b8118": 1,
+      "0xfffffe000b130598": 1,
+      "0xfffffe000b130ca4": 1,
+      "0xfffffe000b130e18": 1,
+      "0xfffffe000b131688": 1,
+      "0xfffffe000b1316d8": 1,
+      "0xfffffe000b131788": 1,
+      "0xfffffe000b1317cc": 1,
+      "0xfffffe000b13180c": 1,
+      "0xfffffe000b131838": 1,
+      "0xfffffe000b131880": 1,
+      "0xfffffe000b1318e4": 1,
+      "0xfffffe000b13200c": 1,
+      "0xfffffe000b13208c": 1,
+      "0xfffffe000b132098": 1,
+      "0xfffffe000b1320e4": 1,
+      "0xfffffe000b132138": 1,
+      "0xfffffe000b132220": 1,
+      "0xfffffe000b153d00": 1
+    },
+    "com.apple.driver.ApplePMGR": {
+      "0xfffffe000ad56f44": 1
+    },
+    "com.apple.filesystems.apfs": {
+      "0xfffffe000ade775c": 1
+    },
+    "com.apple.iokit.IOGPUFamily": {
+      "0xfffffe000ac914d8": 1
+    },
+    "com.apple.iokit.IOSurface": {
+      "0xfffffe000ac914d8": 1
+    },
+    "com.apple.kec.corecrypto": {
+      "0xfffffe000b4344e4": 1,
+      "0xfffffe000b43451c": 1
+    },
+    "com.apple.security.AppleImage4": {
+      "0xfffffe000b43664c": 1
+    },
+    "com.apple.security.Image4": {
+      "0xfffffe000b1329e8": 1,
+      "0xfffffe000b132a60": 1,
+      "0xfffffe000b132acc": 1,
+      "0xfffffe000b132aec": 1
+    },
+    "com.apple.security.sandbox": {
+      "0xfffffe000b131744": 1,
+      "0xfffffe000b131788": 1,
+      "0xfffffe000b13180c": 1
+    }
+  }
+}
