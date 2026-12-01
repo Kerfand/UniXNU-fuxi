@@ -413,13 +413,3 @@
     enable-method = "psci";
     capacity-dmips-mhz = <0x766>;
 };
-
-/ {
-    apple_pmgr_stub@f800000 {
-        unixnu,adt-name = "pmgr";
-        compatible = "pmgr1,bring-up";
-        device_type = "pmgr";
-        reg = <0x0 0x0f800000 0x0 0x10000>;
-        status = "okay";
-    };
-};

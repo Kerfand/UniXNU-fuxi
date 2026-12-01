@@ -57,6 +57,10 @@ patches = [
   "Resources/MuPatches/Timer.patch",
   "Resources/MuPatches/Usb-Bus.patch",
 ]
+darwinboot_patches = [
+  "patches/darwinboot/01-entry-poc-clean.patch",
+  "patches/darwinboot/02-video-text-console.patch",
+]
 packages = [
   "{uefi}/Platforms/Xiaomi",
   "{uefi}/Common/Mu",
@@ -110,3 +114,10 @@ owned_memory_size = 0x40000000
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0
+
+[adt.defaults.u32]
+# No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
+# kern.hv_vmm_present rather than panicking with "AMFI: No PMGR?", and keep CPU
+# sleep disabled while suspend is unimplemented.
+vmm-present = 1
+sleep-disabled = 1

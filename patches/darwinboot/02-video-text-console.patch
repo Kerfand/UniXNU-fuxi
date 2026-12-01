@@ -1,0 +1,16 @@
+diff --git a/DarwinBootPkg/Driver/BootVideo.h b/DarwinBootPkg/Driver/BootVideo.h
+index 2bbb634..557e17d 100644
+--- a/DarwinBootPkg/Driver/BootVideo.h
++++ b/DarwinBootPkg/Driver/BootVideo.h
+@@ -28,7 +28,10 @@ DarwinBootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6]
+       (Gop->Mode->FrameBufferSize < Bytes) ||
+       (Gop->Mode->FrameBufferBase > MAX_UINT64 - Gop->Mode->FrameBufferSize)) { return EFI_COMPROMISED_DATA; }
+   Video[0] = Gop->Mode->FrameBufferBase;
+-  Video[1] = 1;
++  // Pass v_display = 0 so XNU PE_create_console picks kPETextMode instead of
++  // kPEGraphicsMode (which otherwise leaves gc_graphics_boot=1 and suppresses
++  // framebuffer console output on ARM).
++  Video[1] = 0;
+   Video[2] = RowBytes;
+   Video[3] = Info->HorizontalResolution;
+   Video[4] = Info->VerticalResolution;
