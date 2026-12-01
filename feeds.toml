@@ -4,3 +4,13 @@ kind = "soc"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common"
 # Replace with a reviewed 40-character commit from the selected SoC repository.
 commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+
+# Fork of ShengUfs that selects the root GPT partition at runtime via the
+# vermeer-root-partition boot argument (defaulting to "userdata") and exports
+# native_ufs_root_diagnostics(). Keeps Android's userdata partition untouched
+# by targeting a dedicated "unixnu" partition.
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+git = "https://github.com/qusno1/ShengUfs.git"
+commit = "3475e76e3342ad6a5197347cebfb1f80e821534c"

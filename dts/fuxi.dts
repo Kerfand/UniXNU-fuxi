@@ -421,3 +421,8 @@
     capacity-dmips-mhz = <0x766>;
     unixnu,cluster-type = "P";
 };
+
+// Verified against Xiaomi 13 stock ABL DTB: ufshc@1d84000 (3 windows, stream 0x60 on apps-smmu@15000000)
+// and ufsphy@1d80000 match sm8550.dtsi.
+&ufs { status = "okay"; };
+&ufsphy { status = "okay"; };

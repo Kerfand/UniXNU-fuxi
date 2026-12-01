@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -21,11 +21,13 @@ archives = [
   "component:ArmCpu",
   "component:SoftwareAES",
   "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
 ]
 
 # The packaging script selects the defconfig of each OS profile from [package.defconfig].
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
-patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
 
 [device_tree]
 source = "device:dts/fuxi.dts"
@@ -91,7 +93,8 @@ volume = "FUXIESP"
 size_mib = 112
 loader = "firmware"
 title = "UniXNU"
-kernel_args = ["-v", "serial=3", "debug=0x14e", "use_contiguous_hint=0", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu"]
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
@@ -114,6 +117,11 @@ owned_memory_size = 0x40000000
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0
+
+[adt.chosen.bytes]
+# Bring-up boot-set identity (SHA-384 of "FuxiBringup.BootSet.v1\0") so launchd's
+# mount phase sees a stable /chosen/boot-manifest-hash instead of exiting 66.
+boot-manifest-hash = "452f2d9c6d0d5ea2a50e6fd9c7a415b6be5bb73d175c7ee07ddbe183ed4f238bb12a023930995e191bf605edcbc28210"
 
 [adt.defaults.u32]
 # No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
