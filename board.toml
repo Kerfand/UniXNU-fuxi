@@ -91,7 +91,7 @@ volume = "FUXIESP"
 size_mib = 112
 loader = "firmware"
 title = "UniXNU"
-kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1", "use_contiguous_hint=0"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "use_contiguous_hint=0", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1"]
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
