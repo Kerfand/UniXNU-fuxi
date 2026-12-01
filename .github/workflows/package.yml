@@ -1,10 +1,9 @@
 name: package
 
-# The example's copy of the packaging action (docs/porting/packaging.md). Replace the
-# firmware repository below with this board's; the device name appears in the artifact
-# paths. The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
+# Standard UniXNU packaging workflow (docs/porting/packaging.md).
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
 # baked into the images, so the run's artifacts belong to one device alone: download
-# them, then delete the run. Run it in a fork of the device repository.
+# them, then delete the run. Run it in a fork of this repository.
 
 on:
   workflow_dispatch:
@@ -12,8 +11,8 @@ on:
       os:
         description: "OS profile of the images"
         type: choice
-        options: ["17", "26", "27"]
-        default: "17"
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
 
 permissions:
   contents: read
@@ -33,18 +32,17 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: Mrioosts/UniXNU
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: REPLACE/uefi-example   # this board's firmware checkout
-          path: uefi-example
-          submodules: recursive   # the firmware volume builds from the checkout's submodules
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
       - name: tools
         run: |
           brew install dtc llvm lld cmake mtools blacktop/tap/ipsw
-          # Fail fast, naming the tool, before forty minutes of build.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
                    mformat mcopy ipsw; do
@@ -58,8 +56,8 @@ jobs:
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
-          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device in hex.' >&2
             exit 1
           fi
       - name: package
@@ -67,7 +65,7 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-example
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi
       - name: images
         uses: actions/upload-artifact@v4
         with:
@@ -75,7 +73,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: |
-            UniXNU/out/example/*/*/boot/boot.img
-            UniXNU/out/example/*/*/payload/payload.img
-            UniXNU/out/example/*/*/kernel/kernel.macho
-            UniXNU/out/example/*/*/package.manifest.json
+            UniXNU/out/fuxi/*/*/boot/boot.img
+            UniXNU/out/fuxi/*/*/payload/payload.img
+            UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            UniXNU/out/fuxi/*/*/package.manifest.json
