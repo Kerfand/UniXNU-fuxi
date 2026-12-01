@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: device
+          path: UniXNU-fuxi
           submodules: recursive
       - uses: actions/checkout@v4
         with:
@@ -66,7 +66,7 @@ jobs:
             exit 1
           fi
       - name: fetch and trust bundle
-        working-directory: device
+        working-directory: UniXNU-fuxi
         run: |
           python3 ../UniXNU/unixnu fetch -D . --os "${{ inputs.os }}" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
             || { tail -40 "$RUNNER_TEMP/fetch.txt"; exit 1; }
@@ -74,7 +74,7 @@ jobs:
           systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
           python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
       - name: root policies
-        working-directory: device
+        working-directory: UniXNU-fuxi
         run: |
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
@@ -86,7 +86,7 @@ jobs:
             --update-profile \
             "${extra[@]}"
       - name: package
-        working-directory: device
+        working-directory: UniXNU-fuxi
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -95,7 +95,7 @@ jobs:
             --trust-cache "$RUNNER_TEMP/apple-trust.bundle"
       - name: root image
         if: inputs.root_image
-        working-directory: device
+        working-directory: UniXNU-fuxi
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
