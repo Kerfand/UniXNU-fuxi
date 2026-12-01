@@ -36,13 +36,15 @@ extern "C" volatile uint32_t native_ufs_root_step;
 extern "C" const char *volatile native_ufs_root_failure;
 extern "C" int native_ufs_root_diagnostics(char *buffer, size_t capacity, const char *reason);
 
-extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
+// Strong (non-weak) definitions: on arm64e -fixup_chains static kernel links, a
+// non-hidden weak definition (N_WEAK_DEF) referenced via an authenticated pointer
+// causes ld to emit a DYLD_CHAINED_IMPORT entry, which XnuPrelink rejects.
+extern "C" void boot_progress_poll(void) {}
 
 // NativeRamBlock weak-imports ml_static_mfree_prepare (a macOS-27 kernel patch).
-// On arm64e static kernel links, taking the address of an unresolved weak_import
-// emits an authenticated-pointer reference that fails the link. Returning false
-// keeps NativeRamBlock's loader-memory release disabled cleanly on iOS 27.
-extern "C" __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
+// Returning false keeps loader-memory release disabled cleanly on iOS 27 while
+// resolving the authenticated pointer as a static rebase with zero chained imports.
+extern "C" bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
 {
 	(void)vaddr;
 	(void)size;
