@@ -92,6 +92,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi \
+            --edk2 ../uefi-fuxi/Mu_Basecore \
             --trust-cache "$RUNNER_TEMP/apple-trust.bundle"
       - name: root image
         if: inputs.root_image

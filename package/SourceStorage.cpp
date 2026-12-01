@@ -18,6 +18,7 @@
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
+#include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 
@@ -36,6 +37,17 @@ extern "C" const char *volatile native_ufs_root_failure;
 extern "C" int native_ufs_root_diagnostics(char *buffer, size_t capacity, const char *reason);
 
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
+
+// NativeRamBlock weak-imports ml_static_mfree_prepare (a macOS-27 kernel patch).
+// On arm64e static kernel links, taking the address of an unresolved weak_import
+// emits an authenticated-pointer reference that fails the link. Returning false
+// keeps NativeRamBlock's loader-memory release disabled cleanly on iOS 27.
+extern "C" __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
+{
+	(void)vaddr;
+	(void)size;
+	return false;
+}
 
 namespace {
 
