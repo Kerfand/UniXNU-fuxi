@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -4075,12 +4075,24 @@
+@@ -4075,12 +4075,22 @@
  void
  memorystatus_thread_wake()
  {
