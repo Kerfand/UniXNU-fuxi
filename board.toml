@@ -114,6 +114,14 @@ unixnu = "../UniXNU"
 unique_chip_id = "required"
 owned_memory_size = 0x40000000
 
+[userdata]
+# Dedicated 32 GiB "unixnu" GPT partition (sda33, 4096-byte LBAs) carved at the
+# tail of LUN 0 (124331008 sectors) on 512 GB Xiaomi 13 (fuxi), keeping Android's
+# userdata (sda32, 3110976..115942143) separate.
+first_lba = 115942144
+last_lba = 124331002
+lba_bytes = 4096
+
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0

@@ -17,6 +17,10 @@ on:
         description: "Also build the sparse unixnu partition root image (requires [userdata] bounds in board.toml)"
         type: boolean
         default: false
+      root_image_only:
+        description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,18 +50,26 @@ jobs:
           submodules: recursive
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools openssl@3 blacktop/tap/ipsw
-          ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw openssl; do
-            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
-          done
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
-          done
-          [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
-          [ "$ok" = 1 ]
+          if [ "${{ inputs.root_image_only }}" = "true" ]; then
+            brew install blacktop/tap/ipsw
+            for t in aea hdiutil ipsw; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+            done
+          else
+            brew install dtc llvm lld cmake mtools openssl@3 blacktop/tap/ipsw
+            ok=1
+            for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                     mformat mcopy ipsw openssl; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+            done
+            for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+            done
+            [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
+            [ "$ok" = 1 ]
+          fi
       - name: platform seed
+        if: ${{ !inputs.root_image_only }}
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
@@ -70,14 +82,16 @@ jobs:
         run: |
           python3 ../UniXNU/unixnu fetch -D . --os "${{ inputs.os }}" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
             || { tail -40 "$RUNNER_TEMP/fetch.txt"; exit 1; }
-          static=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . StaticTrustCache | tail -n 1)
-          systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
-          python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
+          if [ "${{ inputs.root_image_only }}" != "true" ]; then
+            static=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . StaticTrustCache | tail -n 1)
+            systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
+          fi
       - name: root policies
         working-directory: UniXNU-fuxi
         run: |
           extra=()
-          if [ "${{ inputs.root_image }}" = "true" ]; then
+          if [ "${{ inputs.root_image }}" = "true" ] || [ "${{ inputs.root_image_only }}" = "true" ]; then
             extra+=(--build-tables --keep-dmg)
           fi
           python3 scripts/prepare-fuxi-root-policies.py \
@@ -86,6 +100,7 @@ jobs:
             --update-profile \
             "${extra[@]}"
       - name: package
+        if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -95,10 +110,8 @@ jobs:
             --edk2 ../uefi-fuxi/Mu_Basecore \
             --trust-cache "$RUNNER_TEMP/apple-trust.bundle"
       - name: root image
-        if: inputs.root_image
+        if: ${{ inputs.root_image || inputs.root_image_only }}
         working-directory: UniXNU-fuxi
-        env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
           shopt -s nullglob
           objects=()
@@ -106,11 +119,14 @@ jobs:
             objects+=(--object "$(basename "$table")=$table")
           done
           [ ${#objects[@]} -gt 0 ] || { echo 'no root tables found'; exit 1; }
-          python3 ../UniXNU/unixnu userdata --os "${{ inputs.os }}" --uefi ../uefi-fuxi "${objects[@]}"
+          python3 ../UniXNU/unixnu build userdata -D . --os "${{ inputs.os }}" "${objects[@]}"
+          # Free decrypted DMGs before converting raw root image to Android sparse format.
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea
           image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
           python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
       - name: root image artifact
-        if: inputs.root_image
+        if: ${{ inputs.root_image || inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
           name: userdata-${{ inputs.os }}
@@ -132,6 +148,7 @@ jobs:
             UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
             UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
       - name: images
+        if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
           name: images-${{ inputs.os }}

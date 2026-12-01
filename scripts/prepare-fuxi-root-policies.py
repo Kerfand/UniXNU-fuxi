@@ -120,6 +120,9 @@ def build_verified_tables(windows, source, userdata_mod, policies_dir: Path, out
         if magic != b'VROOT01\x00' or version != 1 or header_bytes != 160 or block_bytes != BLOCK:
             raise SystemExit(f'{name}: unexpected policy header format')
         dmg = source.disk_image(component)
+        aea = dmg.with_suffix(dmg.suffix + '.aea')
+        if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+            aea.unlink()
         size = userdata_mod.image_size(dmg)
         if size != image_bytes:
             raise SystemExit(f'{name}: decrypted image is {size} bytes, signed header commits to {image_bytes}')
