@@ -1,25 +1,50 @@
 # 小米 13（`fuxi`）
 
-小米 13（`fuxi`，SM8550）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
+小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
 
 - **目标系统输入**：iPhone 17 标准版（`iPhone18,3` / `V57AP`），iOS 27.0.1（`24A446`，`arm64e`），XNU 编译基线 `12377.121.6`。
-- **当前状态**：早期 bring-up 阶段。已完成 UEFI 集成（`SimpleFbDxe` 1080×2400×32 + `UniXNU` + `DarwinBoot` + `FuxiPayloadRamDiskDxe`）与标准镜像打包流程，XNU 早期启动至 `IOFindBSDRoot`；PMGR / AMFI 匹配及存储、显示、触控、GPU、无线与音频等外设仍在适配中。完整记录见 [porting.toml](porting.toml)。
+- **当前状态（真机实测已跑通 iOS 27 完整早期用户态启动）**：
+  - ✅ **UEFI 与帧缓冲控制台**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存 + `Video[1]=0` 文本控制台）+ `FuxiPayloadRamDiskDxe`。
+  - ✅ **内核与 ARM64e 运行时**：8 核 SMP（SM8550 `Affinity1` MPIDR 掩码）、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region（`0x180000000..0x380000000`，适配超过 6 GiB 的 V57AP `dyld_shared_cache_arm64e`）、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID、以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定。
+  - ✅ **存储与三卷挂载**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 32 GiB `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验，挂载 `Rave24A446.V57OS` 根卷、联合挂载 `Rave24A446.V57SystemCryptex` 到 `/`（`dyld_flags |= 8` 跳过 `Libignition`），并通过 `NativeRamBlock` 挂载 512 MiB 纯内存稀疏可写 APFS `Data` 卷到 `/private/var`（零 UFS 写入）。
+  - ✅ **iOS 27 用户态引导**：`dyld_shared_cache_arm64e` 全局映射成功，`/sbin/launchd`（PID 1）完整跑通 `mount-phase-2`、`init-with-data-volume`、`fips`、`keybag`、`usermanagerd`、`xpcroleaccountd`、`auearlyboot`、`aidearlyboot`、`tzinit`、`sysstatuscheck`、`launchd_cache_loader`（AMFI TrustCache 校验通过并成功下发 cache），输出 `Early boot complete. Continuing system boot.` 并开始批量拉起 `xpcproxy` 等系统守护进程。
+  - 🚧 **后续阶段**：图形显示合成（`GopFramebuffer` / `IOMobileGraphicsFamily`）、GPU 加速（`Adreno740` / `AdrenoMetal`）、触摸屏、USB（`QcomDwc3`）、持久化 Data 分区、无线与音频。完整记录见 [porting.toml](porting.toml)。
 
 ---
 
-## 从零开始的完整步骤
+## 推荐构建方式：GitHub Actions（`macos-26` CI）
+
+由于 iOS 27 (`24A446`) 为全栈 `arm64e`（依赖 Apple Xcode Clang / `ld64` / `iPhoneOS SDK` 以及 macOS 原生 `aea` 与 `hdiutil`），推荐直接使用仓库内置的 [.github/workflows/package.yml](.github/workflows/package.yml) 在 `macos-26` 上构建：
+
+1. 在你的 fork 仓库 Settings → Secrets 中配置 `UNIXNU_UNIQUE_CHIP_ID`（8–16 位十六进制设备种子）。
+2. 打开 Actions → **package** → **Run workflow**：
+   - `os`：`ios-27.0.1-24A446-v57ap`
+   - 仅需构建启动镜像（`boot.img`、`payload.img`、`kernel.macho`、`fuxi-data.dbr`）：保持 `root_image=false`、`root_image_only=false`。
+   - 需要生成刷入独立 `unixnu` 分区的根文件系统稀疏镜像（`userdata-root-sparse.img`）：勾选 `root_image_only=true`（快速通道，仅构建根镜像）或 `root_image=true`。
+3. 下载产物并按需刷入/启动（纯内存启动 `boot.img` 不修改安卓 `boot`/`vendor_boot`/`super` 分区）：
+   ```powershell
+   # 仅首次需要：将根镜像刷入独立 32 GiB unixnu 分区（不影响 Android userdata）
+   fastboot flash unixnu userdata-root-sparse.img
+
+   # 每次测试：纯内存启动（重启即退出）
+   fastboot boot boot.img
+   ```
+
+---
+
+## 本机从零构建步骤
 
 ### 1. 准备主机工具
 
-- **Ubuntu 24.04 / WSL2**：
+- **macOS（推荐，支持完整 arm64e 内核 + APFS Data seed 构建）**：
+  ```bash
+  brew install dtc llvm lld cmake mtools openssl@3 blacktop/tap/ipsw
+  ```
+- **Ubuntu 24.04 / WSL2（支持配置校验、UEFI 固件构建、Payload 与 `boot.img` 打包）**：
   ```bash
   sudo apt update
   sudo apt install -y git python3 make build-essential uuid-dev \
     clang-18 lld-18 llvm-18 device-tree-compiler mtools
-  ```
-- **macOS**：
-  ```bash
-  brew install dtc llvm lld cmake mtools blacktop/tap/ipsw
   ```
 
 ### 2. 克隆三个仓库到同一目录
@@ -38,87 +63,61 @@ cd ~/unixnu/UniXNU
 ln -s ../../../UniXNU-fuxi/os-profiles/ios-27.0.1-24A446-v57ap profiles/os/ios-27.0.1-24A446-v57ap
 ```
 
-### 3. 解析配置与拉取依赖
+### 3. 解析配置与检查补丁序列
 
 ```bash
 cd ~/unixnu/UniXNU
 ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
 ./unixnu fetch -D ../UniXNU-fuxi
-./unixnu status --json -D ../UniXNU-fuxi
+../UniXNU-fuxi/scripts/package.sh --os ios-27.0.1-24A446-v57ap --check --no-deps
 ```
 
-也可通过设备仓自带脚本只检查配置与 75 个内核补丁顺序（不触发构建）：
+该检查会校验 `fuxi_defconfig` 与全部 82 个内核补丁的应用顺序（不触发编译）。
+
+### 4. 生成 Data Seed 与构建完整包（macOS）
 
 ```bash
-../UniXNU-fuxi/scripts/package.sh --check --no-deps
-```
+cd ~/unixnu/UniXNU-fuxi
 
-### 4. 获取或构建内核（`kernel.macho`）
+# 1. 拉取并打包 Apple StaticTrustCache + SystemTrustCache
+static=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . StaticTrustCache | tail -n 1)
+systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+python3 ../UniXNU/scripts/bundle-ipsw-trust.py /tmp/apple-trust.bundle "$static" "$systemos"
 
-`kernel.macho` 是 XNU 开源内核与 iPhone 17 (`24A446`) IPSW 原厂 kext 预链接后的产物，可通过以下任一方式获得：
+# 2. 生成 512 MiB 纯内存稀疏 APFS Data seed 并自动绑定其卷 UUID 到 configs/fuxi_defconfig
+python3 scripts/prepare-fuxi-data-seed.py \
+  --os ios-27.0.1-24A446-v57ap \
+  --output /tmp/fuxi-data.dbr \
+  --mib 512 \
+  --skip-setup \
+  --update-defconfig configs/fuxi_defconfig
 
-- **方式 A：直接本机构建**（macOS 需 Xcode 26.6；Linux 需先执行 `sudo scripts/linux/setup-toolchain.py` 安装交叉工具链）：
-  ```bash
-  cd ~/unixnu/UniXNU
-  ./unixnu ipsw fetch -D ../UniXNU-fuxi
-  ./unixnu build kernel -D ../UniXNU-fuxi
-  ```
-  构建成功后会自动生成在 `out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho`。
-- **方式 B：复用已构建好的 `kernel.macho`**（例如来自 GitHub Actions 工作流产物），在第 6 步通过 `--kernel /path/to/kernel.macho` 传入即可。
-
-### 5. 构建 UEFI 固件卷（`SILICIUM_UEFI.fd`）
-
-`uefi-fuxi/Mu_Basecore` 保持干净，所需补丁由 `board.toml` 的 `[firmware] patches` 自动应用并在构建后还原：
-
-```bash
-cd ~/unixnu/UniXNU
-# Linux 下指定 LLVM 18 工具链目录（macOS 可省略 CLANG_BIN）
-CLANG_BIN=/usr/lib/llvm-18/bin ./unixnu build firmware \
-  -D ../UniXNU-fuxi \
+# 3. 完整编译内核、预链接 kext、构建 UEFI、打包 payload.img 与 boot.img
+UNIXNU_UNIQUE_CHIP_ID=12345678 scripts/package.sh \
+  --os ios-27.0.1-24A446-v57ap \
   --uefi ../uefi-fuxi \
   --edk2 ../uefi-fuxi/Mu_Basecore \
-  --local-module refer:edk2=../uefi-fuxi/Mu_Basecore \
-  --target DEBUG
+  --trust-cache /tmp/apple-trust.bundle \
+  --data-ramdisk /tmp/fuxi-data.dbr
 ```
 
-产物位于 `../uefi-fuxi/Build/fuxiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd`。
+最终产物位于 `../UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/`：
+- `kernel/kernel.macho`
+- `payload/payload.img`
+- `boot/boot.img`（及校验清单 `package.manifest.json`）
 
-### 6. 构建 Payload 与打包启动镜像（`boot.img`）
+### 5. 临时上机启动（仅加载到 RAM）
 
-`--unique-chip-id` 是用于生成 `IOPlatformUUID` 的 8–16 位十六进制设备种子（不保存在仓库中）。早期 bring-up 阶段可任选一个非零十六进制值（例如 `12345678`）；进入持久化 Data 阶段后请为同一台设备固定保存该值。
-
-```bash
-cd ~/unixnu/UniXNU
-
-# 如果第 4 步已在本机产出 kernel.macho，可省略 --kernel 参数
-./unixnu build payload \
-  -D ../UniXNU-fuxi \
-  --kernel /path/to/kernel.macho \
-  --unique-chip-id 12345678
-
-# 原生打包并往返校验 Android v4 boot.img
-./unixnu bootimg \
-  -D ../UniXNU-fuxi \
-  --uefi ../uefi-fuxi \
-  --target DEBUG
-```
-
-最终产物：
-- `out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.img`
-- `out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot.img`（及校验清单 `boot.json`）
-
-### 7. 临时上机启动（仅加载到 RAM）
-
-手机解锁 Bootloader 并进入 Fastboot 模式后执行（不刷写任何分区，重启即回到原厂 Android）：
+手机解锁 Bootloader 并进入 Fastboot 模式后执行（不刷写内核分区）：
 
 ```bash
 fastboot boot out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot.img
 ```
 
-若在 WSL2 构建、Windows 侧执行 Fastboot，可在 Windows PowerShell 中直接启动 WSL 路径下的镜像：
+若在 WSL2 / Windows 侧执行 Fastboot，可在 Windows PowerShell 中直接启动：
 
 ```powershell
-fastboot.exe boot \\wsl$\Ubuntu-24.04\home\<用户名>\unixnu\UniXNU\out\fuxi\ios-27.0.1-24A446-v57ap\fuxi\boot\boot.img
+fastboot.exe boot "C:\path\to\ios-27.0.1-24A446-v57ap\fuxi\boot\boot.img"
 ```
 
 ---
