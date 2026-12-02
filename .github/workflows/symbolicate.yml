@@ -1,0 +1,143 @@
+name: symbolicate
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+
+permissions:
+  contents: read
+
+jobs:
+  symbolicate:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-fuxi
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+      - name: tools
+        run: |
+          brew install blacktop/tap/ipsw
+          for t in aea hdiutil ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+      - name: symbolicate SpringBoard stack
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, re, subprocess, sys, tempfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          unixnu = (root / '../UniXNU').resolve()
+          sys.path.insert(0, str(unixnu / 'scripts'))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+
+          cli = cli_parser().parse_args(['build', 'kernel', '--os', 'ios-27.0.1-24A446-v57ap', '-D', str(root)])
+          ctx = Context(cli)
+          src = Ipsw(ctx)
+          dmg = src.disk_image('Cryptex1,SystemOS')
+          aea = dmg.with_suffix(dmg.suffix + '.aea')
+          if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+              aea.unlink()
+
+          with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
+              mp = Path(td) / 'sysos'
+              mp.mkdir()
+              att = plistlib.loads(subprocess.check_output([
+                  'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
+                  '-mountpoint', str(mp), '-plist', str(dmg),
+              ]))
+              dev = next((e['dev-entry'] for e in att['system-entities'] if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))), att['system-entities'][0]['dev-entry'])
+              try:
+                  dsc = mp / 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
+                  if not dsc.is_file():
+                      cands = list(mp.rglob('dyld_shared_cache_arm64e'))
+                      if not cands:
+                          raise SystemExit(f'dyld_shared_cache_arm64e not found under {mp}')
+                      dsc = cands[0]
+                  print(f'DSC: {dsc}', flush=True)
+
+                  def run_ipsw(*args):
+                      p = subprocess.run(['ipsw', 'dyld', *args], text=True, capture_output=True)
+                      return p.stdout + p.stderr
+
+                  # Find unslid __pthread_kill and UIApplicationMain to lock exact 16 KiB-aligned ASLR slide
+                  pk_out = run_ipsw('symaddr', str(dsc), '__pthread_kill')
+                  print('__pthread_kill lookup:\n' + pk_out[:600], flush=True)
+                  m = re.search(r'(0x[0-9a-fA-F]+):\s+__pthread_kill\b', pk_out)
+                  if not m:
+                      m = re.search(r'(0x[0-9a-fA-F]+)', pk_out)
+                  if not m:
+                      raise SystemExit('Could not locate __pthread_kill in DSC')
+                  u_pk = int(m.group(1), 16)
+
+                  obs_pc = 0x2566231fc
+                  obs_ui = 0x1a30341cc
+                  obs_gs = 0x249418f24
+                  base_slide = (obs_pc - u_pk) & ~0x3fff
+                  best_slide = base_slide
+                  for delta in (0, -0x4000, 0x4000, -0x8000, 0x8000):
+                      cand = base_slide + delta
+                      out_ui = run_ipsw('a2s', str(dsc), hex(obs_ui - cand))
+                      out_gs = run_ipsw('a2s', str(dsc), hex(obs_gs - cand))
+                      print(f'slide candidate {hex(cand)}: UI={out_ui.strip()} | GS={out_gs.strip()}', flush=True)
+                      if 'UIApplicationMain' in out_ui or 'GSEventRunModal' in out_gs:
+                          best_slide = cand
+                          break
+                  print(f'\n=== LOCKED SLIDE: {hex(best_slide)} ===\n', flush=True)
+
+                  frames = [
+                      ('pc',  0x2566231fc),
+                      ('lr',  0x19ec6145c),
+                      ('#0',  0x1a6699944),
+                      ('#1',  0x2dfd3cd9c),
+                      ('#2',  0x2dfd41fec),
+                      ('#3',  0x19eb553c4),
+                      ('#4',  0x2dfd4cc5c),
+                      ('#5',  0x2dfd4e8bc),
+                      ('#6',  0x2dfd3af74),
+                      ('#7',  0x19eb304e8),
+                      ('#8',  0x19ee2e2dc),
+                      ('#9',  0x1a2c8f09c),
+                      ('#10', 0x1a2be6164),
+                      ('#11', 0x1a2b29dbc),
+                      ('#12', 0x1a2b29eb8),
+                      ('#18', 0x1a2b27508),
+                      ('#19', 0x1a2b247c0),
+                      ('#20', 0x1a2b25018),
+                      ('#21', 0x1a311bc30),
+                      ('#22', 0x19ed9c9f4),
+                      ('#23', 0x19ed55d40),
+                      ('#24', 0x19ed55374),
+                      ('#25', 0x19ed567f4),
+                      ('#26', 0x249418f24),
+                      ('#27', 0x1a30341cc),
+                      ('#28', 0x2433b53b0),
+                      ('#29', 0x19eba75b8),
+                  ]
+                  for label, addr in frames:
+                      unslid = addr - best_slide
+                      res = run_ipsw('a2s', str(dsc), hex(unslid)).strip().replace('\n', ' | ')
+                      print(f'{label:3s} obs={hex(addr)} unslid={hex(unslid)} -> {res}', flush=True)
+
+                  print('\n=== DISASSEMBLY OF FRAMES #1, #2, #4, #5, #6 ===\n', flush=True)
+                  for label, addr in frames[3:10]:
+                      if label in ('#1', '#2', '#4', '#5', '#6'):
+                          unslid = addr - best_slide
+                          print(f'--- {label} {hex(unslid)} ---', flush=True)
+                          print(run_ipsw('disass', str(dsc), '--vaddr', hex(unslid), '--demangle')[:4000], flush=True)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', dev], capture_output=True)
+          PY
