@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect CASecureIndicatorLayer
+      - name: locate CASecureIndicatorLayer file offset and init block
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
-          import plistlib, re, subprocess, sys, tempfile
+          import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -49,7 +49,7 @@ jobs:
           if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
               aea.unlink()
 
-          with tempfile.TemporaryDirectory(prefix='fuxi-qc-') as td:
+          with tempfile.TemporaryDirectory(prefix='fuxi-off-') as td:
               td = Path(td)
               mp = td / 'sysos'
               mp.mkdir()
@@ -59,41 +59,65 @@ jobs:
               ]))
               dev = next((e['dev-entry'] for e in att['system-entities'] if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))), att['system-entities'][0]['dev-entry'])
               try:
-                  dsc = mp / 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
-                  if not dsc.is_file():
-                      dsc = next(mp.rglob('dyld_shared_cache_arm64e'))
+                  dsc_dir = mp / 'System/Library/Caches/com.apple.dyld'
+                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
+                      dsc_dir = next(mp.rglob('dyld_shared_cache_arm64e')).parent
+
+                  target_va = 0x18456f058
+                  expected_insn = bytes.fromhex('21020054') # b.ne +0x44 (0x54000221)
+
+                  # Check mapping tables of every subcache file to map target_va -> (filename, file_offset)
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if f.suffix == '.symbols':
+                          continue
+                      with open(f, 'rb') as fp:
+                          hdr = fp.read(64)
+                          if not hdr.startswith(b'dyld_v1'):
+                              continue
+                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(mapping_off)
+                          for _ in range(mapping_cnt):
+                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
+                              if addr <= target_va < addr + size:
+                                  foff = file_off + (target_va - addr)
+                                  fp.seek(foff - 8)
+                                  around = fp.read(20)
+                                  match = around[8:12] == expected_insn
+                                  print(f'HIT: file={f.name} file_offset={hex(foff)} bytes@+0={around[8:12].hex()} match={match} around={around.hex()}', flush=True)
+                                  print(f'FIXUP_ENTRY: {f.name},{foff:x},21020054,11000014', flush=True)
+
+                  # Also inspect block at 0x1e9009318 (what initializes [0x1e3fd9278])
+                  block_va = 0x1e9009318
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if f.suffix == '.symbols':
+                          continue
+                      with open(f, 'rb') as fp:
+                          hdr = fp.read(64)
+                          if not hdr.startswith(b'dyld_v1'):
+                              continue
+                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(mapping_off)
+                          for _ in range(mapping_cnt):
+                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
+                              if addr <= block_va < addr + size:
+                                  foff = file_off + (block_va - addr)
+                                  fp.seek(foff)
+                                  blk = fp.read(32)
+                                  isa, flags, res, invoke = struct.unpack('<QIIQ', blk[:24])
+                                  invoke_va = invoke & 0x0000000fffffffff
+                                  print(f'BLOCK @ {hex(block_va)} in {f.name}: raw_invoke={hex(invoke)} stripped={hex(invoke_va)}', flush=True)
+
+                  # Extract QuartzCore and disassemble the block invoke + indicator_id_from_name
                   out_dir = td / 'extracted'
                   out_dir.mkdir()
-                  # Extract ONLY QuartzCore (fast, ~2 seconds)
-                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc), 'QuartzCore', '--output', str(out_dir)], check=True)
+                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc_dir / 'dyld_shared_cache_arm64e'), 'QuartzCore', '--output', str(out_dir)], check=True)
                   qc = next(out_dir.rglob('QuartzCore'))
-                  print(f'Extracted: {qc}', flush=True)
-
-                  # Disassemble -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] around 0x18456ef54..0x18456f200
-                  print('\n=== otool -tV around 0x18456ef00..0x18456f200 ===\n', flush=True)
-                  p = subprocess.run(['xcrun', 'objdump', '--disassemble', '--start-address=0x18456ef00', '--stop-address=0x18456f250', str(qc)], text=True, capture_output=True)
-                  print(p.stdout[:12000], flush=True)
-                  if p.stderr:
-                      print('stderr:', p.stderr[:1000], flush=True)
-
-                  # Also dump all CASecureIndicatorLayer strings & symbols in QuartzCore
-                  print('\n=== QuartzCore strings matching SecureIndicator / indicator / privacy / SIL / exclave ===\n', flush=True)
-                  s = subprocess.run(['strings', '-t', 'x', str(qc)], text=True, capture_output=True).stdout
-                  for line in s.splitlines():
-                      low = line.lower()
-                      if any(k in low for k in ('secureindicator', 'privacyindicator', 'indicator', 'exclave', 'sil')):
-                          print(line)
-
-                  # Also check SpringBoard strings / methods referencing CASecureIndicatorLayer
-                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc), 'SpringBoard', '--output', str(out_dir)], check=False)
-                  sb_list = list(out_dir.rglob('SpringBoard'))
-                  if sb_list:
-                      sb = sb_list[0]
-                      print('\n=== SpringBoard strings matching SecureIndicator / RecordingIndicator / SIL ===\n', flush=True)
-                      s2 = subprocess.run(['strings', str(sb)], text=True, capture_output=True).stdout
-                      hits = [l for l in s2.splitlines() if any(k in l.lower() for k in ('secureindicator', 'recordingindicator', 'sil', 'privacyindicator', 'indicatorlayer'))]
-                      for l in hits[:80]:
-                          print(l)
+                  nm = subprocess.run(['xcrun', 'nm', '-n', str(qc)], text=True, capture_output=True).stdout
+                  for line in nm.splitlines():
+                      if any(k in line for k in ('indicator_id_from_name', 'CASecureIndicatorLayer', 'secure_indicator', 'privacy_indicator')):
+                          print('SYM:', line)
+                  p = subprocess.run(['xcrun', 'objdump', '--disassemble', '--start-address=0x18456fe48', '--stop-address=0x184570050', str(qc)], text=True, capture_output=True)
+                  print('\n=== indicator_id_from_name ===\n' + p.stdout[:6000], flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', dev], capture_output=True)
           PY
