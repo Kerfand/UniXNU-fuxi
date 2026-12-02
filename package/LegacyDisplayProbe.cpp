@@ -32,6 +32,7 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" volatile uint32_t native_keyevents_stage, native_aks_opens, native_aks_calls;
 extern "C" volatile int native_keyevents_status;
 extern "C" volatile int sheng_watchdog_policy_status;
+extern "C" boolean_t disableConsoleOutput;
 extern "C" void proc_name(int pid, char *buf, int size);
 
 static IOService *pendingLegacyDisplay;
@@ -478,6 +479,7 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
         IOSleep(round == 0 ? 45000 : 30000);
         if (native_legacy_transfer_calls > 0) break;
         if (round == 0) {
+            disableConsoleOutput = FALSE;
             PE_initialize_console(nullptr, kPETextMode);
         }
         PE_Video v = {};

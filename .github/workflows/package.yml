@@ -112,7 +112,7 @@ jobs:
             --os "${{ inputs.os }}" \
             --output "$data_dir/fuxi-data.dbr" \
             --report "$data_dir/fuxi-data.json" \
-            --mib 512 \
+            --mib 2048 \
             --skip-setup \
             --update-defconfig configs/fuxi_defconfig \
             "${extra[@]}"
