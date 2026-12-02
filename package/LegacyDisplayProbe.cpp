@@ -29,6 +29,10 @@ extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
 extern "C" void native_keystore_probe(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
+extern "C" volatile uint32_t native_keyevents_stage, native_aks_opens, native_aks_calls;
+extern "C" volatile int native_keyevents_status;
+extern "C" volatile int sheng_watchdog_policy_status;
+extern "C" void proc_name(int pid, char *buf, int size);
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -469,7 +473,62 @@ void native_legacy_display_probe(void) {
     native_legacy_display_checkpoint();
 }
 
+static void fuxiDisplayDiagThread(void *, wait_result_t) {
+    for (unsigned round = 0; round < 2; ++round) {
+        IOSleep(round == 0 ? 45000 : 30000);
+        if (native_legacy_transfer_calls > 0) break;
+        if (round == 0) {
+            PE_initialize_console(nullptr, kPETextMode);
+        }
+        PE_Video v = {};
+        int vrc = PE_current_console(&v);
+        printf("\n=== fuxi-display-diag (round %u, xfer=0) ===\n", round + 1);
+        printf("display: stage=%u meta=%d init=%u surf=%d/%u dt=%u probe=%u start=%u scale=%d\n",
+               native_legacy_stage, native_legacy_meta_status, native_legacy_init_result,
+               native_legacy_surface_status, native_legacy_surface_found, native_legacy_dt_attached,
+               native_legacy_probe_match, native_legacy_start_result, native_legacy_unit_scale_status);
+        printf("video: rc=%d base=%llx disp=%lu row=%lu %lux%lu depth=%lu gop=%llx/%llu (%ux%u)\n",
+               vrc, (unsigned long long)v.v_baseAddr, (unsigned long)v.v_display, (unsigned long)v.v_rowBytes,
+               (unsigned long)v.v_width, (unsigned long)v.v_height, (unsigned long)v.v_depth,
+               (unsigned long long)native_legacy_gop_physical, (unsigned long long)native_legacy_gop_bytes,
+               native_legacy_gop_width, native_legacy_gop_height);
+        printf("pm: stage=%u status=0x%x calls=%u | client: calls=%u pid=%d status=0x%x class=%s\n",
+               native_legacy_pm_stage, (unsigned)native_legacy_pm_status, native_legacy_pm_calls,
+               native_legacy_client_calls, native_legacy_client_pid, (unsigned)native_legacy_client_status,
+               native_legacy_client_class);
+        printf("swap: acc=%u rej=%u reason=%u xfer=%u(0x%x) retire=%u\n",
+               native_legacy_swap_accepted_count, native_legacy_swap_rejected_count,
+               native_legacy_rej_reason, native_legacy_transfer_calls,
+               (unsigned)native_legacy_transfer_status, native_legacy_retirement_calls);
+        if (native_legacy_swap_rejected_count) {
+            printf("rej-surf: %llux%llu fmt=0x%llx pl=%llu stride=%llu alloc=%llu len=%llu cls=%s\n",
+                   (unsigned long long)native_legacy_rej_surface[0], (unsigned long long)native_legacy_rej_surface[1],
+                   (unsigned long long)native_legacy_rej_surface[2], (unsigned long long)native_legacy_rej_surface[3],
+                   (unsigned long long)native_legacy_rej_surface[4], (unsigned long long)native_legacy_rej_surface[5],
+                   (unsigned long long)native_legacy_rej_surface[6], native_legacy_rej_class);
+        }
+        printf("aks: stage=%u status=0x%x opens=%u calls=%u | watchdog_policy=%d\n",
+               native_keyevents_stage, (unsigned)native_keyevents_status,
+               native_aks_opens, native_aks_calls, sheng_watchdog_policy_status);
+        printf("procs:");
+        unsigned pcount = 0;
+        for (int pid = 1; pid <= 300; ++pid) {
+            char name[32] = {};
+            proc_name(pid, name, (int)sizeof(name));
+            if (!name[0]) continue;
+            ++pcount;
+            if (pcount <= 60) printf(" %d:%s", pid, name);
+        }
+        printf(" (total=%u)\n", pcount);
+    }
+    thread_terminate(current_thread());
+}
+
 void native_legacy_display_late_probe(void) {
+    {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    }
     native_keystore_probe();
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }

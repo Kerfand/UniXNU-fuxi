@@ -6,3 +6,4 @@ fuxi-jetsam-thread-wake-guard.patch
 fuxi-shared-region-size.patch
 fuxi-ios27-bringup.patch
 fuxi-dyld-pager-source-release.patch
+fuxi-watchdog-policy.patch
