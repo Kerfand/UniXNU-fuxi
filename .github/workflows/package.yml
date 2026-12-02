@@ -99,6 +99,23 @@ jobs:
             --raw-dir "$RUNNER_TEMP/fuxi-raw" \
             --update-profile \
             "${extra[@]}"
+      - name: data seed
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os "${{ inputs.os }}" \
+            --output "$data_dir/fuxi-data.dbr" \
+            --report "$data_dir/fuxi-data.json" \
+            --mib 512 \
+            --skip-setup \
+            --update-defconfig configs/fuxi_defconfig \
+            "${extra[@]}"
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -108,7 +125,8 @@ jobs:
         run: |
           scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi \
             --edk2 ../uefi-fuxi/Mu_Basecore \
-            --trust-cache "$RUNNER_TEMP/apple-trust.bundle"
+            --trust-cache "$RUNNER_TEMP/apple-trust.bundle" \
+            --data-ramdisk "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr"
       - name: root image
         if: ${{ inputs.root_image || inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -162,5 +180,7 @@ jobs:
             UniXNU/out/fuxi/*/*/kernel/kernel.map.json
             UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
             UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.dbr
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.json
             UniXNU/out/fuxi/*/*/fuxi-root/policies/**
             UniXNU/out/fuxi/*/*/package.manifest.json
