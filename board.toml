@@ -93,7 +93,7 @@ volume = "FUXIESP"
 size_mib = 128
 loader = "firmware"
 title = "UniXNU"
-kernel_args = ["-v", "serial=3", "debug=0x14e", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "-apfs_shared_datavolume", "no-lc=1"]
+kernel_args = ["-v", "debug=0x14e", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "-apfs_shared_datavolume", "no-lc=1"]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
 [package]

@@ -3,3 +3,4 @@ armcpu-platform-sleep-hook.patch
 prelinked-corecrypto-start.patch
 fuxi-source-storage.patch
 fuxi-jetsam-thread-wake-guard.patch
+fuxi-shared-region-size.patch
