@@ -15,7 +15,7 @@ permissions:
 jobs:
   symbolicate:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,14 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-          for t in aea hdiutil ipsw; do
-            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
-          done
-      - name: symbolicate SpringBoard stack
+      - name: inspect CASecureIndicatorLayer
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
-          import os, plistlib, re, subprocess, sys, tempfile
+          import plistlib, re, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -52,8 +49,9 @@ jobs:
           if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
               aea.unlink()
 
-          with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
-              mp = Path(td) / 'sysos'
+          with tempfile.TemporaryDirectory(prefix='fuxi-qc-') as td:
+              td = Path(td)
+              mp = td / 'sysos'
               mp.mkdir()
               att = plistlib.loads(subprocess.check_output([
                   'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
@@ -63,97 +61,39 @@ jobs:
               try:
                   dsc = mp / 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
                   if not dsc.is_file():
-                      cands = list(mp.rglob('dyld_shared_cache_arm64e'))
-                      if not cands:
-                          raise SystemExit(f'dyld_shared_cache_arm64e not found under {mp}')
-                      dsc = cands[0]
-                  print(f'DSC: {dsc}', flush=True)
+                      dsc = next(mp.rglob('dyld_shared_cache_arm64e'))
+                  out_dir = td / 'extracted'
+                  out_dir.mkdir()
+                  # Extract ONLY QuartzCore (fast, ~2 seconds)
+                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc), 'QuartzCore', '--output', str(out_dir)], check=True)
+                  qc = next(out_dir.rglob('QuartzCore'))
+                  print(f'Extracted: {qc}', flush=True)
 
-                  def run_ipsw(*args):
-                      p = subprocess.run(['ipsw', 'dyld', *args], text=True, capture_output=True)
-                      return p.stdout + p.stderr
+                  # Disassemble -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] around 0x18456ef54..0x18456f200
+                  print('\n=== otool -tV around 0x18456ef00..0x18456f200 ===\n', flush=True)
+                  p = subprocess.run(['xcrun', 'objdump', '--disassemble', '--start-address=0x18456ef00', '--stop-address=0x18456f250', str(qc)], text=True, capture_output=True)
+                  print(p.stdout[:12000], flush=True)
+                  if p.stderr:
+                      print('stderr:', p.stderr[:1000], flush=True)
 
-                  # Find unslid Mach-O symbol (leading underscore: ___pthread_kill / _UIApplicationMain / _GSEventRunModal)
-                  obs_pc = 0x2566231fc
-                  obs_ui = 0x1a30341cc
-                  obs_gs = 0x249418f24
-                  obs_ab = 0x1a6699944
+                  # Also dump all CASecureIndicatorLayer strings & symbols in QuartzCore
+                  print('\n=== QuartzCore strings matching SecureIndicator / indicator / privacy / SIL / exclave ===\n', flush=True)
+                  s = subprocess.run(['strings', '-t', 'x', str(qc)], text=True, capture_output=True).stdout
+                  for line in s.splitlines():
+                      low = line.lower()
+                      if any(k in low for k in ('secureindicator', 'privacyindicator', 'indicator', 'exclave', 'sil')):
+                          print(line)
 
-                  anchors = [
-                      ('___pthread_kill', obs_pc),
-                      ('_pthread_kill', 0x19ec6145c),
-                      ('_UIApplicationMain', obs_ui),
-                      ('_GSEventRunModal', obs_gs),
-                      ('_abort', obs_ab),
-                      ('_CFRunLoopRunSpecific', 0x19ed567f4),
-                  ]
-                  base_slide = None
-                  for sym, obs in anchors:
-                      out = run_ipsw('symaddr', str(dsc), sym)
-                      print(f'symaddr {sym}: {out.strip()[:300]}', flush=True)
-                      m = re.search(r'(0x[0-9a-fA-F]+)', out)
-                      if m:
-                          u = int(m.group(1), 16)
-                          cand = (obs - u) & ~0x3fff
-                          print(f'  -> unslid={hex(u)}, cand_slide={hex(cand)}', flush=True)
-                          if base_slide is None:
-                              base_slide = cand
-                  if base_slide is None:
-                      print('symaddr help:\n' + run_ipsw('symaddr', '--help'), flush=True)
-                      print('info -l sample:\n' + run_ipsw('info', '-l', str(dsc))[:2000], flush=True)
-                      raise SystemExit('Could not locate any anchor symbol in DSC')
-
-                  best_slide = base_slide
-                  for delta in (0, -0x4000, 0x4000, -0x8000, 0x8000, -0xc000, 0xc000):
-                      cand = base_slide + delta
-                      out_ui = run_ipsw('a2s', str(dsc), hex(obs_ui - cand))
-                      out_gs = run_ipsw('a2s', str(dsc), hex(obs_gs - cand))
-                      print(f'slide candidate {hex(cand)}: UI={out_ui.strip()} | GS={out_gs.strip()}', flush=True)
-                      if 'UIApplicationMain' in out_ui or 'GSEventRunModal' in out_gs:
-                          best_slide = cand
-                          break
-                  print(f'\n=== LOCKED SLIDE: {hex(best_slide)} ===\n', flush=True)
-
-                  frames = [
-                      ('pc',  0x2566231fc),
-                      ('lr',  0x19ec6145c),
-                      ('#0',  0x1a6699944),
-                      ('#1',  0x2dfd3cd9c),
-                      ('#2',  0x2dfd41fec),
-                      ('#3',  0x19eb553c4),
-                      ('#4',  0x2dfd4cc5c),
-                      ('#5',  0x2dfd4e8bc),
-                      ('#6',  0x2dfd3af74),
-                      ('#7',  0x19eb304e8),
-                      ('#8',  0x19ee2e2dc),
-                      ('#9',  0x1a2c8f09c),
-                      ('#10', 0x1a2be6164),
-                      ('#11', 0x1a2b29dbc),
-                      ('#12', 0x1a2b29eb8),
-                      ('#18', 0x1a2b27508),
-                      ('#19', 0x1a2b247c0),
-                      ('#20', 0x1a2b25018),
-                      ('#21', 0x1a311bc30),
-                      ('#22', 0x19ed9c9f4),
-                      ('#23', 0x19ed55d40),
-                      ('#24', 0x19ed55374),
-                      ('#25', 0x19ed567f4),
-                      ('#26', 0x249418f24),
-                      ('#27', 0x1a30341cc),
-                      ('#28', 0x2433b53b0),
-                      ('#29', 0x19eba75b8),
-                  ]
-                  for label, addr in frames:
-                      unslid = addr - best_slide
-                      res = run_ipsw('a2s', str(dsc), hex(unslid)).strip().replace('\n', ' | ')
-                      print(f'{label:3s} obs={hex(addr)} unslid={hex(unslid)} -> {res}', flush=True)
-
-                  print('\n=== DISASSEMBLY OF FRAMES #1, #2, #4, #5, #6 ===\n', flush=True)
-                  for label, addr in frames[3:10]:
-                      if label in ('#1', '#2', '#4', '#5', '#6'):
-                          unslid = addr - best_slide
-                          print(f'--- {label} {hex(unslid)} ---', flush=True)
-                          print(run_ipsw('disass', str(dsc), '--vaddr', hex(unslid), '--demangle')[:4000], flush=True)
+                  # Also check SpringBoard strings / methods referencing CASecureIndicatorLayer
+                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc), 'SpringBoard', '--output', str(out_dir)], check=False)
+                  sb_list = list(out_dir.rglob('SpringBoard'))
+                  if sb_list:
+                      sb = sb_list[0]
+                      print('\n=== SpringBoard strings matching SecureIndicator / RecordingIndicator / SIL ===\n', flush=True)
+                      s2 = subprocess.run(['strings', str(sb)], text=True, capture_output=True).stdout
+                      hits = [l for l in s2.splitlines() if any(k in l.lower() for k in ('secureindicator', 'recordingindicator', 'sil', 'privacyindicator', 'indicatorlayer'))]
+                      for l in hits[:80]:
+                          print(l)
               finally:
                   subprocess.run(['hdiutil', 'detach', dev], capture_output=True)
           PY
