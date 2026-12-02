@@ -94,11 +94,22 @@ volume = "FUXIESP"
 size_mib = 128
 loader = "firmware"
 title = "UniXNU"
+panic_screen = true
+text_fixups = [
+  # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
+  # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
+  # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
+  # validation instead of raising CASecureIndicatorLayerInvalidName.
+  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+]
 kernel_args = [
   "debug=0x14e",
   "use_contiguous_hint=0",
   "kt_fixed_zones=120",
   "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "validation_disables=0x11040",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
@@ -121,7 +132,6 @@ kernel_args = [
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
   "vsync=60",
-  "vsync-fixed=1",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",

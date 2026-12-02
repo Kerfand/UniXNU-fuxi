@@ -140,7 +140,8 @@ def main() -> None:
                         LockdownActivationIndicatesCloudConfigurationAvailable=False))
                     merge(data_mount, 'mobile', 'com.apple.springboard', dict(
                         BKNoWatchdogs=True, FBLaunchWatchdogExceptions={'com.apple.purplebuddy': 100.0},
-                        MCForceShowCloudConfigurationUI=False))
+                        MCForceShowCloudConfigurationUI=False,
+                        SBDisableAutoDim=True, SBDontDimOrLockOnAC=True, SBDisableIdleSleep=True))
                     merge(data_mount, 'mobile', 'com.apple.migration', dict(
                         LastSystemVersion=build,
                         DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=build)))
