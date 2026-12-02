@@ -344,12 +344,11 @@ extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {{return 0;}}
-// Strong stubs for optional GPU/DPU/trace weak imports referenced by NativeLegacyDisplay.cpp so
+// Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp so
 // the arm64e chained-fixup kernel link emits zero unresolved weak-import entries.
+// (native_ufs_dpu_map and native_ufs_dpu_state are already defined by NativeUfs.late.o.)
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {{return false;}}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {{return false;}}
-extern "C" uint32_t native_ufs_dpu_map(unsigned,const uint64_t *,unsigned) {{return 0;}}
-extern "C" volatile uint32_t native_ufs_dpu_state=0;
 extern "C" int native_gpu_trace_enabled(void) {{return 0;}}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {{}}
 ''')
