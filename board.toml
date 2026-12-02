@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -24,6 +24,14 @@ archives = [
   "component:ShengUfs",
   "component:RamBlock",
   "component:AppleKeyStoreState",
+  "device:scripts/fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "device:scripts/prepare-fuxi-gmu.py",
+  "device:scripts/prepare-fuxi-gpu-smmu.py",
+  "device:scripts/prepare-fuxi-gmu-votes.py",
+  "component:Adreno740",
+  "device:scripts/build-fuxi-adreno740-kits.py",
+  "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -91,7 +99,7 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 128
+size_mib = 192
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
@@ -135,6 +143,12 @@ kernel_args = [
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
+  "gpu-power=9",
+  "gpu-metal=1",
+  "fb-gpu=1",
+  "fb-bgra=1",
+  "gpu-dcvs=1",
+  "gpu-addon=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 

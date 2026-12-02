@@ -28,6 +28,11 @@ extern "C" void boot_progress_cancel_scanout(void);
 extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
 extern "C" void native_keystore_probe(void);
+extern "C" void sheng_gpu_power_probe(void);
+extern "C" volatile uint32_t native_gpu_power_stage;
+extern "C" int32_t native_gpu_zap[8];
+extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
+extern "C" char boot_progress_ext[8][48];
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" volatile uint32_t native_keyevents_stage, native_aks_opens, native_aks_calls;
 extern "C" volatile int native_keyevents_status;
@@ -512,6 +517,12 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
         printf("aks: stage=%u status=0x%x opens=%u calls=%u | watchdog_policy=%d\n",
                native_keyevents_stage, (unsigned)native_keyevents_status,
                native_aks_opens, native_aks_calls, sheng_watchdog_policy_status);
+        printf("gpu: stage=0x%x addon=%d/0x%x zap=%d(%d,%d,%d,%d)\n",
+               native_gpu_power_stage, native_gpu_addon_stage, (unsigned)native_gpu_addon_status,
+               native_gpu_zap[0], native_gpu_zap[1], native_gpu_zap[3], native_gpu_zap[5], native_gpu_zap[7]);
+        for (unsigned slot = 2; slot < 8; ++slot) {
+            if (boot_progress_ext[slot][0]) printf("gpu-row[%u]: %.47s\n", slot, boot_progress_ext[slot]);
+        }
         printf("procs:");
         unsigned pcount = 0;
         for (int pid = 1; pid <= 300; ++pid) {
@@ -532,6 +543,7 @@ void native_legacy_display_late_probe(void) {
         if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
     native_keystore_probe();
+    sheng_gpu_power_probe();
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
     pendingLegacyDisplay = nullptr;

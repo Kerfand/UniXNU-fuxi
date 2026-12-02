@@ -292,7 +292,18 @@ def compile_cpp(src, dst, extra=()):
 
 source = DEVICE / 'package/LegacyDisplayProbe.cpp'
 keystore_source = DEVICE / 'package/KeyStoreProbe.cpp'
+gpu_probe_source = DEVICE / 'package/GpuPowerProbe.cpp'
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+
+native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
+adreno_stubs = '' if native_adreno else '''
+// Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
+// CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
+extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" int native_gpu_trace_enabled(void) {return 0;}
+extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
+'''
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
 support.write_text(f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -339,21 +350,29 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {{
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
 }}
 extern "C" const unsigned native_legacy_request_layout[6]={{{R['rect0']},{R['rect1']},{R['masks']},{R['options']},{R['dims']},{R['surfaces']}}};
-extern "C" {{char boot_progress_ext[8][48];}}
+extern "C" {{
+char boot_progress_ext[8][48];
+char boot_progress_ext_wide[2][112];
+volatile uint32_t native_hid_input_events[8];
+}}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {{return 0;}}
-// Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp so
-// the arm64e chained-fixup kernel link emits zero unresolved weak-import entries.
-// (native_ufs_dpu_map and native_ufs_dpu_state are already defined by NativeUfs.late.o.)
-extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {{return false;}}
-extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {{return false;}}
-extern "C" int native_gpu_trace_enabled(void) {{return 0;}}
-extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {{}}
-''')
+{adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
+compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
+    '-I', str(DEVICE / 'package'),
+    '-I', str(ROOT / 'drivers/Adreno740'),
+    '-I', str(ROOT / 'kits/AdrenoPM4'),
+    '-I', str(ROOT / 'kits/AdrenoFirmware'),
+    '-I', str(ROOT / 'kits/ArmSmmu4K'),
+    '-I', str(ROOT / 'kits/Sm8550Platform'),
+    '-I', str(ROOT / 'build/sheng-gmu'),
+    '-I', str(ROOT / 'build/sheng-gpu-smmu'),
+    '-I', str(ROOT / 'build/adreno740/include'),
+])
 
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
@@ -370,7 +389,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
+     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GpuPowerProbe.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late])
 
 sources = [
@@ -383,6 +402,9 @@ sources = [
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     source,
     keystore_source,
+    gpu_probe_source,
+    DEVICE / 'package/GpuPowerBoard.h',
+    DEVICE / 'package/BootLatencyTrace.h',
     ABI_PATH,
     Path(__file__).resolve(),
 ]
