@@ -39,7 +39,24 @@ def main():
     out_addon.parent.mkdir(parents=True, exist_ok=True)
     out_trust.parent.mkdir(parents=True, exist_ok=True)
 
-    plugin = mod.build_plugin(args.target)
+    # Upstream AdrenoMetal@85832c3 uses MTLBarrierScopeRenderTargets (1<<2, API_UNAVAILABLE(ios))
+    # on NativeBridgeMetalFrontend.mm:2606; replace with the equivalent typed bitmask during iOS
+    # builds and restore the submodule file cleanly afterwards.
+    frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
+    original_frontend = None
+    if args.target in ('ios', 'ios27') and frontend.is_file():
+        text = frontend.read_text()
+        old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
+        new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
+        if old in text:
+            original_frontend = text
+            frontend.write_text(text.replace(old, new, 1))
+
+    try:
+        plugin = mod.build_plugin(args.target)
+    finally:
+        if original_frontend is not None:
+            frontend.write_text(original_frontend)
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'

@@ -117,6 +117,12 @@ jobs:
             systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
             python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
           fi
+      - name: cache rust metal bridge
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
