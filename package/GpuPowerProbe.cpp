@@ -2043,6 +2043,29 @@ void startHeartbeatThread() {
     thread_t thread = nullptr;
     if (kernel_thread_start(heartbeatThread, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); gHeartbeatThread = true;}
 }
+
+// RPTR can run ahead of the SQE. Attribute the wait only when the complete register-poll
+// packet ends at the sampled RPTR in the active kernel ring and BR has no IB in flight.
+bool sampleRingSramWait(uint32_t header, uint32_t rptr, uint32_t &status) {
+    constexpr uint32_t sramStatus = 0x050f;  // RBBM_PERFCTR_SRAM_INIT_STATUS
+    constexpr uint32_t wait[] = {0x70bc8006, 3, sramStatus, 0, 1, 1, 0};  // CP_WAIT_REG_MEM, WRITE_EQ
+    constexpr uint32_t packetWords = sizeof(wait) / sizeof(wait[0]);
+    constexpr uint32_t ringWords = GpuRingBytes / sizeof(uint32_t);
+    static_assert((ringWords & (ringWords - 1)) == 0 && ringWords >= packetWords, "invalid GPU ring size");
+    if (header != wait[0] || rptr >= ringWords || gpuRd(0x092a) || gpuRd(0x092d)) return false;
+
+    const uint32_t base = gpuRd(A740_CP_RB_BASE);
+    if ((base != GpuRingIova && base != GpuRing1Iova) || gpuRd(A740_CP_RB_BASE + 1)) return false;
+    const unsigned slot = base == GpuRingIova ? 1 : 9;
+    const auto *ring = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[slot]);
+    if (!ring || gGpuBuffers[slot].iova != base || gGpuBuffers[slot].bytes != GpuRingBytes) return false;
+    for (uint32_t i = 0; i < packetWords; ++i) {
+        if (ring[(rptr - packetWords + i) & (ringWords - 1)] != wait[i]) return false;
+    }
+    return ringRead(nullptr, sramStatus, &status) == 0 && gpuRd(A740_CP_RB_RPTR) == rptr &&
+           gpuRd(A740_CP_RB_BASE) == base && gpuRd(A740_CP_RB_BASE + 1) == 0;
+}
+
 void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
@@ -2054,7 +2077,8 @@ void heartbeat() {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
             // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
             // Rows are 47 characters, so IB bases show their low 24 bits.
-            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
+            const uint32_t rptr = gpuRd(A740_CP_RB_RPTR);
+            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), rptr,
                      gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
                      gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
             // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
@@ -2069,10 +2093,13 @@ void heartbeat() {
             uint32_t sqe[4];
             gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
             gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
-            snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
+            uint32_t sram = 0;
+            if (sampleRingSramWait(sqe[1], rptr, sram)) {
+                snprintf(stall, sizeof stall, "Q br %x SRAM %08x bv %x %08x", sqe[0], sram, sqe[2], sqe[3]);
+            } else {
+                snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
+            }
             setRow(2, stall);
-            // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
-            // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
         } else if (gxOn()) {
             // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.
             if (native_adreno_coherence[0]) {
