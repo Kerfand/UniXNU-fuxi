@@ -143,6 +143,7 @@ kernel_args = [
   "aks=1",
   "aks-sls=3",
   "gpu-power=9",
+  "gpu-owned-coherent=1",
   "gpu-metal=1",
   "fb-gpu=1",
   "fb-bgra=1",
