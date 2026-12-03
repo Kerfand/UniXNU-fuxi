@@ -25,20 +25,43 @@ def adapt_fuxi_plugin(source):
         raise SystemExit('Cannot locate the AdrenoMetal render-server initialization')
     source = source.replace(entry, service_selection + '\n' + entry, 1)
 
-    # The generic bridge prefix fills the HUD row before the reason is shown.
+    # Capture the error from the actual attempt. A skipped directory or an
+    # Objective-C exception does not set the bridge's thread-local error.
+    order = '        static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};'
+    attempt = '                device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);'
+    caught = '            } @catch (NSException *exception) {\n                device = nil;'
+    for anchor, addition in (
+        (order, '\n        std::string publishError = "no writable cache directory";'),
+        (attempt, '\n                if (!device) publishError = nmb_last_error();'),
+        (caught, '\n                publishError = exception.name.UTF8String ?: "Objective-C exception";'),
+    ):
+        if source.count(anchor) != 1:
+            raise SystemExit('Cannot locate the AdrenoMetal render-server cache attempt')
+        source = source.replace(anchor, anchor + addition, 1)
+
     old_report = (
         '            char text[64];\n'
         '            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());\n'
         '            streamText(*gpu, text);'
     )
-    new_report = (
-        '            const char *reason = nmb_last_error();\n'
-        '            constexpr char prefix[] = "no bundled Vulkan device meets the runtime contract: ";\n'
-        '            if (!strncmp(reason, prefix, sizeof(prefix) - 1)) reason += sizeof(prefix) - 1;\n'
-        '            char text[64];\n'
-        '            snprintf(text, sizeof text, "PUB %.58s", *reason ? reason : "no Vulkan devices or no recorded error");\n'
-        '            streamText(*gpu, text);'
-    )
+    # The marker stream fits 63 characters, including the PID and phase.
+    new_report = r'''            const char *reason = publishError.c_str();
+            const int pid = getpid();
+            os_log_error(OS_LOG_DEFAULT, "NativeAdrenoMetal publish pid=%d: %{public}s", pid, reason);
+            constexpr char prefix[] = "no bundled Vulkan device meets the runtime contract: ";
+            if (!strncmp(reason, prefix, sizeof(prefix) - 1)) reason += sizeof(prefix) - 1;
+            constexpr char enumerate[] = "vkEnumeratePhysicalDevices";
+            const char *call = strstr(reason, enumerate);
+            if (call) {
+                reason = call + sizeof(enumerate) - 1;
+                reason += strspn(reason, "\" ,:");
+            }
+            if (!*reason) reason = "no further detail";
+            const char *phase = call ? "ENUM " : "";
+            char text[64];
+            if (snprintf(text, sizeof text, "PUB %d %s%s", pid, phase, reason) >= int(sizeof text))
+                snprintf(text, sizeof text, "PUB %d %s%.8s..%.33s", pid, phase, reason, reason + strlen(reason) - 33);
+            streamText(*gpu, text);'''
     if source.count(old_report) != 1:
         raise SystemExit('Cannot locate the AdrenoMetal device-open failure report')
     return source.replace(old_report, new_report, 1)

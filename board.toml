@@ -144,8 +144,10 @@ kernel_args = [
   "aks-sls=3",
   "gpu-power=9",
   "gpu-owned-coherent=1",
+  # Hello UI diagnostic baseline: switch tables with the GPU idle and present via CPU.
+  "gpu-ttbr=1",
   "gpu-metal=1",
-  "fb-gpu=1",
+  "fb-gpu=0",
   "fb-bgra=1",
   "gpu-dcvs=1",
   "gpu-addon=1",

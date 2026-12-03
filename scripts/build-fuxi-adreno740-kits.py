@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path.cwd().resolve()
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE
 
@@ -29,11 +30,16 @@ sources += sorted(p for p in (ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 
 objects = []
+driver = ROOT / 'drivers/Adreno740'
+provider = driver / 'NativeAdrenoPublish.cpp'
+diagnostic_provider = out / provider.name
+subprocess.run(['patch', '-f', '-F', '0', '-o', diagnostic_provider, '-r', out / 'open-failure.rej',
+                provider, DEVICE / 'patches/adreno740/open-failure-hud.patch'], check=True)
 trace_hash = hashlib.sha256()
-for path in sorted((ROOT / 'drivers/Adreno740').glob('Native*')):
+for path in sorted(driver.glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
-        trace_hash.update(path.read_bytes())
+        trace_hash.update((diagnostic_provider if path == provider else path).read_bytes())
 trace_id = trace_hash.hexdigest()[:16]
 (out / 'gpu-trace-build.json').write_text(json.dumps({
     'source_sha256': trace_hash.hexdigest(),
@@ -41,8 +47,8 @@ trace_id = trace_hash.hexdigest()[:16]
     'target': TRIPLE,
 }, indent=2) + '\n')
 
-sources += sorted(p for p in (ROOT / 'drivers/Adreno740').glob('NativeAdreno*.cpp')
-                  if p.name not in ('NativeAdrenoClient.cpp', 'NativeAdrenoService.cpp', 'NativeAdrenoAccelerator.cpp'))
+sources += [diagnostic_provider if path == provider else path for path in sorted(driver.glob('NativeAdreno*.cpp'))
+            if path.name not in ('NativeAdrenoClient.cpp', 'NativeAdrenoService.cpp', 'NativeAdrenoAccelerator.cpp')]
 
 for source in sources:
     recipe = c_recipe if source.suffix == '.c' else cxx_recipe
@@ -122,9 +128,9 @@ missing = [s for s in (
     '_ShengGmuColdStart', '_ShengGmuBuildStartup',
     '_ShengGmuCommandDbInputs', '_AdrenoFirmwarePlanGmu',
     '_ArmSmmu4KAttachStreams', '_ArmSmmu4KBindMmio', '_AdrenoPM4Type7',
-    '_NativeAdrenoGmuContextBringup',
+    '_NativeAdrenoGmuContextBringup', '_fuxi_adreno_copy_open_failures',
 ) if (' T ' + s) not in defined and (' S ' + s) not in defined]
 if missing:
     sys.exit('Required kit definitions absent: ' + ', '.join(missing))
-print('PASS: %d fuxi Adreno 740 kit objects archived (with fuxi TZ-signed a740_zap.mbn) and all 8 required symbols present'
+print('PASS: %d fuxi Adreno 740 kit objects archived (with fuxi TZ-signed a740_zap.mbn) and all required symbols present'
       % len(objects))

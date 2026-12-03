@@ -32,6 +32,7 @@ extern "C" void sheng_gpu_power_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
 extern "C" char native_gpu_coherence_row[120];
+extern "C" bool fuxi_adreno_copy_open_failures(char (&rows)[2][64]);
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
 extern "C" char boot_progress_ext[8][48];
 extern "C" char boot_progress_ext_wide[2][112];
@@ -462,6 +463,11 @@ static void fuxiDrawGpuHud(void) {
     }
     if (native_gpu_coherence_row[0]) {
         fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 10 * 16, native_gpu_coherence_row, 0xFF80FFFFu, bg);
+    }
+    char failures[2][64];
+    if (fuxi_adreno_copy_open_failures(failures)) {
+        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 11 * 16, failures[0][0] ? failures[0] : "OPEN BACKBOARDD -", 0xFFFFFFFFu, bg);
+        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 12 * 16, failures[1][0] ? failures[1] : "OPEN OTHER -", 0xFFFFFFFFu, bg);
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
