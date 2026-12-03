@@ -117,9 +117,10 @@ jobs:
             systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
             python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
           fi
-      - name: cache rust metal bridge
+      - name: restore rust metal bridge cache
+        id: bridge-cache
         if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
           key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
@@ -133,6 +134,12 @@ jobs:
             --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
             --target ios27
+      - name: save rust metal bridge cache
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
       - name: root policies
         working-directory: UniXNU-fuxi
         run: |

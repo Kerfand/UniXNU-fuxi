@@ -117,7 +117,6 @@ kernel_args = [
   "-no_slto_panic",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
-  "validation_disables=0x11040",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
