@@ -660,6 +660,9 @@ void zapAndSecure() {
     // qcom_scm_pas_init_image: ARGS(2, VAL, RW).
     z[0] = 3; zapRow();
     ScmRes r = scmCall(kScmPil(0x01), 2 | (2u << 6), kGpuPasId, gZapMetadata.spans()[0].physical, 0);
+    // Keep both SCM results in the HUD even after the heartbeat reuses the ZAP row.
+    z[2] = int32_t(r.a0);
+    z[4] = int32_t(r.a1);
     z[1] = int32_t(r.a0 ? r.a0 : int64_t(r.a1)); native_gpu_zap_cost[0] = (r.ms & 0xffff) | (r.resumes << 16);
     if (r.a0 || r.a1 || zapLimit() < 2) {zapEnd(); return;}
     if (!relocate) z[3] = -99;   // m-99: no relocatable segment, so mem_setup was not called

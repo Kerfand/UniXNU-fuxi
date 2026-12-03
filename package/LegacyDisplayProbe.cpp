@@ -454,6 +454,11 @@ static void fuxiDrawGpuHud(void) {
     fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 7 * 16, line, 0xFF80FF80u, bg);
     snprintf(line, sizeof(line), "W1: %.80s", boot_progress_ext_wide[1][0] ? boot_progress_ext_wide[1] : "-");
     fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 8 * 16, line, 0xFF80FFFFu, bg);
+    if (native_gpu_zap[0] == 3 && native_gpu_zap[1]) {
+        snprintf(line, sizeof(line), "ZAP INIT X0=%08X X1=%08X",
+                 (unsigned)native_gpu_zap[2], (unsigned)native_gpu_zap[4]);
+        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 9 * 16, line, 0xFFFFFF40u, bg);
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

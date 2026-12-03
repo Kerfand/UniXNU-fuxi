@@ -14,6 +14,36 @@ import tempfile
 from pathlib import Path
 
 
+def adapt_fuxi_plugin(source):
+    # Match the service published by GpuPowerProbe, including when other
+    # IOAcceleratorES providers are present in the iOS registry.
+    service_selection = '        setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);'
+    if source.count(service_selection) != 1:
+        raise SystemExit('Cannot locate the AdrenoMetal Turnip service selection')
+    entry = '        if (!nativeIsRenderServer()) return device = clientDevice(port);'
+    if source.count(entry) != 1:
+        raise SystemExit('Cannot locate the AdrenoMetal render-server initialization')
+    source = source.replace(entry, service_selection + '\n' + entry, 1)
+
+    # The generic bridge prefix fills the HUD row before the reason is shown.
+    old_report = (
+        '            char text[64];\n'
+        '            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());\n'
+        '            streamText(*gpu, text);'
+    )
+    new_report = (
+        '            const char *reason = nmb_last_error();\n'
+        '            constexpr char prefix[] = "no bundled Vulkan device meets the runtime contract: ";\n'
+        '            if (!strncmp(reason, prefix, sizeof(prefix) - 1)) reason += sizeof(prefix) - 1;\n'
+        '            char text[64];\n'
+        '            snprintf(text, sizeof text, "PUB %.58s", *reason ? reason : "no Vulkan devices or no recorded error");\n'
+        '            streamText(*gpu, text);'
+    )
+    if source.count(old_report) != 1:
+        raise SystemExit('Cannot locate the AdrenoMetal device-open failure report')
+    return source.replace(old_report, new_report, 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, required=True, help='Path to the UniXNU checkout')
@@ -49,29 +79,29 @@ def main():
     frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
     plugin_mm = unixnu / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
     restores = []
-    if args.target in ('ios', 'ios27'):
-        if frontend.is_file():
-            text = frontend.read_text()
-            old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
-            new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-            if old in text:
-                restores.append((frontend, text))
-                frontend.write_text(text.replace(old, new, 1))
-        if plugin_mm.is_file():
-            text = plugin_mm.read_text()
-            old_qc = (
-                '#if !TARGET_OS_OSX\n'
-                '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
-            )
-            new_qc = (
-                '#if 0 // Disabled J820AP hardcoded QuartzCore addresses on fuxi V57AP\n'
-                '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
-            )
-            if old_qc in text:
-                restores.append((plugin_mm, text))
-                plugin_mm.write_text(text.replace(old_qc, new_qc, 1))
-
     try:
+        if args.target in ('ios', 'ios27'):
+            if frontend.is_file():
+                text = frontend.read_text()
+                old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
+                new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
+                if old in text:
+                    restores.append((frontend, text))
+                    frontend.write_text(text.replace(old, new, 1))
+            if plugin_mm.is_file():
+                text = plugin_mm.read_text()
+                old_qc = (
+                    '#if !TARGET_OS_OSX\n'
+                    '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
+                )
+                new_qc = (
+                    '#if 0 // Disabled J820AP hardcoded QuartzCore addresses on fuxi V57AP\n'
+                    '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
+                )
+                adapted = adapt_fuxi_plugin(text.replace(old_qc, new_qc, 1))
+                restores.append((plugin_mm, text))
+                plugin_mm.write_text(adapted)
+
         plugin = mod.build_plugin(args.target)
     finally:
         for path, original in restores:
