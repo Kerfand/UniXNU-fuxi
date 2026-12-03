@@ -39,24 +39,43 @@ def main():
     out_addon.parent.mkdir(parents=True, exist_ok=True)
     out_trust.parent.mkdir(parents=True, exist_ok=True)
 
-    # Upstream AdrenoMetal@85832c3 uses MTLBarrierScopeRenderTargets (1<<2, API_UNAVAILABLE(ios))
-    # on NativeBridgeMetalFrontend.mm:2606; replace with the equivalent typed bitmask during iOS
-    # builds and restore the submodule file cleanly afterwards.
+    # Upstream AdrenoMetal@85832c3 has two iPadOS/macOS assumptions that need adaptation for fuxi V57AP:
+    # 1. NativeBridgeMetalFrontend.mm:2606 uses MTLBarrierScopeRenderTargets (1<<2, API_UNAVAILABLE(ios));
+    #    substitute the equivalent typed bitmask when compiling for iOS.
+    # 2. NativeAdrenoMetalPlugin.mm:520-561 hardcodes J820AP (iPadOS 27) QuartzCore addresses relative to
+    #    CARenderServerStart (0x1846dce88) and writes directly into __DATA_DIRTY; on V57AP (iPhone 17)
+    #    those offsets miss and can corrupt/crash backboardd, while the preceding setenv() calls already
+    #    configure CA_DISPLAY_EDR_HEADROOM / CA_FP16_MIN_HEADROOM / CA_ALLOW_EDR_MIRRORING safely.
     frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
-    original_frontend = None
-    if args.target in ('ios', 'ios27') and frontend.is_file():
-        text = frontend.read_text()
-        old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
-        new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-        if old in text:
-            original_frontend = text
-            frontend.write_text(text.replace(old, new, 1))
+    plugin_mm = unixnu / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+    restores = []
+    if args.target in ('ios', 'ios27'):
+        if frontend.is_file():
+            text = frontend.read_text()
+            old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
+            new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
+            if old in text:
+                restores.append((frontend, text))
+                frontend.write_text(text.replace(old, new, 1))
+        if plugin_mm.is_file():
+            text = plugin_mm.read_text()
+            old_qc = (
+                '#if !TARGET_OS_OSX\n'
+                '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
+            )
+            new_qc = (
+                '#if 0 // Disabled J820AP hardcoded QuartzCore addresses on fuxi V57AP\n'
+                '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
+            )
+            if old_qc in text:
+                restores.append((plugin_mm, text))
+                plugin_mm.write_text(text.replace(old_qc, new_qc, 1))
 
     try:
         plugin = mod.build_plugin(args.target)
     finally:
-        if original_frontend is not None:
-            frontend.write_text(original_frontend)
+        for path, original in restores:
+            path.write_text(original)
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'
