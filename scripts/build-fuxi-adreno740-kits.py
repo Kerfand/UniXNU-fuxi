@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,16 +32,17 @@ sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 
 objects = []
 driver = ROOT / 'drivers/Adreno740'
-provider = driver / 'NativeAdrenoPublish.cpp'
-diagnostic_provider = out / provider.name
-subprocess.run(['patch', '-f', '-F', '0', '-o', diagnostic_provider, '-r', out / 'open-failure.rej',
-                provider, DEVICE / 'patches/adreno740/open-failure-hud.patch'], check=True)
+staged = out / 'fuxi-src'
+shutil.copytree(driver, staged, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+for name in ('open-failure-hud.patch', 'cpu-table-replay.patch'):
+    subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', DEVICE / 'patches/adreno740' / name],
+                   cwd=staged, check=True)
 trace_hash = hashlib.sha256()
 trace_hash.update((DEVICE / 'package/FuxiGpuHud.h').read_bytes())
 for path in sorted(driver.glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
-        trace_hash.update((diagnostic_provider if path == provider else path).read_bytes())
+        trace_hash.update((staged / path.name).read_bytes())
 trace_id = trace_hash.hexdigest()[:16]
 (out / 'gpu-trace-build.json').write_text(json.dumps({
     'source_sha256': trace_hash.hexdigest(),
@@ -48,7 +50,7 @@ trace_id = trace_hash.hexdigest()[:16]
     'target': TRIPLE,
 }, indent=2) + '\n')
 
-sources += [diagnostic_provider if path == provider else path for path in sorted(driver.glob('NativeAdreno*.cpp'))
+sources += [staged / path.name for path in sorted(driver.glob('NativeAdreno*.cpp'))
             if path.name not in ('NativeAdrenoClient.cpp', 'NativeAdrenoService.cpp', 'NativeAdrenoAccelerator.cpp')]
 
 for source in sources:
@@ -79,7 +81,7 @@ for source in sources:
         '-I', str(ROOT / 'kits/ArmSmmu4K'),
         '-I', str(ROOT / '.cache/xnu-work/osfmk'),
         '-DNATIVE_GPU_BUILD_ID=0x' + trace_id + 'ULL',
-        '-I', str(ROOT / 'drivers/Adreno740'),
+        '-I', str(staged),
         '-I', str(ROOT / 'build/adreno740/include'),
         '-Wall', '-Wextra', '-Werror',
         '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
