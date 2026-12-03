@@ -301,7 +301,8 @@ adreno_stubs = '' if native_adreno else '''
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
-extern "C" bool fuxi_adreno_copy_open_failures(char (&)[2][64]) {return false;}
+#include "FuxiGpuHud.h"
+extern "C" bool fuxi_adreno_copy_hud(FuxiGpuHud &) {return false;}
 extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''
@@ -365,7 +366,7 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {{return -1;}}
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) {{return KERN_NOT_SUPPORTED;}}
 {adreno_stubs}''')
-compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
+compile_cpp(support, OUT / 'LegacyDisplaySupport27.o', extra=['-I', str(DEVICE / 'package')])
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
     '-I', str(DEVICE / 'package'),

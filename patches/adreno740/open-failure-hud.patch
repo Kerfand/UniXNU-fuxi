@@ -1,71 +1,124 @@
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -224,4 +224,5 @@
+@@ -27,4 +27,5 @@
+ #include "NativeAdrenoSubmitDiagnostic.h"
+ #include "NativeAdrenoGpuContext.h"
++#include "FuxiGpuHud.h"
+ #include "NativeAdrenoPool.h"
+ #include "NativeGpuTrace.inc"
+@@ -224,4 +225,5 @@
      const NativeAdrenoAbiDeviceInfo *info=nullptr;
      IOLock *lock=nullptr;
-+    char open_failures[2][64]{};   // Under lock: latest render-server refusal and latest other user refusal.
++    FuxiGpuHud hud{};   // Read and written under lock, including hangcheck and mount.
      IOService *service=nullptr;
      NativeAdrenoGpuContext *context=nullptr;
-@@ -482,5 +483,5 @@
+@@ -288,4 +290,5 @@
+ extern "C" volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
+ extern "C" volatile uint32_t native_adreno_stall_capture_status;
++extern "C" volatile uint32_t native_adreno_recover_trace[4];
+ /* The first recoveries retain their pre-reset state in the persistent GPU
+  * metadata as well as the kernel log. Never issue GPU work from this path. */
+@@ -315,4 +318,8 @@
+         static IOReturn last_check=0;
+         if(checked && checked!=last_check) {
++            if (!g.hud.check[0]) {
++                snprintf(g.hud.check, sizeof g.hud.check, "CHECK AFTER %u ST %08X S%d R%d",
++                         native_adreno_recovery[0], uint32_t(checked), int(g.submit->poisoned()), int(g.ring->poisoned()));
++            }
+             char text[88];
+             snprintf(text,sizeof text,"hangcheck failed st=%x reason=%u",uint32_t(checked),g.submit->deadReason());
+@@ -324,4 +331,10 @@
+             const uint32_t recovery=native_adreno_recovery[0];
+             const bool record=recovery<=16;
++            if (recovery == 1) {
++                // stallState words 8 and 9 are the CP ring read/write pointers; word 5 is CP_HW_FAULT.
++                snprintf(g.hud.hang, sizeof g.hud.hang, "HANG 1 F%u CAP %08X R/W %X/%X HW %X",
++                         native_adreno_stall[0], native_adreno_stall_capture_status,
++                         native_adreno_stall[2+8], native_adreno_stall[2+9], native_adreno_stall[2+5]);
++            }
+             if(record) {
+                 char text[88];
+@@ -354,5 +367,14 @@
+                 }
+                 NativeAdrenoRecovery result{};
++                // A recovery can return before setting either trace field.
++                native_adreno_recover_trace[0] = 0;
++                native_adreno_recover_trace[1] = 0;
+                 const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result,fault[0]);
++                if (!g.hud.recovery[0] || (status && !native_adreno_recovery[2])) {
++                    // Keep the first result until a failed recovery takes its place.
++                    snprintf(g.hud.recovery, sizeof g.hud.recovery, "REC %u ST %08X T%u/%X BANK %08X FSR %X",
++                             recovery, uint32_t(status), native_adreno_recover_trace[0], native_adreno_recover_trace[1],
++                             uint32_t(fault_status), fault[0]);
++                }
+                 if(record) {
+                     char text[88];
+@@ -482,5 +504,5 @@
  public:
      void setHandoffOnly() {handoffOnly_=true;}
 -    bool mount(bool kernel);
-+    IOReturn mount(bool kernel, const char *&stage);
++    IOReturn mount(bool kernel, char (&stage)[48]);
      friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
      friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
-@@ -539,14 +540,18 @@
+@@ -539,14 +561,18 @@
      return nullptr;
  }
 -bool AGXDeviceUserClient::mount(bool kernel)
-+IOReturn AGXDeviceUserClient::mount(bool kernel, const char *&stage)
++IOReturn AGXDeviceUserClient::mount(bool kernel, char (&stage)[48])
  {
      proc_selfname(name_,sizeof name_);
      pid_=proc_selfpid();
      NativeAdrenoUserClient *core=new NativeAdrenoUserClient;
 -    if(!core)return false;
 +    if (!core) {
-+        stage = "ALLOC";
++        strlcpy(stage, "ALLOC", sizeof stage);
 +        return kIOReturnNoMemory;
 +    }
      IOLockLock(g.lock);
      bool ok=false;
      const bool server=!kernel && isRenderServer(name_,sizeof name_);
      NativeAdrenoProcessVm *space=nullptr;
-+    stage = "VM";
++    strlcpy(stage, "VM", sizeof stage);
      IOReturn opened=kIOReturnSuccess;
      if(kernel)opened=g.kernel_client?kIOReturnBusy:kIOReturnSuccess;
-@@ -554,5 +559,8 @@
+@@ -554,5 +580,14 @@
      NativeAdrenoVm *vm=kernel?g.vm:space?space->vm():nullptr;
      if(!opened && !vm)opened=kIOReturnNotReady;
 -    if(!opened)opened=core->open(NativeAdrenoAbiVersion,vm,g.submit,g.ring,g.input_bits,g.output_bits);
 +    if (!opened) {
-+        stage = "CORE";
++        strlcpy(stage, "CORE", sizeof stage);
 +        opened = core->open(NativeAdrenoAbiVersion, vm, g.submit, g.ring, g.input_bits, g.output_bits);
++        if (opened == kIOReturnBadArgument) {
++            // Snapshot before rollback. A missing object is -1; 1 means the object is poisoned.
++            snprintf(stage, sizeof stage, "CORE V%d S%d R%d I%u O%u", int(vm->poisoned()),
++                     g.submit ? int(g.submit->poisoned()) : -1, g.ring ? int(g.ring->poisoned()) : -1,
++                     g.input_bits, g.output_bits);
++        }
 +    }
      if(opened!=kIOReturnSuccess) {native_adreno_mount_fail[0]=space?2:1;native_adreno_mount_fail[1]=uint32_t(opened);native_adreno_mount_fail[2]=0;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;}
      if(opened==kIOReturnSuccess) {
-@@ -580,4 +588,6 @@
+@@ -580,4 +615,6 @@
              if(NativeAdrenoClientRecord *record=clientRecord(name_))record->slot=row;
          } else {
-+            stage = "SCOPE";
++            strlcpy(stage, "SCOPE", sizeof stage);
 +            opened = scoped;
              native_adreno_mount_fail[0]=3;native_adreno_mount_fail[1]=uint32_t(scoped);native_adreno_mount_fail[2]=uint32_t(base>>32);native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
              core->releaseAll(&g.clock,0);
-@@ -605,5 +615,5 @@
+@@ -605,5 +642,5 @@
      IOLockUnlock(g.lock);
      if(core)delete core;
 -    return ok;
 +    return opened;
  }
  /* Removes the cached view(s) of token (0 = all) and tears down every user mapping of them, so the BO's pages are never freed while a user
-@@ -1297,11 +1307,15 @@
+@@ -1297,11 +1334,15 @@
      const bool capped=cap && record && record->opens>=cap;
      IOLockUnlock(g.lock);
 -    IOReturn refusal=kIOReturnSuccess;
 -    if(capped)refusal=kIOReturnBusy;
 -    else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* no address space or queue range */
 -    if(refusal) {
-+    const char *stage = "CAP";
++    char stage[48] = "CAP";
 +    const IOReturn cause = capped ? kIOReturnBusy : connection->mount(kernel, stage);
 +    if (cause != kIOReturnSuccess) {
 +        const IOReturn refusal = kIOReturnBusy;
@@ -73,19 +126,19 @@
          native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
          IOLockLock(g.lock);
 +        if (!kernel) {
-+            auto &row = g.open_failures[isRenderServer(opener, sizeof opener) ? 0 : 1];
++            auto &row = g.hud.open[isRenderServer(opener, sizeof opener) ? 0 : 1];
 +            snprintf(row, sizeof row, "OPEN %s[%d] %s %08X", opener, proc_selfpid(), stage, uint32_t(cause));
 +        }
          if(record) {record->refused=record->refused+1;record->last_refusal=uint32_t(refusal);}
          IOLockUnlock(g.lock);
-@@ -1314,4 +1328,11 @@
+@@ -1314,4 +1355,11 @@
      *handler=connection;
      return kIOReturnSuccess;
 +}
-+extern "C" bool fuxi_adreno_copy_open_failures(char (&rows)[2][64])
++extern "C" bool fuxi_adreno_copy_hud(FuxiGpuHud &snapshot)
 +{
 +    if (!g.published || !IOLockTryLock(g.lock)) return false;
-+    memcpy(rows, g.open_failures, sizeof rows);
++    snapshot = g.hud;
 +    IOLockUnlock(g.lock);
 +    return true;
  }
