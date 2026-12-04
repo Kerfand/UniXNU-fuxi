@@ -134,8 +134,18 @@ jobs:
             --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
             --target ios27
+      - name: check rust metal bridge output
+        id: bridge-output
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a ] && \
+             [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: save rust metal bridge cache
-        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a') != ''
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && steps.bridge-output.outputs.exists == 'true'
         uses: actions/cache/save@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
