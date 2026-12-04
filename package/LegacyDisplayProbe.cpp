@@ -31,6 +31,8 @@ extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
 extern "C" void native_keystore_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
+extern "C" void native_touch_probe(void);
+extern "C" void native_hid_input_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
@@ -665,6 +667,9 @@ void native_legacy_display_late_probe(void) {
                         for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
                             IOSleep(250);
                         }
+                        // Bring up Xiaomi 13 ST FTM5 touch controller and V57AP IOHIDDevice digitizer before backboardd starts.
+                        native_touch_probe();
+                        native_hid_input_probe();
                         return;
                     }
                 }

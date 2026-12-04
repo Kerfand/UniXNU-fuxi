@@ -357,7 +357,6 @@ extern "C" const unsigned native_legacy_request_layout[6]={{{R['rect0']},{R['rec
 extern "C" {{
 char boot_progress_ext[8][48];
 char boot_progress_ext_wide[2][112];
-volatile uint32_t native_hid_input_events[8];
 }}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}

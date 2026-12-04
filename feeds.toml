@@ -21,3 +21,17 @@ name = "QcomXnuUsbDebug"
 kind = "refer"
 git = "https://github.com/ljhhkx529/QcomXnuUsbDebug.git"
 commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"
+
+# STMicroelectronics FingerTip FTM5 SPI touch protocol and contact tracker for Xiaomi 13 (fuxi).
+[[source]]
+name = "FuxiFtsTouch"
+kind = "refer"
+git = "https://github.com/OddlyLabs/FuxiFtsTouch.git"
+commit = "a923703792a94196cefaf49293c162a4919e202a"
+
+# IOHIDDevice multitouch digitizer and iOS 27 (24A446) edge-gesture bridge.
+[[source]]
+name = "ShengHidInput"
+kind = "refer"
+git = "https://github.com/UniXNU/ShengHidInput.git"
+commit = "114061452959a547aaa08f9ca5aa54033394ca2f"

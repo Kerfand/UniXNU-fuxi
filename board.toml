@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -33,6 +33,7 @@ archives = [
   "device:scripts/build-fuxi-adreno740-kits.py",
   "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-usb-debug.py",
+  "device:scripts/build-fuxi-touch-hid-27.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -152,6 +153,10 @@ kernel_args = [
   "gpu-addon=1",
   "qcom-usb-debug=1",
   "qcom-usb-ctl=1",
+  "fuxi-touch=4",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "touch-hid=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
