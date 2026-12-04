@@ -59,6 +59,9 @@ extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writ
                              native_data_persist_errors, native_data_persist_first_lba;
 extern "C" volatile int native_staged_apps_stage, native_staged_apps_dirs, native_staged_apps_files,
                         native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error;
+extern "C" volatile int native_staged_union_stage, native_staged_union_status,
+                        native_ls_store_status, native_gestalt_cache_status;
+extern "C" void native_source_storage_mark_internal(void);
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -581,11 +584,13 @@ static void fuxiDpuDiagLog(unsigned sec) {
           sec, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[6], d[7], d[8],
           d[9], d[11], d[12], d[13],
           f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
-    IOLog("[fuxi-data t=%us] persist st=%u hdr=%u wb=%u lba=%llu pages=%llu wr=%llu sync=%llu err=%llu | staged st=%d dirs=%d files=%d mib=%d fail=%d err=%d\n",
+    IOLog("[fuxi-data t=%us] persist st=%u hdr=%u wb=%u lba=%llu pages=%llu wr=%llu sync=%llu err=%llu | union=%d/%d ls=%d gestalt=%d | staged st=%d dirs=%d files=%d mib=%d fail=%d err=%d\n",
           sec, native_data_persist_state, native_data_persist_header, native_data_write_back,
           (unsigned long long)native_data_persist_first_lba, (unsigned long long)native_data_persist_pages,
           (unsigned long long)native_data_persist_writes, (unsigned long long)native_data_persist_syncs,
           (unsigned long long)native_data_persist_errors,
+          native_staged_union_stage, native_staged_union_status,
+          native_ls_store_status, native_gestalt_cache_status,
           native_staged_apps_stage, native_staged_apps_dirs, native_staged_apps_files,
           native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
 }
@@ -761,6 +766,8 @@ void native_legacy_display_late_probe(void) {
                         for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
                             IOSleep(250);
                         }
+                        // Mark any asynchronously-published UFS block storage windows as Internal before userspace starts.
+                        native_source_storage_mark_internal();
                         // Bring up Xiaomi 13 ST FTM5 touch controller and V57AP IOHIDDevice digitizer before backboardd starts.
                         native_touch_probe();
                         native_hid_input_probe();

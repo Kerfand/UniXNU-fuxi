@@ -126,7 +126,7 @@ kernel_args = [
   "native-ufs-root=1",
   "vermeer-root-partition=unixnu",
   "data-persist=2",
-  "staged-apps=1",
+  "owner-staged-apps=1",
   "-apfs_shared_datavolume",
   "no-lc=1",
   "owner-dataprotect=1",

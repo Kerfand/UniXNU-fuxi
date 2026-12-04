@@ -10,3 +10,4 @@ fuxi-watchdog-policy.patch
 fuxi-adreno-sandbox.patch
 fuxi-qcom-usb-debug.patch
 fuxi-cpu-idle.patch
+fuxi-staged-apps-union.patch

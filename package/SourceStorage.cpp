@@ -17,6 +17,10 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
@@ -57,6 +61,58 @@ const OSMetaClass *storageParent;
 IOService *storageDriver;
 bool attempted;
 
+bool mark_internal_storage(IOService *device)
+{
+	if (!device || device->getProperty("Protocol Characteristics")) {
+		return false;
+	}
+	OSDictionary *proto = OSDictionary::withCapacity(2);
+	OSString *bus = OSString::withCString("Apple Fabric");
+	OSString *loc = OSString::withCString("Internal");
+	bool ok = proto && bus && loc &&
+	    proto->setObject("Physical Interconnect", bus) &&
+	    proto->setObject("Physical Interconnect Location", loc) &&
+	    device->setProperty("Protocol Characteristics", proto);
+	OSSafeReleaseNULL(loc);
+	OSSafeReleaseNULL(bus);
+	OSSafeReleaseNULL(proto);
+	return ok;
+}
+
+bool wait_for_disk_media(IOService *disk, unsigned timeout_ms)
+{
+	for (unsigned waited = 0; waited < timeout_ms; waited += 10) {
+		OSDictionary *matching = IOService::serviceMatching("IOMedia");
+		OSIterator *iter = matching ? IOService::getMatchingServices(matching) : nullptr;
+		OSSafeReleaseNULL(matching);
+		bool found = false;
+		if (iter) {
+			while (OSObject *obj = iter->getNextObject()) {
+				IOService *media = OSDynamicCast(IOService, obj);
+				if (!media || media->getProperty("Whole") != kOSBooleanTrue) {
+					continue;
+				}
+				unsigned depth = 0;
+				for (IOService *p = media; p && depth++ < 16; p = p->getProvider()) {
+					if (p == disk) {
+						found = true;
+						break;
+					}
+				}
+				if (found) {
+					break;
+				}
+			}
+			iter->release();
+		}
+		if (found) {
+			return true;
+		}
+		IOSleep(10);
+	}
+	return false;
+}
+
 void start_data_disk(IOService *provider)
 {
 	IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
@@ -69,15 +125,48 @@ void start_data_disk(IOService *provider)
 	if (!disk) {
 		panic("SourceStorage: cannot allocate the Data disk");
 	}
-	const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach"
+	if (!disk->init()) {
+		panic("SourceStorage: Data disk init failed");
+	}
+	mark_internal_storage(disk);
+	const char *step = !disk->attach(provider) ? "attach"
 	    : !disk->start(provider) ? "start" : nullptr;
 	if (step) {
 		panic("SourceStorage: Data disk %s failed", step);
 	}
-	printf("SourceStorage: Data disk started\n");
+	// Let NativeRamBlock's whole-disk IOMedia register before UFS windows so the
+	// persistent Data disk claims disk0 (libMobileGestalt reads TotalDiskCapacity from disk0).
+	const bool ready = wait_for_disk_media(disk, 500);
+	printf("SourceStorage: Data disk started (media=%d)\n", ready ? 1 : 0);
 }
 
 }  // namespace
+
+extern "C" void native_source_storage_mark_internal(void)
+{
+	OSDictionary *matching = IOService::serviceMatching("IOBlockStorageDevice");
+	OSIterator *iter = matching ? IOService::getMatchingServices(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
+	if (!iter) {
+		return;
+	}
+	unsigned marked = 0, had = 0;
+	while (OSObject *obj = iter->getNextObject()) {
+		IOService *dev = OSDynamicCast(IOService, obj);
+		if (!dev) {
+			continue;
+		}
+		if (dev->getProperty("Protocol Characteristics")) {
+			had++;
+		} else if (mark_internal_storage(dev)) {
+			marked++;
+		}
+	}
+	iter->release();
+	if (marked) {
+		printf("SourceStorage: marked %u internal block devices (%u already set)\n", marked, had);
+	}
+}
 
 extern "C" const OSMetaClass *native_source_storage_parent(void)
 {
@@ -139,6 +228,10 @@ extern "C" void native_source_storage_start(void)
 		panic("SourceStorage: platform root unavailable");
 	}
 
+	// Start NativeRamBlock first so the 120 GiB Data volume claims disk0 before UFS windows
+	// (NativeRamBlock::start reads only the RAM seed; attachStore runs later after UFS is up).
+	start_data_disk(provider);
+
 	storageDriver = native_ufs_source_create();
 	if (!storageDriver) {
 		panic("SourceStorage: cannot allocate UFS service");
@@ -153,5 +246,5 @@ extern "C" void native_source_storage_start(void)
 	}
 
 	printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
-	start_data_disk(provider);
+	native_source_storage_mark_internal();
 }
