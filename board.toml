@@ -191,15 +191,15 @@ confirm_args = ["data-reset=1", "data-reset=2"]
 [payload.adt]
 # Supply the board's identity seed through --unique-chip-id.
 unique_chip_id = "required"
-owned_memory_size = 0x100000000
+owned_memory_size = 0x200000000
 packed_data_ramdisk = true
 persistent_data = true
 
 [userdata]
 # Dedicated 140 GiB "unixnu" GPT partition (sda33, 4096-byte LBAs) carved at the
 # tail of LUN 0 (124331008 sectors) on 512 GB Xiaomi 13 (fuxi) for ~15.5 GiB
-# read-only root + 120 GiB (~128.85 GB) persistent APFS Data + 1 GiB log reserve,
-# keeping Android's userdata (sda32, 3110976..87630591) separate.
+# read-only root + 119 GiB (127.78 GB -> 128 GB in Settings) persistent APFS Data
+# + 1 GiB log reserve, keeping Android's userdata (sda32, 3110976..87630591) separate.
 first_lba = 87630592
 last_lba = 124331002
 lba_bytes = 4096
@@ -211,8 +211,8 @@ kernel-ctrr-to-be-enabled = 0
 [adt.defaults.u32]
 # No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
 # kern.hv_vmm_present rather than panicking with "AMFI: No PMGR?", keep CPU sleep
-# disabled while suspend is unimplemented, and raise desiredvnodes for 4 GiB RAM
-# so vnode jetsam does not kill backboardd/SpringBoard.
+# disabled while suspend is unimplemented, and raise desiredvnodes above xsmall's
+# 1024 clip (66560 caps wired vnodes at ~260 MiB on 8 GiB RAM while preventing vnode jetsam).
 vmm-present = 1
 sleep-disabled = 1
 "kern.maxvnodes" = 66560

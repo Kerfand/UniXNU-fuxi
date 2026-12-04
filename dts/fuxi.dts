@@ -12,12 +12,13 @@
 
     memory@80000000 {
         device_type = "memory";
-        // Single contiguous XNU handoff window (verified 4 GiB slice inside the
-        // contiguous 9 GiB high DRAM bank 0x8c0000000..0xb00000000 on 12 GB fuxi).
+        // Single contiguous XNU handoff window (verified 8 GiB slice 0x8c0004000..0xac0004000
+        // inside the contiguous 9 GiB high DRAM bank 0x8c0000000..0xb00000000 on 12 GB fuxi,
+        // staying 926 MiB below the first high dynamic reservation mem_dump_region@0xafa000000).
         // Full Android RAM banks: 0x80000000+0xe00000, 0x811d0000+0x56e30000,
         // 0xd8140000+0x20000, 0xe7cb0000+0x18350000, 0x880000000+0x39d00000,
         // 0x8b9f00000+0x1e00000, 0x8c0000000+0xc0000000, 0x980000000+0x180000000.
-        reg = <0x9 0x00004000 0x1 0x00000000>;
+        reg = <0x8 0xc0004000 0x2 0x00000000>;
     };
 
     reserved-memory {
