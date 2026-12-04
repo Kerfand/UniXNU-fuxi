@@ -46,6 +46,14 @@ extern "C" volatile int sheng_watchdog_policy_status;
 extern "C" boolean_t disableConsoleOutput;
 extern "C" void proc_name(int pid, char *buf, int size);
 extern "C" void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes);
+extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
+extern "C" volatile uint32_t native_ufs_dpu_state;
+extern "C" volatile uint32_t native_ufs_dpu_check[8];
+extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
+extern "C" volatile uint32_t native_legacy_direct[14];
+extern "C" volatile uint32_t native_legacy_formats[10];
+extern "C" volatile uint32_t native_dpu_direct_info[16];
+extern "C" void native_legacy_direct_snapshot(void);
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -54,6 +62,33 @@ static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 static IOMemoryMap *usbScreenshotMapping;
 static IOBufferMemoryDescriptor *usbScreenshotBuffer;
+static struct qcom_usb_framebuffer usbScreenshotFb;
+
+static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
+                                    uint32_t *width, uint32_t *height) {
+    const auto *fb = static_cast<const struct qcom_usb_framebuffer *>(cookie);
+    if (!fb || !fb->pixels || !rgb || !width || !height || !fb->width || !fb->height) return 0;
+    const size_t rgbBytes = (size_t)fb->width * (size_t)fb->height * 3u;
+    if (capacity < rgbBytes || fb->stride < fb->width * 4u ||
+        (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
+    // When DPU direct scanout is active, copy the live IOSurface into boot memory first.
+    native_legacy_direct_snapshot();
+    uint8_t *dst = rgb;
+    for (uint32_t y = 0; y < fb->height; ++y) {
+        const volatile uint8_t *row = fb->pixels + (size_t)y * fb->stride;
+        for (uint32_t x = 0; x < fb->width; ++x) {
+            const uint8_t b = row[x * 4u + 0u];
+            const uint8_t g = row[x * 4u + 1u];
+            const uint8_t r = row[x * 4u + 2u];
+            *dst++ = r;
+            *dst++ = g;
+            *dst++ = b;
+        }
+    }
+    *width = fb->width;
+    *height = fb->height;
+    return 1;
+}
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
@@ -425,14 +460,16 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
             if (shotBuf && shotBuf->getBytesNoCopy()) {
                 qcom_usb_debug_set_screenshot_buffer(
                     reinterpret_cast<uint8_t *>(shotBuf->getBytesNoCopy()), rgbBytes);
+                usbScreenshotFb = fb;
                 mapping->retain();
-                if (qcom_usb_debug_register_framebuffer(&fb)) {
+                if (qcom_usb_debug_register_screenshot(fuxiUsbScreenshotCapture, &usbScreenshotFb)) {
                     usbScreenshotBuffer = shotBuf;
                     usbScreenshotMapping = mapping;
-                    IOLog("fuxi-usb: registered GOP framebuffer %ux%u stride=%u for USB screenshots (%zu B)\n",
+                    IOLog("fuxi-usb: registered direct-aware GOP screenshot %ux%u stride=%u (%zu B)\n",
                           width, height, fb.stride, rgbBytes);
                 } else {
                     qcom_usb_debug_set_screenshot_buffer(nullptr, 0);
+                    usbScreenshotFb = {};
                     mapping->release();
                     shotBuf->release();
                 }
@@ -521,6 +558,36 @@ void native_legacy_display_probe(void) {
     native_legacy_released = 1;
     native_legacy_stage = 8;
     native_legacy_display_checkpoint();
+}
+
+static void fuxiDpuDiagLog(unsigned sec) {
+    const volatile uint32_t *u = native_ufs_dpu_smmu;
+    const volatile uint32_t *c = native_ufs_dpu_check;
+    const volatile uint32_t *h = native_dpu_direct_info;
+    const volatile uint32_t *d = native_legacy_direct;
+    const volatile uint32_t *f = native_legacy_formats;
+    IOLog("[fuxi-dpu t=%us] smmu=0x%x info=0x%x s0=0x%x(smr=%x s2cr=%x cbar=%x sctlr=%x fsr=%x) chk=%x/%x fsr=%x->%x far=%x%08x fsynr=%x w=%uus live=%x/%x\n",
+          sec, native_ufs_dpu_state, u[0], u[4], u[5], u[6], u[7], u[9], u[22],
+          c[0], c[1], c[2], c[3], c[5], c[4], c[6], c[7],
+          native_ufs_dpu_live(0), native_ufs_dpu_live(1));
+    IOLog("[fuxi-dpu t=%us] hw=0x%x mdp=0x%x pipes=%u(0x%x,0x%x) mask=0x%x ctl=0x%x top=0x%x intfA=0x%x pipeA=0x%x boot=0x%x/%u sz=0x%x fmt=0x%x intf1=%x self=%uus\n",
+          sec, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+    IOLog("[fuxi-dpu t=%us] flips=%u map=%u fail=%u late=%u max=%uus avg=%uus drop=%u fb=%u boot=%u fence=%u(max=%uus to=%u slow=%u) | fmt bgra=%u bga=%u rgha=%u rej=%u(0x%x) dir=%u g8=%u g16=%u c8=%u c16=%u\n",
+          sec, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[6], d[7], d[8],
+          d[9], d[11], d[12], d[13],
+          f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+}
+
+static void fuxiDpuDiagThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "fuxi-dpu-diag");
+    static constexpr unsigned kDelaysMs[3] = {5000, 70000, 30000};
+    unsigned elapsed = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        IOSleep(kDelaysMs[i]);
+        elapsed += kDelaysMs[i] / 1000u;
+        fuxiDpuDiagLog(elapsed);
+    }
+    thread_terminate(current_thread());
 }
 
 static void fuxiDisplayDiagThread(void *, wait_result_t) {
@@ -664,6 +731,16 @@ void native_legacy_display_late_probe(void) {
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();
                         // Start SM8550 TSENS thermal sampler and 3-domain EPSS CPU/L3/LPDDR5X governor before GPU & launchd.
+                        {
+                            unsigned dpuMode = 0, dpuScanout = 0;
+                            PE_parse_boot_argn("dpu", &dpuMode, sizeof(dpuMode));
+                            PE_parse_boot_argn("dpu-scanout", &dpuScanout, sizeof(dpuScanout));
+                            if (dpuMode || dpuScanout) {
+                                thread_t dpuDiag = nullptr;
+                                if (kernel_thread_start(fuxiDpuDiagThread, nullptr, &dpuDiag) == KERN_SUCCESS)
+                                    thread_deallocate(dpuDiag);
+                            }
+                        }
                         sheng_thermal_probe();
                         sheng_cpufreq_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts

@@ -15,6 +15,138 @@ from pathlib import Path
 
 
 def adapt_fuxi_plugin(source):
+    # Include <mach-o/loader.h> for QuartzCore __TEXT,__text scanning in backboardd.
+    dlfcn_inc = '#include <dlfcn.h>'
+    if source.count(dlfcn_inc) != 1:
+        raise SystemExit('Cannot locate <dlfcn.h> include in NativeAdrenoMetalPlugin.mm')
+    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <mach-o/loader.h>', 1)
+
+    # Dynamic V57AP (iOS 27) fb-bgra=1 helper: locate IOMFBDisplay::framebuffer_pixel_format's
+    # CADeviceIsVirtualized branch inside QuartzCore's __TEXT,__text without hardcoding J820AP
+    # addresses, and fail closed unless exactly one candidate matches.
+    patch_fn_anchor = '[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {'
+    if source.count(patch_fn_anchor) != 1:
+        raise SystemExit('Cannot locate patchFramebufferBranch in NativeAdrenoMetalPlugin.mm')
+    fuxi_bgra_helper = r'''[[maybe_unused]] static bool fuxiHasFourCC(const uint32_t *insns, size_t lo, size_t hi, uint32_t fourcc) {
+    const uint32_t lo16 = fourcc & 0xffffu, hi16 = (fourcc >> 16) & 0xffffu;
+    const uint32_t movzLo = 0x52800000u | (lo16 << 5), movkHi = 0x72a00000u | (hi16 << 5);
+    const uint32_t movzHi = 0x52a00000u | (hi16 << 5), movkLo = 0x72800000u | (lo16 << 5);
+    for (size_t i = lo; i + 1 < hi; ++i) {
+        const uint32_t a = insns[i], b = insns[i + 1];
+        const uint32_t rd = a & 31u;
+        if ((a & 0xffffffe0u) == movzLo && (b & 0xffffffe0u) == movkHi && (b & 31u) == rd) return true;
+        if ((a & 0xffffffe0u) == movzHi && (b & 0xffffffe0u) == movkLo && (b & 31u) == rd) return true;
+        // Also allow 1 intervening instruction between movz and movk.
+        if (i + 2 < hi) {
+            const uint32_t c = insns[i + 2];
+            if ((a & 0xffffffe0u) == movzLo && (c & 0xffffffe0u) == movkHi && (c & 31u) == rd) return true;
+            if ((a & 0xffffffe0u) == movzHi && (c & 0xffffffe0u) == movkLo && (c & 31u) == rd) return true;
+        }
+    }
+    return false;
+}
+[[maybe_unused]] static unsigned patchFuxiFramebufferBranch(Gpu &gpu, void *caStartSym) {
+    if (!caStartSym) return 0x6E40;
+#if __has_feature(ptrauth_calls)
+    void *rawSym = ptrauth_strip(caStartSym, ptrauth_key_function_pointer);
+#else
+    void *rawSym = caStartSym;
+#endif
+    Dl_info dli = {};
+    if (!dladdr(rawSym, &dli) || !dli.dli_fbase) return 0x6E40;
+    const auto *mh = reinterpret_cast<const struct mach_header_64 *>(dli.dli_fbase);
+    if (mh->magic != MH_MAGIC_64) return 0x6E40;
+    const uint8_t *cmdPtr = reinterpret_cast<const uint8_t *>(mh + 1);
+    intptr_t slide = 0;
+    uintptr_t textStart = 0;
+    size_t textSize = 0;
+    for (uint32_t c = 0; c < mh->ncmds; ++c) {
+        const auto *lc = reinterpret_cast<const struct load_command *>(cmdPtr);
+        if (lc->cmd == LC_SEGMENT_64) {
+            const auto *seg = reinterpret_cast<const struct segment_command_64 *>(lc);
+            if (!strncmp(seg->segname, "__TEXT", 16)) {
+                slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
+                const auto *secs = reinterpret_cast<const struct section_64 *>(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; ++s) {
+                    if (!strncmp(secs[s].sectname, "__text", 16)) {
+                        textStart = static_cast<uintptr_t>(static_cast<intptr_t>(secs[s].addr) + slide);
+                        textSize = static_cast<size_t>(secs[s].size);
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        cmdPtr += lc->cmdsize;
+    }
+    const uintptr_t symAddr = reinterpret_cast<uintptr_t>(rawSym);
+    if (!textStart || textSize < 4096 || symAddr < textStart || symAddr >= textStart + textSize) return 0x6E40;
+    const auto *insns = reinterpret_cast<const uint32_t *>(textStart);
+    const size_t count = textSize / 4;
+    uintptr_t foundSite = 0;
+    uint32_t foundWord = 0;
+    unsigned foundCount = 0;
+    auto scan = [&](bool strict) {
+        foundSite = 0; foundWord = 0; foundCount = 0;
+        for (size_t i = 8; i + 8 < count; ++i) {
+            const uint32_t w = insns[i];
+            if (strict) {
+                if (w != 0x37000608u) continue;
+            } else {
+                if ((w & 0xfff80000u) != 0x37000000u) continue;
+                const uint32_t imm14 = (w >> 5) & 0x3fffu;
+                if (imm14 == 0 || imm14 >= 0x100u) continue;
+            }
+            const uint32_t rt = w & 31u;
+            bool hasLdrb = false;
+            for (size_t back = 1; back <= 6 && !hasLdrb; ++back) {
+                const uint32_t p = insns[i - back];
+                // ldrb wRt, [xRn, #imm12]
+                if ((p & 0xffc0001fu) == (0x39400000u | rt)) {
+                    const uint32_t rn = (p >> 5) & 31u;
+                    for (size_t b2 = back + 1; b2 <= back + 8 && b2 <= i; ++b2) {
+                        const uint32_t q = insns[i - b2];
+                        // adrp xRn, #page
+                        if ((q & 0x9f00001fu) == (0x90000000u | rn)) { hasLdrb = true; break; }
+                    }
+                }
+            }
+            if (!hasLdrb) continue;
+            const size_t lo = i > 256 ? i - 256 : 0;
+            const size_t hi = (i + 256 < count) ? i + 256 : count;
+            if (!fuxiHasFourCC(insns, lo, hi, 0x52476841u)) continue; // 'RGhA'
+            if (!fuxiHasFourCC(insns, lo, hi, 0x42475241u) && !fuxiHasFourCC(insns, lo, hi, 0x26424741u)) continue; // 'BGRA' or '&BGA'
+            foundSite = textStart + i * 4;
+            foundWord = w;
+            ++foundCount;
+        }
+    };
+    scan(true);
+    if (foundCount != 1) scan(false);
+    if (foundCount != 1) {
+        os_log_error(OS_LOG_DEFAULT, "fuxi fb-bgra scan: matches=%u (expected 1)", foundCount);
+        return 0x6E41;
+    }
+    const uint64_t unslid = static_cast<uint64_t>(static_cast<intptr_t>(foundSite) - slide);
+    if (foundWord == 0xd503201fu) return 0x6E42;
+    const vm_address_t page = foundSite & ~(uintptr_t)(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51;
+    const uint32_t nop = 0xd503201fu;
+    const bool wrote = vm_write(mach_task_self(), foundSite, (vm_offset_t)&nop, sizeof nop) == KERN_SUCCESS;
+    const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
+    sys_icache_invalidate((void *)foundSite, sizeof nop);
+    os_log_error(OS_LOG_DEFAULT, "fuxi fb-bgra patched unslid=0x%llx word=0x%08x wrote=%d rest=%d",
+                 (unsigned long long)unslid, foundWord, wrote ? 1 : 0, restored ? 1 : 0);
+    if (!wrote) return 0x6E52;
+    if (!restored) return 0x6E53;
+    char msg[64];
+    snprintf(msg, sizeof msg, "BGRA %llx %08x", (unsigned long long)unslid, foundWord);
+    streamText(gpu, msg);
+    return 0x6E42;
+}
+'''
+    source = source.replace(patch_fn_anchor, fuxi_bgra_helper + patch_fn_anchor, 1)
+
     # Match the service published by GpuPowerProbe, including when other
     # IOAcceleratorES providers are present in the iOS registry.
     service_selection = '        setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);'
@@ -118,6 +250,12 @@ def main():
                     '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
                 )
                 new_qc = (
+                    '#if !TARGET_OS_OSX\n'
+                    '        if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1")) {\n'
+                    '            if (void *caStart = dlsym(RTLD_DEFAULT, "CARenderServerStart"))\n'
+                    '                gpu->mark(patchFuxiFramebufferBranch(*gpu, caStart));\n'
+                    '        }\n'
+                    '#endif\n'
                     '#if 0 // Disabled J820AP hardcoded QuartzCore addresses on fuxi V57AP\n'
                     '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
                 )

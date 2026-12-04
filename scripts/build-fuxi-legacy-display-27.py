@@ -180,8 +180,246 @@ for i in range(BASE, len(slots)):
     else:
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
+def adapt_fuxi_legacy_display(source):
+    """Generalize SM8550 DPU 9.2 direct scanout in NativeLegacyDisplay.cpp for auto-discovery
+    (single/multi-pipe VIG/DMA, CTL 0..3, dynamic boot IOVA/stride, video and command-mode
+    CTL_FLUSH / CTL_START self-test) without modifying the upstream GopFramebuffer submodule.
+    """
+    replacements = [
+        (
+            'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
+            'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}\n'
+            '// Auto-discovered SM8550 DPU 9.2 direct-scanout hardware state for diagnostics:\n'
+            '// [0] status (0=off, 1=active flush-only, 2=active ctl-start, 0xdead000n=refused),\n'
+            '// [1] mdpVersion, [2] pipeCount, [3] pipe0Base, [4] pipe1Base, [5] flushMask,\n'
+            '// [6] ctlBase, [7] ctlTop, [8] ctlIntfActive, [9] ctlPipeActive,\n'
+            '// [10] bootIova, [11] bootStride, [12] pipe0SrcSize, [13] pipe0Format,\n'
+            '// [14] (intf1TimingEn&1) | ((intf1TearEn&1)<<8) | ((intf1AutoRef>>31)<<16) | ((intf2TimingEn&1)<<24),\n'
+            '// [15] selfTestLatchUs.\n'
+            'extern "C" {volatile uint32_t native_dpu_direct_info[16];}',
+        ),
+        (
+            '        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)\n'
+            '            return "VIG0 active IOVA scans the page";',
+            '        if(!directBoot && mdp && directPipeCount && directSlots[entry].iova &&\n'
+            '           mdp[(directPipes[0]+0x14)/4]==directSlots[entry].iova+directPipeOffsets[0])\n'
+            '            return "active pipe IOVA scans the page";',
+        ),
+        (
+            '    bool directOn=false,directBoot=true;\n'
+            '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;',
+            '    bool directOn=false,directBoot=true,directNeedStart=false;\n'
+            '    static constexpr unsigned kMaxDirectPipes=4;\n'
+            '    uint32_t directPipes[kMaxDirectPipes]={0x4000,0x6000,0,0};\n'
+            '    uint32_t directPipeOffsets[kMaxDirectPipes]={0,0,0,0};\n'
+            '    unsigned directPipeCount=0;\n'
+            '    uint32_t directCtlBase=0x15000,directCtlFlush=0x15018,directCtlStart=0x1501c,directFlushMask=0x3;\n'
+            '    uint32_t directBootIova=0xb8000000U,directBootStride=0x2fa0;',
+        ),
+        (
+            '    void startDirect() {\n'
+            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+            '        if(memory)memory->release();\n'
+            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+            '        IOWorkLoop *loop=getWorkLoop();\n'
+            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+            '            return;\n'
+            '        }\n'
+            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());',
+            '    void startDirect() {\n'
+            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+            '        PE_Video video={};\n'
+            '        if(PE_current_console(&video) || !video.v_baseAddr || video.v_baseAddr>0xffffffffull ||\n'
+            '           !video.v_rowBytes || video.v_rowBytes>0xffffull || !video.v_height) {\n'
+            '            native_dpu_direct_info[0]=0xdead0001u;\n'
+            '            return;\n'
+            '        }\n'
+            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+            '        if(memory)memory->release();\n'
+            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+            '        IOWorkLoop *loop=getWorkLoop();\n'
+            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+            '            native_dpu_direct_info[0]=0xdead0002u;\n'
+            '            return;\n'
+            '        }\n'
+            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+            '        directBootIova=uint32_t(video.v_baseAddr);\n'
+            '        directBootStride=uint32_t(video.v_rowBytes);\n'
+            '        const uint64_t bootBytes=video.v_rowBytes*video.v_height;\n'
+            '        struct PipeDesc { uint32_t base, flushBit; };\n'
+            '        static constexpr PipeDesc kAllPipes[10]={\n'
+            '            {0x04000u, 1u<<0}, {0x06000u, 1u<<1}, {0x08000u, 1u<<2}, {0x0a000u, 1u<<3},\n'
+            '            {0x24000u, 1u<<11}, {0x26000u, 1u<<12}, {0x28000u, 1u<<24}, {0x2a000u, 1u<<25},\n'
+            '            {0x2c000u, 1u<<13}, {0x2e000u, 1u<<14},\n'
+            '        };\n'
+            '        directPipeCount=0;\n'
+            '        directFlushMask=0;\n'
+            '        uint32_t pipe0SrcSize=0,pipe0Fmt=0;\n'
+            '        for(const PipeDesc &p:kAllPipes) {\n'
+            '            const uint32_t srcSize=mdp[(p.base+0x00u)/4];\n'
+            '            const uint32_t src0=mdp[(p.base+0x14u)/4];\n'
+            '            const uint32_t fmt=mdp[(p.base+0x30u)/4];\n'
+            '            if(!srcSize || src0<directBootIova || uint64_t(src0-directBootIova)>=bootBytes)continue;\n'
+            '            if(directPipeCount<kMaxDirectPipes) {\n'
+            '                directPipes[directPipeCount]=p.base;\n'
+            '                directPipeOffsets[directPipeCount]=src0-directBootIova;\n'
+            '                if(directPipeCount==0){pipe0SrcSize=srcSize;pipe0Fmt=fmt;}\n'
+            '                ++directPipeCount;\n'
+            '                directFlushMask|=p.flushBit;\n'
+            '            }\n'
+            '        }\n'
+            '        directCtlBase=0x15000u;\n'
+            '        uint32_t ctlTop=0,ctlIntfActive=0,ctlPipeActive=0;\n'
+            '        for(unsigned c=0;c<4;++c) {\n'
+            '            const uint32_t base=0x15000u+c*0x1000u;\n'
+            '            const uint32_t intfActive=mdp[(base+0xf4u)/4];\n'
+            '            if(intfActive) {\n'
+            '                directCtlBase=base;\n'
+            '                ctlTop=mdp[(base+0x14u)/4];\n'
+            '                ctlIntfActive=intfActive;\n'
+            '                ctlPipeActive=mdp[(base+0x12cu)/4];\n'
+            '                break;\n'
+            '            }\n'
+            '        }\n'
+            '        if(!ctlIntfActive) {\n'
+            '            ctlTop=mdp[(directCtlBase+0x14u)/4];\n'
+            '            ctlPipeActive=mdp[(directCtlBase+0x12cu)/4];\n'
+            '        }\n'
+            '        directCtlFlush=directCtlBase+0x18u;\n'
+            '        directCtlStart=directCtlBase+0x1cu;\n'
+            '        const uint32_t intf1Timing=mdp[(0x35000u+0x00u)/4];\n'
+            '        const uint32_t intf1Tear=mdp[(0x35000u+0x284u)/4];\n'
+            '        const uint32_t intf1Auto=mdp[(0x35000u+0x2b4u)/4];\n'
+            '        const uint32_t intf2Timing=mdp[(0x36000u+0x00u)/4];\n'
+            '        native_dpu_direct_info[1]=mdp[0];\n'
+            '        native_dpu_direct_info[2]=directPipeCount;\n'
+            '        native_dpu_direct_info[3]=directPipeCount>0?directPipes[0]:0;\n'
+            '        native_dpu_direct_info[4]=directPipeCount>1?directPipes[1]:0;\n'
+            '        native_dpu_direct_info[5]=directFlushMask;\n'
+            '        native_dpu_direct_info[6]=directCtlBase;\n'
+            '        native_dpu_direct_info[7]=ctlTop;\n'
+            '        native_dpu_direct_info[8]=ctlIntfActive;\n'
+            '        native_dpu_direct_info[9]=ctlPipeActive;\n'
+            '        native_dpu_direct_info[10]=directBootIova;\n'
+            '        native_dpu_direct_info[11]=directBootStride;\n'
+            '        native_dpu_direct_info[12]=pipe0SrcSize;\n'
+            '        native_dpu_direct_info[13]=pipe0Fmt;\n'
+            '        native_dpu_direct_info[14]=(intf1Timing&1u)|((intf1Tear&1u)<<8)|((intf1Auto>>31)<<16)|((intf2Timing&1u)<<24);\n'
+            '        if(!directPipeCount || !directFlushMask) {\n'
+            '            IOLog("NativeLegacyDisplay: dpu-direct refused (no active pipe scanning 0x%x, mdp=0x%x ctl=0x%x top=0x%x intf=0x%x)\\n",\n'
+            '                  directBootIova,mdp[0],directCtlBase,ctlTop,ctlIntfActive);\n'
+            '            loop->removeEventSource(fenceTimer);loop->removeEventSource(latchTimer);\n'
+            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+            '            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;mdp=nullptr;\n'
+            '            native_dpu_direct_info[0]=0xdead0003u;\n'
+            '            return;\n'
+            '        }\n'
+            '        directNeedStart=false;\n'
+            '        for(unsigned i=0;i<directPipeCount;++i) {\n'
+            '            mdp[(directPipes[i]+0x14u)/4]=directBootIova+directPipeOffsets[i];\n'
+            '            mdp[(directPipes[i]+0x24u)/4]=directBootStride&0xffffu;\n'
+            '        }\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        mdp[directCtlFlush/4]=directFlushMask;\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        auto waitFlushClear=[&]() -> uint32_t {\n'
+            '            const uint64_t t0=mach_absolute_time();\n'
+            '            for(unsigned spin=0;spin<800;++spin) {\n'
+            '                if(!(mdp[directCtlFlush/4]&directFlushMask)) {\n'
+            '                    uint64_t ns=0;\n'
+            '                    absolutetime_to_nanoseconds(mach_absolute_time()-t0,&ns);\n'
+            '                    return uint32_t(ns/1000);\n'
+            '                }\n'
+            '                IODelay(50);\n'
+            '            }\n'
+            '            return 0xffffffffu;\n'
+            '        };\n'
+            '        uint32_t latchedUs=waitFlushClear();\n'
+            '        if(latchedUs==0xffffffffu) {\n'
+            '            mdp[directCtlStart/4]=1u;\n'
+            '            __asm__ volatile("dsb sy" ::: "memory");\n'
+            '            latchedUs=waitFlushClear();\n'
+            '            if(latchedUs!=0xffffffffu)directNeedStart=true;\n'
+            '        }\n'
+            '        native_dpu_direct_info[15]=latchedUs;\n'
+            '        if(latchedUs==0xffffffffu) {\n'
+            '            IOLog("NativeLegacyDisplay: dpu-direct refused (latch timeout, pipes=%u mask=0x%x ctl=0x%x top=0x%x flush=0x%x intf=0x%x tear=%u auto=0x%x)\\n",\n'
+            '                  directPipeCount,directFlushMask,directCtlBase,ctlTop,mdp[directCtlFlush/4],ctlIntfActive,intf1Tear&1u,intf1Auto);\n'
+            '            loop->removeEventSource(fenceTimer);loop->removeEventSource(latchTimer);\n'
+            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+            '            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;mdp=nullptr;\n'
+            '            native_dpu_direct_info[0]=0xdead0004u;\n'
+            '            return;\n'
+            '        }\n'
+            '        native_dpu_direct_info[0]=directNeedStart?2u:1u;\n'
+            '        IOLog("NativeLegacyDisplay: dpu-direct active (%s, latch=%uus, pipes=%u[0x%x,0x%x] mask=0x%x ctl=0x%x top=0x%x boot=0x%x/%u intf1=%u/%u/%u)\\n",\n'
+            '              directNeedStart?"cmd-start":"flush-only",latchedUs,directPipeCount,directPipes[0],\n'
+            '              directPipeCount>1?directPipes[1]:0,directFlushMask,directCtlBase,ctlTop,directBootIova,directBootStride,\n'
+            '              intf1Timing&1u,intf1Tear&1u,intf1Auto>>31);',
+        ),
+        (
+            '    void flip(uint32_t iova,uint32_t stride) {\n'
+            '        shownStride=stride;\n'
+            '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        mdp[kCtlFlush/4]=0x3;\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '    }',
+            '    void flip(uint32_t iova,uint32_t stride) {\n'
+            '        shownStride=stride;\n'
+            '        for(unsigned i=0;i<directPipeCount;++i) {\n'
+            '            mdp[(directPipes[i]+0x14u)/4]=iova+directPipeOffsets[i];\n'
+            '            mdp[(directPipes[i]+0x24u)/4]=stride&0xffffu;\n'
+            '        }\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        mdp[directCtlFlush/4]=directFlushMask;\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        if(directNeedStart) {\n'
+            '            mdp[directCtlStart/4]=1u;\n'
+            '            __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        }\n'
+            '    }',
+        ),
+        (
+            '        const uint32_t flush=mdp[kCtlFlush/4];\n'
+            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
+            '        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;',
+            '        const uint32_t flush=mdp[directCtlFlush/4];\n'
+            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
+            '        const bool pending=(flush&directFlushMask)!=0, late=ns>=50000000ull;',
+        ),
+        (
+            '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
+            '        flip(directBootIova,directBootStride);directBoot=true;shownSlot=-1;',
+        ),
+    ]
+    for old, new in replacements:
+        require(source.count(old) == 1, f'Cannot locate NativeLegacyDisplay DPU anchor: {old[:80]!r}')
+        source = source.replace(old, new, 1)
+    return source
+
+
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+legacy_cpp = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+legacy_original = legacy_cpp.read_text()
+try:
+    legacy_cpp.write_text(adapt_fuxi_legacy_display(legacy_original))
+    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+finally:
+    legacy_cpp.write_text(legacy_original)
 
 
 def macho(data):
