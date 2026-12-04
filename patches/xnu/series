@@ -9,3 +9,4 @@ fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
 fuxi-adreno-sandbox.patch
 fuxi-qcom-usb-debug.patch
+fuxi-cpu-idle.patch

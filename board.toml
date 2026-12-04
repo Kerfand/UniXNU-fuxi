@@ -157,6 +157,11 @@ kernel_args = [
   "offline-hid-input=1",
   "offline-hid-home=1",
   "touch-hid=1",
+  "thermal=1",
+  "thermal-ms=200",
+  "cpufreq=4",
+  "cpufreq-boost=1",
+  "cpufreq-boost-max-c=85",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 

@@ -24,6 +24,7 @@ extern "C" {
 #include "QcomRpmh.h"
 #include "SmmuBypass.h"
 }
+#include "AppsSmmuLock.h"
 
 // NativeHidInput reads 12 slots and normalizes x from 0..30480 and y from 0..20320 to 0..32767.
 constexpr unsigned kPublishSlots = 12;
@@ -231,6 +232,8 @@ bool snapshot(Session &s) {
 }
 
 int rpmhSend(Session &s, const QcomRscLayout &layout, const uint32_t *addresses, const uint32_t *values, unsigned count) {
+    AppsSmmuLock tcsOwner;
+    if (!tcsOwner.ready()) return -16;
     QcomRpmhWrite writes[24];
     const uint32_t base = layout.tcs_stride * s.tcs;
     unsigned i = 0;

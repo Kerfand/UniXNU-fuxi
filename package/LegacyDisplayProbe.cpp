@@ -30,6 +30,8 @@ extern "C" void boot_progress_cancel_scanout(void);
 extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
 extern "C" void native_keystore_probe(void);
+extern "C" void sheng_thermal_probe(void);
+extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
@@ -661,6 +663,9 @@ void native_legacy_display_late_probe(void) {
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();
+                        // Start SM8550 TSENS thermal sampler and 3-domain EPSS CPU/L3/LPDDR5X governor before GPU & launchd.
+                        sheng_thermal_probe();
+                        sheng_cpufreq_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").
                         sheng_gpu_power_probe();
