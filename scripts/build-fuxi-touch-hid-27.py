@@ -25,7 +25,6 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
-from native_prelink import macho
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
@@ -84,6 +83,27 @@ def discriminator(name):
         b |= c << (8 * i)
     v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xff; rounds(4)
     return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xffff + 1
+
+
+def macho(data):
+    """Load commands, segments and sections of an arm64e relocatable object."""
+    magic, cpu, _, _, count = struct.unpack_from('<5I', data)
+    require(magic == 0xfeedfacf and cpu == 0x100000c, 'arm64e Mach-O object')
+    commands, segments, offset = [], [], 32
+    for _ in range(count):
+        command, size = struct.unpack_from('<2I', data, offset)
+        commands.append((command, offset, size))
+        if command == 0x19:
+            nsects = struct.unpack_from('<I', data, offset + 64)[0]
+            sections = []
+            for i in range(nsects):
+                at = offset + 72 + 80 * i
+                va, length, fileoff = struct.unpack_from('<QQI', data, at + 32)
+                sections.append({'name': data[at:at + 16].rstrip(b'\0').decode(), 'va': va, 'size': length,
+                                 'fileoff': fileoff, 'command_offset': at})
+            segments.append({'sections': sections})
+        offset += size
+    return {'commands': commands, 'segments': segments}
 
 
 def object_symbols(data):
