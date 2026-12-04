@@ -64,6 +64,7 @@ REQUIRED_EXPORTS = {
         'wait_drained',
         'register_screenshot',
         'register_framebuffer',
+        'set_screenshot_buffer',
     )
 }
 
@@ -155,10 +156,50 @@ def main() -> None:
         except (OSError, ValueError):
             previous_archive_sha = None
 
+    # Stage a build-private copy so we can fit XNU's V57AP fileset __DATA budget
+    # (<= 1.9 MiB total before com.apple.kec.Libm) without touching refer/QcomXnuUsbDebug:
+    #   1. Shrink static log ring from 4 MiB to 64 KiB.
+    #   2. Move the 16 MiB static screenshot buffer out of __DATA BSS into an IOKit-allocated
+    #      buffer supplied at runtime via qcom_usb_debug_set_screenshot_buffer().
+    staged = OUT / 'src'
+    if staged.exists():
+        shutil.rmtree(staged)
+    shutil.copytree(USB_ROOT, staged, ignore=shutil.ignore_patterns('.git', 'tests', 'tools', 'docs', 'patches'))
+
+    buf_hdr = staged / 'kernel/QcomUsbBuffer.h'
+    buf_text = buf_hdr.read_text()
+    old_log_def = '#define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)'
+    if old_log_def not in buf_text:
+        raise SystemExit(f'Expected {old_log_def!r} in {buf_hdr}')
+    buf_hdr.write_text(buf_text.replace(old_log_def, '#define SOC_USB_LOG_BUFFER_BYTES (64u * 1024u)', 1))
+
+    shot_src = staged / 'kernel/QcomUsbScreenshot.c'
+    shot_text = shot_src.read_text()
+    old_pixels = 'static uint8_t pixels[QUD_SCREENSHOT_MAX_BYTES];'
+    new_pixels = (
+        'static uint8_t *pixels;\n'
+        'static size_t pixels_capacity;\n'
+        'void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes);\n'
+        'void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes)\n'
+        '{\n'
+        '    pixels = buffer;\n'
+        '    pixels_capacity = buffer ? bytes : 0u;\n'
+        '}'
+    )
+    old_capture = 'if (!provider(provider_cookie, pixels, sizeof(pixels), &w, &h) || !dimensions(w, h)) return -2;'
+    new_capture = (
+        'if (!pixels || !pixels_capacity) return -1;\n'
+        '    if (!provider(provider_cookie, pixels, pixels_capacity, &w, &h) || !dimensions(w, h) ||\n'
+        '        (uint64_t)w * h * 3u > pixels_capacity) return -2;'
+    )
+    if old_pixels not in shot_text or old_capture not in shot_text:
+        raise SystemExit(f'Unexpected QcomUsbScreenshot.c layout in {shot_src}')
+    shot_src.write_text(shot_text.replace(old_pixels, new_pixels, 1).replace(old_capture, new_capture, 1))
+
     defines = [
-        '-I' + str(USB_ROOT),
-        '-I' + str(USB_ROOT / 'kernel'),
-        '-I' + str(USB_ROOT / 'include'),
+        '-I' + str(staged),
+        '-I' + str(staged / 'kernel'),
+        '-I' + str(staged / 'include'),
         f'-DQUD_SOC_HEADER="{SOC_PROFILE}"',
         '-Dmaster_cpu=boot_cpu_id',
         '-Wno-reserved-identifier',
@@ -168,7 +209,7 @@ def main() -> None:
         '-Wno-unknown-warning-option',
     ]
 
-    units = [(USB_ROOT / u, Path(u).stem) for u in UPSTREAM_UNITS]
+    units = [(staged / u, Path(u).stem) for u in UPSTREAM_UNITS]
     units.append((GLUE_SOURCE, GLUE_SOURCE.stem))
     objects: list[str] = []
     source_hashes = {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Xiaomi 13 (fuxi) GOP framebuffer and AppleKeyStore display probe for iOS 27 (24A446).
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -40,6 +41,7 @@ extern "C" volatile int native_keyevents_status;
 extern "C" volatile int sheng_watchdog_policy_status;
 extern "C" boolean_t disableConsoleOutput;
 extern "C" void proc_name(int pid, char *buf, int size);
+extern "C" void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes);
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -47,6 +49,7 @@ static IOService *gpuHandoffPresenter;
 static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 static IOMemoryMap *usbScreenshotMapping;
+static IOBufferMemoryDescriptor *usbScreenshotBuffer;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
@@ -412,13 +415,25 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
             fb.height = height;
             fb.stride = (uint32_t)shotVideo.v_rowBytes;
             fb.format = QCOM_USB_BGRA8888;
-            mapping->retain();
-            if (qcom_usb_debug_register_framebuffer(&fb)) {
-                usbScreenshotMapping = mapping;
-                IOLog("fuxi-usb: registered GOP framebuffer %ux%u stride=%u for USB screenshots\n",
-                      width, height, fb.stride);
-            } else {
-                mapping->release();
+            const size_t rgbBytes = (size_t)width * (size_t)height * 3u;
+            IOBufferMemoryDescriptor *shotBuf =
+                IOBufferMemoryDescriptor::withCapacity(rgbBytes, kIODirectionInOut);
+            if (shotBuf && shotBuf->getBytesNoCopy()) {
+                qcom_usb_debug_set_screenshot_buffer(
+                    reinterpret_cast<uint8_t *>(shotBuf->getBytesNoCopy()), rgbBytes);
+                mapping->retain();
+                if (qcom_usb_debug_register_framebuffer(&fb)) {
+                    usbScreenshotBuffer = shotBuf;
+                    usbScreenshotMapping = mapping;
+                    IOLog("fuxi-usb: registered GOP framebuffer %ux%u stride=%u for USB screenshots (%zu B)\n",
+                          width, height, fb.stride, rgbBytes);
+                } else {
+                    qcom_usb_debug_set_screenshot_buffer(nullptr, 0);
+                    mapping->release();
+                    shotBuf->release();
+                }
+            } else if (shotBuf) {
+                shotBuf->release();
             }
         }
     }
