@@ -53,6 +53,10 @@ crypto-hash-method = "sha2-384"
 
 [adt.chosen.u32]
 security-domain = 1
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
 # UniXNU 24A446 platform-only code policy.
 amfi-only-platform-code = 1
 "board-id" = 8

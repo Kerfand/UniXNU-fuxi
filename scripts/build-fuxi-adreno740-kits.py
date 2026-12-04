@@ -13,10 +13,10 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE
 
-# Xiaomi 13 (fuxi) official OS3.0.310.0.WMCCNXM vendor.img TrustZone-signed ZAP ELF
-# (squashed from a740_zap.mdt + .b00/.b01/.b02; supplied out-of-band via FUXI_A740_ZAP_MBN).
+# Xiaomi 13 (fuxi) production Xiaomi SecureBoot-signed ZAP ELF
+# (from modem / /vendor/firmware_mnt/image/a740_zap.mdt + .b00/.b01/.b02; supplied out-of-band via FUXI_A740_ZAP_MBN).
 FUXI_ZAP_BYTES = 12088
-FUXI_ZAP_SHA256 = '2015e9bb81b1f6efed11fdab0a5884b3f308ca41d50f4315e3ed2e36ee5e57f1'
+FUXI_ZAP_SHA256 = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
 
 c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))

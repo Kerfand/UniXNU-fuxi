@@ -650,39 +650,15 @@ void zapAndSecure() {
     if (lo >= hi || hi - lo > kZapBytes) {z[0] = -5; zapRow(); return;}
     const uint64_t ehdr = ph(0, 4), hashBytes = ph(hash, 4), hashOff = ph(hash, 1);
     if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {z[0] = -6; zapRow(); return;}
-    // Metadata: physically contiguous, 4K aligned, non-cacheable, < 4 GiB (Linux qcom_scm default 32-bit DMA mask).
-    // On fuxi, XNU's managed DRAM starts at 0x900004000 (> 4 GiB), so use a 4K-aligned scratch window inside the
-    // post-ExitBootServices UEFI DXE Heap (0xBAB00000..0xC7CC0000, normal HLOS RAM outside all DT no-map carveouts)
-    // unless overridden with gpu-zap-low=0.
+    // Metadata: physically contiguous, 4K aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
     z[0] = 2; zapRow();
     const size_t metaBytes = size_t((ehdr + hashBytes + 0xfff) & ~0xfffull);
-    constexpr uint64_t kZapMetaLowPhys = 0xC7000000ull;
-    unsigned zapLow = 1;
-    PE_parse_boot_argn("gpu-zap-low", &zapLow, sizeof zapLow);
-    uint64_t metaPhys = 0;
-    if (zapLow) {
-        IODeviceMemory *m = IODeviceMemory::withRange(kZapMetaLowPhys, metaBytes);
-        OSSharedPtr<IOMemoryMap> map;
-        if (m) {map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain); m->release();}
-        if (!map) {z[0] = -7; zapRow(); return;}
-        const uintptr_t va = static_cast<uintptr_t>(map->getVirtualAddress());
-        volatile uint8_t *meta = reinterpret_cast<volatile uint8_t *>(va);
-        for (size_t i = 0; i < metaBytes; ++i) meta[i] = 0;
-        for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
-        for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
-        for (size_t off = 0; off < metaBytes; off += 64) {
-            __asm__ volatile("dc civac, %0" :: "r"(va + off) : "memory");
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-        metaPhys = kZapMetaLowPhys;
-    } else {
-        if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return;}
-        uint8_t *meta = static_cast<uint8_t *>(gZapMetadata.mapping());
-        for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
-        for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
-        if (gZapMetadata.publishForDevice(0, metaBytes, true)) {z[0] = -8; zapRow(); return;}
-        metaPhys = gZapMetadata.spans()[0].physical;
-    }
+    if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return;}
+    uint8_t *meta = static_cast<uint8_t *>(gZapMetadata.mapping());
+    for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
+    for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
+    if (gZapMetadata.publishForDevice(0, metaBytes, true)) {z[0] = -8; zapRow(); return;}
+    const uint64_t metaPhys = gZapMetadata.spans()[0].physical;
     native_gpu_zap_phys = metaPhys;
     // qcom_scm_pas_init_image: ARGS(2, VAL, RW).
     z[0] = 3; zapRow();
