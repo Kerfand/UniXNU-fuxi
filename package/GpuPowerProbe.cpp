@@ -592,7 +592,6 @@ NativeAdrenoMemory gZapMetadata;
 extern "C" {
 // stage, init a0/result, mem_setup a0/result, auth a0/result, secure-mode fence result
 int32_t native_gpu_zap[8];
-uint64_t native_gpu_zap_phys;
 // per SMC (init, mem_setup, auth): milliseconds and INTERRUPTED resumes; free pages before the zap and 2 s after its last step
 uint32_t native_gpu_zap_cost[6], native_gpu_zap_free[2];
 extern unsigned int vm_page_free_count __attribute__((weak));
@@ -658,14 +657,9 @@ void zapAndSecure() {
     for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
     for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
     if (gZapMetadata.publishForDevice(0, metaBytes, true)) {z[0] = -8; zapRow(); return;}
-    const uint64_t metaPhys = gZapMetadata.spans()[0].physical;
-    native_gpu_zap_phys = metaPhys;
     // qcom_scm_pas_init_image: ARGS(2, VAL, RW).
     z[0] = 3; zapRow();
-    ScmRes r = scmCall(kScmPil(0x01), 2 | (2u << 6), kGpuPasId, metaPhys, 0);
-    // Keep both SCM results in the HUD even after the heartbeat reuses the ZAP row.
-    z[2] = int32_t(r.a0);
-    z[4] = int32_t(r.a1);
+    ScmRes r = scmCall(kScmPil(0x01), 2 | (2u << 6), kGpuPasId, gZapMetadata.spans()[0].physical, 0);
     z[1] = int32_t(r.a0 ? r.a0 : int64_t(r.a1)); native_gpu_zap_cost[0] = (r.ms & 0xffff) | (r.resumes << 16);
     if (r.a0 || r.a1 || zapLimit() < 2) {zapEnd(); return;}
     if (!relocate) z[3] = -99;   // m-99: no relocatable segment, so mem_setup was not called
@@ -2046,29 +2040,6 @@ void startHeartbeatThread() {
     thread_t thread = nullptr;
     if (kernel_thread_start(heartbeatThread, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); gHeartbeatThread = true;}
 }
-
-// RPTR can run ahead of the SQE. Attribute the wait only when the complete register-poll
-// packet ends at the sampled RPTR in the active kernel ring and BR has no IB in flight.
-bool sampleRingSramWait(uint32_t header, uint32_t rptr, uint32_t &status) {
-    constexpr uint32_t sramStatus = 0x050f;  // RBBM_PERFCTR_SRAM_INIT_STATUS
-    constexpr uint32_t wait[] = {0x70bc8006, 3, sramStatus, 0, 1, 1, 0};  // CP_WAIT_REG_MEM, WRITE_EQ
-    constexpr uint32_t packetWords = sizeof(wait) / sizeof(wait[0]);
-    constexpr uint32_t ringWords = GpuRingBytes / sizeof(uint32_t);
-    static_assert((ringWords & (ringWords - 1)) == 0 && ringWords >= packetWords, "invalid GPU ring size");
-    if (header != wait[0] || rptr >= ringWords || gpuRd(0x092a) || gpuRd(0x092d)) return false;
-
-    const uint32_t base = gpuRd(A740_CP_RB_BASE);
-    if ((base != GpuRingIova && base != GpuRing1Iova) || gpuRd(A740_CP_RB_BASE + 1)) return false;
-    const unsigned slot = base == GpuRingIova ? 1 : 9;
-    const auto *ring = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[slot]);
-    if (!ring || gGpuBuffers[slot].iova != base || gGpuBuffers[slot].bytes != GpuRingBytes) return false;
-    for (uint32_t i = 0; i < packetWords; ++i) {
-        if (ring[(rptr - packetWords + i) & (ringWords - 1)] != wait[i]) return false;
-    }
-    return ringRead(nullptr, sramStatus, &status) == 0 && gpuRd(A740_CP_RB_RPTR) == rptr &&
-           gpuRd(A740_CP_RB_BASE) == base && gpuRd(A740_CP_RB_BASE + 1) == 0;
-}
-
 void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
@@ -2080,8 +2051,7 @@ void heartbeat() {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
             // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
             // Rows are 47 characters, so IB bases show their low 24 bits.
-            const uint32_t rptr = gpuRd(A740_CP_RB_RPTR);
-            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), rptr,
+            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
                      gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
                      gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
             // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
@@ -2096,12 +2066,7 @@ void heartbeat() {
             uint32_t sqe[4];
             gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
             gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
-            uint32_t sram = 0;
-            if (sampleRingSramWait(sqe[1], rptr, sram)) {
-                snprintf(stall, sizeof stall, "Q br %x SRAM %08x bv %x %08x", sqe[0], sram, sqe[2], sqe[3]);
-            } else {
-                snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
-            }
+            snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
             setRow(2, stall);
         } else if (gxOn()) {
             // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.

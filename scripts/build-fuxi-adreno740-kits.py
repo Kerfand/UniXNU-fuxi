@@ -36,11 +36,10 @@ staged = out / 'fuxi-src'
 if staged.exists():
     shutil.rmtree(staged)
 shutil.copytree(driver, staged, ignore=shutil.ignore_patterns('.git'))
-for name in ('open-failure-hud.patch', 'cpu-table-replay.patch'):
+for name in ('cpu-table-replay.patch',):
     subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', DEVICE / 'patches/adreno740' / name],
                    cwd=staged, check=True)
 trace_hash = hashlib.sha256()
-trace_hash.update((DEVICE / 'package/FuxiGpuHud.h').read_bytes())
 for path in sorted(driver.glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
@@ -133,7 +132,7 @@ missing = [s for s in (
     '_ShengGmuColdStart', '_ShengGmuBuildStartup',
     '_ShengGmuCommandDbInputs', '_AdrenoFirmwarePlanGmu',
     '_ArmSmmu4KAttachStreams', '_ArmSmmu4KBindMmio', '_AdrenoPM4Type7',
-    '_NativeAdrenoGmuContextBringup', '_fuxi_adreno_copy_hud',
+    '_NativeAdrenoGmuContextBringup',
 ) if (' T ' + s) not in defined and (' S ' + s) not in defined]
 if missing:
     sys.exit('Required kit definitions absent: ' + ', '.join(missing))

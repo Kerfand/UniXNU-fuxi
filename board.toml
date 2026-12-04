@@ -149,7 +149,6 @@ kernel_args = [
   "fb-bgra=1",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "gpu-hud=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 

@@ -14,7 +14,6 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
-#include "FuxiGpuHud.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -32,12 +31,8 @@ extern "C" void native_keystore_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
-extern "C" uint64_t native_gpu_zap_phys;
-extern "C" volatile uint32_t native_adreno_cp_aperture[4];
-extern "C" char native_gpu_coherence_row[120];
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
 extern "C" char boot_progress_ext[8][48];
-extern "C" char boot_progress_ext_wide[2][112];
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" volatile uint32_t native_keyevents_stage, native_aks_opens, native_aks_calls;
 extern "C" volatile int native_keyevents_status;
@@ -320,168 +315,6 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
     }
 }
 
-static uint32_t gopRowBytes;
-
-static bool gpuHudEnabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        unsigned v = 0;
-        PE_parse_boot_argn("gpu-hud", &v, sizeof(v));
-        cached = (v == 1) ? 1 : 0;
-    }
-    return cached != 0;
-}
-
-// Compact 5x7 ASCII glyph table (columns, LSB = top row) for ASCII 0x20..0x5F (lowercase folds to upper).
-static const uint8_t kHudFont5x7[64][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, // ' '
-    {0x00,0x00,0x5f,0x00,0x00}, // '!'
-    {0x00,0x07,0x00,0x07,0x00}, // '"'
-    {0x14,0x7f,0x14,0x7f,0x14}, // '#'
-    {0x24,0x2a,0x7f,0x2a,0x12}, // '$'
-    {0x23,0x13,0x08,0x64,0x62}, // '%'
-    {0x36,0x49,0x55,0x22,0x50}, // '&'
-    {0x00,0x05,0x03,0x00,0x00}, // '''
-    {0x00,0x1c,0x22,0x41,0x00}, // '('
-    {0x00,0x41,0x22,0x1c,0x00}, // ')'
-    {0x14,0x08,0x3e,0x08,0x14}, // '*'
-    {0x08,0x08,0x3e,0x08,0x08}, // '+'
-    {0x00,0x50,0x30,0x00,0x00}, // ','
-    {0x08,0x08,0x08,0x08,0x08}, // '-'
-    {0x00,0x60,0x60,0x00,0x00}, // '.'
-    {0x20,0x10,0x08,0x04,0x02}, // '/'
-    {0x3e,0x51,0x49,0x45,0x3e}, // '0'
-    {0x00,0x42,0x7f,0x40,0x00}, // '1'
-    {0x42,0x61,0x51,0x49,0x46}, // '2'
-    {0x21,0x41,0x45,0x4b,0x31}, // '3'
-    {0x18,0x14,0x12,0x7f,0x10}, // '4'
-    {0x27,0x45,0x45,0x45,0x39}, // '5'
-    {0x3c,0x4a,0x49,0x49,0x30}, // '6'
-    {0x01,0x71,0x09,0x05,0x03}, // '7'
-    {0x36,0x49,0x49,0x49,0x36}, // '8'
-    {0x06,0x49,0x49,0x29,0x1e}, // '9'
-    {0x00,0x36,0x36,0x00,0x00}, // ':'
-    {0x00,0x56,0x36,0x00,0x00}, // ';'
-    {0x08,0x14,0x22,0x41,0x00}, // '<'
-    {0x14,0x14,0x14,0x14,0x14}, // '='
-    {0x00,0x41,0x22,0x14,0x08}, // '>'
-    {0x02,0x01,0x51,0x09,0x06}, // '?'
-    {0x32,0x49,0x79,0x41,0x3e}, // '@'
-    {0x7e,0x11,0x11,0x11,0x7e}, // 'A'
-    {0x7f,0x49,0x49,0x49,0x36}, // 'B'
-    {0x3e,0x41,0x41,0x41,0x22}, // 'C'
-    {0x7f,0x41,0x41,0x22,0x1c}, // 'D'
-    {0x7f,0x49,0x49,0x49,0x41}, // 'E'
-    {0x7f,0x09,0x09,0x09,0x01}, // 'F'
-    {0x3e,0x41,0x49,0x49,0x7a}, // 'G'
-    {0x7f,0x08,0x08,0x08,0x7f}, // 'H'
-    {0x00,0x41,0x7f,0x41,0x00}, // 'I'
-    {0x20,0x40,0x41,0x3f,0x01}, // 'J'
-    {0x7f,0x08,0x14,0x22,0x41}, // 'K'
-    {0x7f,0x40,0x40,0x40,0x40}, // 'L'
-    {0x7f,0x02,0x0c,0x02,0x7f}, // 'M'
-    {0x7f,0x04,0x08,0x10,0x7f}, // 'N'
-    {0x3e,0x41,0x41,0x41,0x3e}, // 'O'
-    {0x7f,0x09,0x09,0x09,0x06}, // 'P'
-    {0x3e,0x41,0x51,0x21,0x5e}, // 'Q'
-    {0x7f,0x09,0x19,0x29,0x46}, // 'R'
-    {0x46,0x49,0x49,0x49,0x31}, // 'S'
-    {0x01,0x01,0x7f,0x01,0x01}, // 'T'
-    {0x3f,0x40,0x40,0x40,0x3f}, // 'U'
-    {0x1f,0x20,0x40,0x20,0x1f}, // 'V'
-    {0x3f,0x40,0x38,0x40,0x3f}, // 'W'
-    {0x63,0x14,0x08,0x14,0x63}, // 'X'
-    {0x07,0x08,0x70,0x08,0x07}, // 'Y'
-    {0x61,0x51,0x49,0x45,0x43}, // 'Z'
-    {0x00,0x7f,0x41,0x41,0x00}, // '['
-    {0x02,0x04,0x08,0x10,0x20}, // '\'
-    {0x00,0x41,0x41,0x7f,0x00}, // ']'
-    {0x04,0x02,0x01,0x02,0x04}, // '^'
-    {0x40,0x40,0x40,0x40,0x40}, // '_'
-};
-
-static void fuxiHudPutLine(uint8_t *fb, uint64_t fbBytes, uint32_t width, uint32_t height, uint32_t rowBytes,
-                           uint32_t y0, const char *text, uint32_t fg, uint32_t bg) {
-    const uint32_t scale = 2;
-    const uint32_t bandH = 8 * scale;
-    if (y0 + bandH > height) return;
-    for (uint32_t dy = 0; dy < bandH; ++dy) {
-        const uint64_t off = (uint64_t)(y0 + dy) * rowBytes;
-        if (off + (uint64_t)width * 4 > fbBytes) return;
-        uint32_t *dst = reinterpret_cast<uint32_t *>(fb + off);
-        for (uint32_t x = 0; x < width; ++x) dst[x] = bg;
-    }
-    uint32_t x0 = 12;
-    for (unsigned idx = 0; text[idx] && x0 + 6 * scale <= width; ++idx, x0 += 6 * scale) {
-        unsigned char c = static_cast<unsigned char>(text[idx]);
-        if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
-        if (c < 0x20 || c > 0x5f) c = '?';
-        const uint8_t *glyph = kHudFont5x7[c - 0x20];
-        for (uint32_t col = 0; col < 5; ++col) {
-            const uint8_t bits = glyph[col];
-            for (uint32_t row = 0; row < 7; ++row) {
-                if (!((bits >> row) & 1)) continue;
-                for (uint32_t sy = 0; sy < scale; ++sy) {
-                    const uint64_t off = (uint64_t)(y0 + row * scale + sy) * rowBytes + (uint64_t)(x0 + col * scale) * 4;
-                    if (off + scale * 4 > fbBytes) continue;
-                    uint32_t *dst = reinterpret_cast<uint32_t *>(fb + off);
-                    for (uint32_t sx = 0; sx < scale; ++sx) dst[sx] = fg;
-                }
-            }
-        }
-    }
-}
-
-static void fuxiDrawGpuHud(void) {
-    if (!gpuHudEnabled()) return;
-    const uint64_t va = native_legacy_gop_virtual;
-    const uint64_t bytes = native_legacy_gop_bytes;
-    const uint32_t w = native_legacy_gop_width;
-    const uint32_t h = native_legacy_gop_height;
-    const uint32_t rb = gopRowBytes ? gopRowBytes : (w * 4);
-    if (!va || !bytes || w < 320 || h < 400 || rb < w * 4) return;
-    uint8_t *fb = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(va));
-    const uint32_t bg = 0xFF0C1424u;
-    const uint32_t yStart = 120;
-    char line[96];
-    snprintf(line, sizeof(line), "GPU ST=%x M=%u D=%u AD=%d/%x Z=%d(%d,%d,%d,%d) XF=%u FB=%u",
-             (unsigned)native_gpu_power_stage, (unsigned)native_gpu_metal_stage, (unsigned)native_gpu_probe_done,
-             (int)native_gpu_addon_stage, (unsigned)native_gpu_addon_status,
-             (int)native_gpu_zap[0], (int)native_gpu_zap[1], (int)native_gpu_zap[3], (int)native_gpu_zap[5], (int)native_gpu_zap[7],
-             (unsigned)native_legacy_transfer_calls, (unsigned)native_legacy_gpu_fallbacks);
-    fuxiHudPutLine(fb, bytes, w, h, rb, yStart, line, 0xFFFFFF40u, bg);
-    for (unsigned slot = 2; slot < 8; ++slot) {
-        snprintf(line, sizeof(line), "%u: %.47s", slot, boot_progress_ext[slot][0] ? boot_progress_ext[slot] : "-");
-        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + (slot - 1) * 16, line, 0xFFFFFFFFu, bg);
-    }
-    snprintf(line, sizeof(line), "W0: %.80s", boot_progress_ext_wide[0][0] ? boot_progress_ext_wide[0] : "-");
-    fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 7 * 16, line, 0xFF80FF80u, bg);
-    snprintf(line, sizeof(line), "W1: %.80s", boot_progress_ext_wide[1][0] ? boot_progress_ext_wide[1] : "-");
-    fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 8 * 16, line, 0xFF80FFFFu, bg);
-    snprintf(line, sizeof(line), "ZAP Z=%d PA=%llX X0=%08X X1=%08X AP=%X/%X/%X/%X",
-             (int)native_gpu_zap[0], (unsigned long long)native_gpu_zap_phys,
-             (unsigned)native_gpu_zap[2], (unsigned)native_gpu_zap[4],
-             (unsigned)native_adreno_cp_aperture[0], (unsigned)native_adreno_cp_aperture[1],
-             (unsigned)native_adreno_cp_aperture[2], (unsigned)native_adreno_cp_aperture[3]);
-    fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 9 * 16, line, 0xFFFFFF40u, bg);
-    if (native_gpu_coherence_row[0]) {
-        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 10 * 16, native_gpu_coherence_row, 0xFF80FFFFu, bg);
-    }
-    FuxiGpuHud gpu;
-    if (fuxi_adreno_copy_hud(gpu)) {
-        const char *rows[] = {
-            gpu.open[0][0] ? gpu.open[0] : "OPEN BACKBOARDD -",
-            gpu.open[1][0] ? gpu.open[1] : "OPEN OTHER -",
-            gpu.hang[0] ? gpu.hang : "HANG -",
-            gpu.recovery[0] ? gpu.recovery : "REC -",
-            gpu.check[0] ? gpu.check : "CHECK -",
-        };
-        for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; ++i)
-            fuxiHudPutLine(fb, bytes, w, h, rb, yStart + (11 + i) * 16, rows[i], 0xFFFFFFFFu, bg);
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
     native_legacy_transfer_calls = native_legacy_transfer_calls + 1;
     if (status == kIOReturnSuccess) native_legacy_swap_stage(2);
@@ -494,7 +327,6 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
                  (unsigned)status, native_legacy_prepare_reason, native_legacy_prepare_attempts);
         boot_progress_stage(message);
     }
-    fuxiDrawGpuHud();
 }
 
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
@@ -551,13 +383,6 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     native_legacy_gop_bytes = mapping->getLength();
     native_legacy_gop_width = width;
     native_legacy_gop_height = height;
-    {
-        PE_Video rowVideo = {};
-        if (!PE_current_console(&rowVideo) && rowVideo.v_rowBytes >= width * 4 && rowVideo.v_rowBytes <= 65536)
-            gopRowBytes = (uint32_t)rowVideo.v_rowBytes;
-        else
-            gopRowBytes = width * 4;
-    }
     if (!diagnosticAnchorMapping) {
         PE_Video anchorVideo = {};
         if (!PE_current_console(&anchorVideo) && anchorVideo.v_depth == 32 &&
@@ -655,38 +480,38 @@ void native_legacy_display_probe(void) {
 }
 
 static void fuxiDisplayDiagThread(void *, wait_result_t) {
-    // Periodically refresh the GOP GPU HUD overlay when gpu-hud=1 (covers idle screens and pre-transfer boot).
-    for (unsigned sec = 0; sec < 180; ++sec) {
-        fuxiDrawGpuHud();
-        IOSleep(1000);
-        if ((sec == 45 || sec == 75) && native_legacy_transfer_calls == 0) {
-            if (sec == 45) {
-                disableConsoleOutput = FALSE;
-                PE_initialize_console(nullptr, kPETextMode);
-            }
-            PE_Video v = {};
-            int vrc = PE_current_console(&v);
-            printf("\n=== fuxi-display-diag (t=%us, xfer=0) ===\n", sec);
-            printf("display: stage=%u meta=%d init=%u surf=%d/%u dt=%u probe=%u start=%u scale=%d\n",
-                   native_legacy_stage, native_legacy_meta_status, native_legacy_init_result,
-                   native_legacy_surface_status, native_legacy_surface_found, native_legacy_dt_attached,
-                   native_legacy_probe_match, native_legacy_start_result, native_legacy_unit_scale_status);
-            printf("video: rc=%d base=%llx disp=%lu row=%lu %lux%lu depth=%lu gop=%llx/%llu (%ux%u)\n",
-                   vrc, (unsigned long long)v.v_baseAddr, (unsigned long)v.v_display, (unsigned long)v.v_rowBytes,
-                   (unsigned long)v.v_width, (unsigned long)v.v_height, (unsigned long)v.v_depth,
-                   (unsigned long long)native_legacy_gop_physical, (unsigned long long)native_legacy_gop_bytes,
-                   native_legacy_gop_width, native_legacy_gop_height);
-            printf("aks: stage=%u status=0x%x opens=%u calls=%u | watchdog_policy=%d\n",
-                   native_keyevents_stage, (unsigned)native_keyevents_status,
-                   native_aks_opens, native_aks_calls, sheng_watchdog_policy_status);
-            printf("gpu: stage=0x%x metal=%u done=%u addon=%d/0x%x zap=%d(%d,%d,%d,%d)\n",
-                   native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done,
-                   native_gpu_addon_stage, (unsigned)native_gpu_addon_status,
-                   native_gpu_zap[0], native_gpu_zap[1], native_gpu_zap[3], native_gpu_zap[5], native_gpu_zap[7]);
-            for (unsigned slot = 2; slot < 8; ++slot) {
-                if (boot_progress_ext[slot][0]) printf("gpu-row[%u]: %.47s\n", slot, boot_progress_ext[slot]);
-            }
+    // Only switch to text console if zero frames have transferred after 45 s (and repeat once at 75 s).
+    IOSleep(45000);
+    for (unsigned round = 0; round < 2; ++round) {
+        if (native_legacy_transfer_calls != 0) break;
+        const unsigned sec = round == 0 ? 45 : 75;
+        if (round == 0) {
+            disableConsoleOutput = FALSE;
+            PE_initialize_console(nullptr, kPETextMode);
         }
+        PE_Video v = {};
+        int vrc = PE_current_console(&v);
+        printf("\n=== fuxi-display-diag (t=%us, xfer=0) ===\n", sec);
+        printf("display: stage=%u meta=%d init=%u surf=%d/%u dt=%u probe=%u start=%u scale=%d\n",
+               native_legacy_stage, native_legacy_meta_status, native_legacy_init_result,
+               native_legacy_surface_status, native_legacy_surface_found, native_legacy_dt_attached,
+               native_legacy_probe_match, native_legacy_start_result, native_legacy_unit_scale_status);
+        printf("video: rc=%d base=%llx disp=%lu row=%lu %lux%lu depth=%lu gop=%llx/%llu (%ux%u)\n",
+               vrc, (unsigned long long)v.v_baseAddr, (unsigned long)v.v_display, (unsigned long)v.v_rowBytes,
+               (unsigned long)v.v_width, (unsigned long)v.v_height, (unsigned long)v.v_depth,
+               (unsigned long long)native_legacy_gop_physical, (unsigned long long)native_legacy_gop_bytes,
+               native_legacy_gop_width, native_legacy_gop_height);
+        printf("aks: stage=%u status=0x%x opens=%u calls=%u | watchdog_policy=%d\n",
+               native_keyevents_stage, (unsigned)native_keyevents_status,
+               native_aks_opens, native_aks_calls, sheng_watchdog_policy_status);
+        printf("gpu: stage=0x%x metal=%u done=%u addon=%d/0x%x zap=%d(%d,%d,%d,%d)\n",
+               native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done,
+               native_gpu_addon_stage, (unsigned)native_gpu_addon_status,
+               native_gpu_zap[0], native_gpu_zap[1], native_gpu_zap[3], native_gpu_zap[5], native_gpu_zap[7]);
+        for (unsigned slot = 2; slot < 8; ++slot) {
+            if (boot_progress_ext[slot][0]) printf("gpu-row[%u]: %.47s\n", slot, boot_progress_ext[slot]);
+        }
+        if (round == 0) IOSleep(30000);
     }
     thread_terminate(current_thread());
 }

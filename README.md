@@ -3,12 +3,12 @@
 小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
 
 - **目标系统输入**：iPhone 17 标准版（`iPhone18,3` / `V57AP`），iOS 27.0.1（`24A446`，`arm64e`），XNU 编译基线 `12377.121.6`。
-- **当前状态（真机实测已跑通 iOS 27 完整早期用户态启动）**：
-  - ✅ **UEFI 与帧缓冲控制台**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存 + `Video[1]=0` 文本控制台）+ `FuxiPayloadRamDiskDxe`。
-  - ✅ **内核与 ARM64e 运行时**：8 核 SMP（SM8550 `Affinity1` MPIDR 掩码）、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region（`0x180000000..0x380000000`，适配超过 6 GiB 的 V57AP `dyld_shared_cache_arm64e`）、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID、以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定。
-  - ✅ **存储与三卷挂载**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 32 GiB `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验，挂载 `Rave24A446.V57OS` 根卷、联合挂载 `Rave24A446.V57SystemCryptex` 到 `/`（`dyld_flags |= 8` 跳过 `Libignition`），并通过 `NativeRamBlock` 挂载 512 MiB 纯内存稀疏可写 APFS `Data` 卷到 `/private/var`（零 UFS 写入）。
-  - ✅ **iOS 27 用户态引导**：`dyld_shared_cache_arm64e` 全局映射成功，`/sbin/launchd`（PID 1）完整跑通 `mount-phase-2`、`init-with-data-volume`、`fips`、`keybag`、`usermanagerd`、`xpcroleaccountd`、`auearlyboot`、`aidearlyboot`、`tzinit`、`sysstatuscheck`、`launchd_cache_loader`（AMFI TrustCache 校验通过并成功下发 cache），输出 `Early boot complete. Continuing system boot.` 并开始批量拉起 `xpcproxy` 等系统守护进程。
-  - 🚧 **后续阶段**：图形显示合成（`GopFramebuffer` / `IOMobileGraphicsFamily`）、GPU 加速（`Adreno740` / `AdrenoMetal`）、触摸屏、USB（`QcomDwc3`）、持久化 Data 分区、无线与音频。完整记录见 [porting.toml](porting.toml)。
+- **当前状态（真机实测已点亮 iOS 27.0.1 Adreno 740 Metal 硬件加速 SpringBoard 桌面）**：
+  - ✅ **UEFI 与帧缓冲**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存）+ `FuxiPayloadRamDiskDxe`（4 GiB 高位 DRAM 窗口 `0x900004000`）。
+  - ✅ **内核与 ARM64e 运行时**：8 核 SMP（SM8550 `Affinity1` MPIDR 掩码）、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region（`0x180000000..0x380000000`）、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID，以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定与 `CASecureIndicatorLayer` text-fixup。
+  - ✅ **存储与三卷挂载**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 32 GiB `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验，挂载 `Rave24A446.V57OS` 与 `Rave24A446.V57SystemCryptex`，并通过 `NativeRamBlock` 挂载 2 GiB 纯内存稀疏可写 APFS `Data` 卷（零 UFS 写入）。
+  - ✅ **图形显示与 Adreno 740 Metal 加速**：`GopFramebuffer`（`NativeLegacyDisplay` 1080×2400@3x）+ `AppleKeyStoreState` + `Adreno740`（GCC / GPUCC / GMU / GX / GPU SMMU / SQE / 小米量产签名 `a740_zap.mbn` 认证退出安全模式 / IO 一致性 / DCVS）+ `NativeAdrenoMetal`（Turnip Darwin + `metal2vulkan` + `AirNir`），通过开发机 `/chosen` 属性与 `--skip-setup` 直接跳过 Hello 进入彩色 SpringBoard 主屏幕。
+  - 🚧 **后续阶段**：桌面流畅度与持久化 shader cache（持久化 Data 分区 / DPU 直接扫描输出）、触摸屏驱动（HID Input）、USB（`QcomDwc3`）、电源管理与背光、无线与音频。完整记录见 [porting.toml](porting.toml)。
 
 ---
 
@@ -16,7 +16,9 @@
 
 由于 iOS 27 (`24A446`) 为全栈 `arm64e`（依赖 Apple Xcode Clang / `ld64` / `iPhoneOS SDK` 以及 macOS 原生 `aea` 与 `hdiutil`），推荐直接使用仓库内置的 [.github/workflows/package.yml](.github/workflows/package.yml) 在 `macos-26` 上构建：
 
-1. 在你的 fork 仓库 Settings → Secrets 中配置 `UNIXNU_UNIQUE_CHIP_ID`（8–16 位十六进制设备种子）。
+1. 在你的 fork 仓库 Settings → Secrets 中配置：
+   - `UNIXNU_UNIQUE_CHIP_ID`（8–16 位十六进制设备种子）
+   - `FUXI_A740_ZAP_MBN_B64`（从小米 13 手机 `/vendor/firmware_mnt/image/a740_zap.{mdt,b00,b01,b02}` 拼接得到的 12,088 字节小米量产签名 `a740_zap.mbn` 的 base64，不入库）
 2. 打开 Actions → **package** → **Run workflow**：
    - `os`：`ios-27.0.1-24A446-v57ap`
    - 仅需构建启动镜像（`boot.img`、`payload.img`、`kernel.macho`、`fuxi-data.dbr`）：保持 `root_image=false`、`root_image_only=false`。
@@ -72,7 +74,7 @@ cd ~/unixnu/UniXNU
 ../UniXNU-fuxi/scripts/package.sh --os ios-27.0.1-24A446-v57ap --check --no-deps
 ```
 
-该检查会校验 `fuxi_defconfig` 与全部 82 个内核补丁的应用顺序（不触发编译）。
+该检查会校验 `fuxi_defconfig` 与全部 84 个内核补丁的应用顺序（不触发编译）。
 
 ### 4. 生成 Data Seed 与构建完整包（macOS）
 
@@ -84,11 +86,11 @@ static=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . S
 systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . "Cryptex1,SystemTrustCache" | tail -n 1)
 python3 ../UniXNU/scripts/bundle-ipsw-trust.py /tmp/apple-trust.bundle "$static" "$systemos"
 
-# 2. 生成 512 MiB 纯内存稀疏 APFS Data seed 并自动绑定其卷 UUID 到 configs/fuxi_defconfig
+# 2. 生成 2 GiB 纯内存稀疏 APFS Data seed 并自动绑定其卷 UUID 到 configs/fuxi_defconfig
 python3 scripts/prepare-fuxi-data-seed.py \
   --os ios-27.0.1-24A446-v57ap \
   --output /tmp/fuxi-data.dbr \
-  --mib 512 \
+  --mib 2048 \
   --skip-setup \
   --update-defconfig configs/fuxi_defconfig
 
