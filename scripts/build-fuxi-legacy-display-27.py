@@ -303,6 +303,7 @@ extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
 #include "FuxiGpuHud.h"
 extern "C" bool fuxi_adreno_copy_hud(FuxiGpuHud &) {return false;}
+extern "C" volatile uint32_t native_adreno_cp_aperture[4] = {};
 extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''

@@ -33,7 +33,9 @@ sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 objects = []
 driver = ROOT / 'drivers/Adreno740'
 staged = out / 'fuxi-src'
-shutil.copytree(driver, staged, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+if staged.exists():
+    shutil.rmtree(staged)
+shutil.copytree(driver, staged, ignore=shutil.ignore_patterns('.git'))
 for name in ('open-failure-hud.patch', 'cpu-table-replay.patch'):
     subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', DEVICE / 'patches/adreno740' / name],
                    cwd=staged, check=True)

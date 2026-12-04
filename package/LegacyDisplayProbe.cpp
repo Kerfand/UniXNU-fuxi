@@ -32,6 +32,8 @@ extern "C" void native_keystore_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
+extern "C" uint64_t native_gpu_zap_phys;
+extern "C" volatile uint32_t native_adreno_cp_aperture[4];
 extern "C" char native_gpu_coherence_row[120];
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
 extern "C" char boot_progress_ext[8][48];
@@ -456,11 +458,12 @@ static void fuxiDrawGpuHud(void) {
     fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 7 * 16, line, 0xFF80FF80u, bg);
     snprintf(line, sizeof(line), "W1: %.80s", boot_progress_ext_wide[1][0] ? boot_progress_ext_wide[1] : "-");
     fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 8 * 16, line, 0xFF80FFFFu, bg);
-    if (native_gpu_zap[0] == 3 && native_gpu_zap[1]) {
-        snprintf(line, sizeof(line), "ZAP INIT X0=%08X X1=%08X",
-                 (unsigned)native_gpu_zap[2], (unsigned)native_gpu_zap[4]);
-        fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 9 * 16, line, 0xFFFFFF40u, bg);
-    }
+    snprintf(line, sizeof(line), "ZAP Z=%d PA=%llX X0=%08X X1=%08X AP=%X/%X/%X/%X",
+             (int)native_gpu_zap[0], (unsigned long long)native_gpu_zap_phys,
+             (unsigned)native_gpu_zap[2], (unsigned)native_gpu_zap[4],
+             (unsigned)native_adreno_cp_aperture[0], (unsigned)native_adreno_cp_aperture[1],
+             (unsigned)native_adreno_cp_aperture[2], (unsigned)native_adreno_cp_aperture[3]);
+    fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 9 * 16, line, 0xFFFFFF40u, bg);
     if (native_gpu_coherence_row[0]) {
         fuxiHudPutLine(fb, bytes, w, h, rb, yStart + 10 * 16, native_gpu_coherence_row, 0xFF80FFFFu, bg);
     }
