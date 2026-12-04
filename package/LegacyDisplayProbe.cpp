@@ -648,10 +648,8 @@ void native_legacy_display_late_probe(void) {
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").
                         sheng_gpu_power_probe();
                         for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
-                            fuxiDrawGpuHud();
                             IOSleep(250);
                         }
-                        fuxiDrawGpuHud();
                         return;
                     }
                 }
