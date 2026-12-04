@@ -1,6 +1,6 @@
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
-@@ -1226,5 +1226,16 @@
+@@ -1492,5 +1492,16 @@
          NativeAdrenoVm *vm=job && job->vm?job->vm:vm_;
          const bool run=job && !vm->unusable() && job->word_count;
 -        status=useVm(vm,clock);
@@ -25,8 +25,8 @@
  extern volatile uint32_t native_adreno_switch_timeouts;
 +extern volatile uint32_t native_adreno_recover_trace[4];
  }
- IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
-@@ -366,4 +367,57 @@
+ static bool test_boot_aging_set=false;
+@@ -383,4 +384,57 @@
          CHECK(p.submit.poisoned());
      }
 +    /* Mode 1: the restart installs the kernel table. The next job in a client VM

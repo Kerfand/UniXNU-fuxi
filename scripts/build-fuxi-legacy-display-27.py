@@ -301,6 +301,10 @@ adreno_stubs = '' if native_adreno else '''
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,void *) {return false;}
+extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) {}
+extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) {}
+extern "C" void native_adreno_disarm_display_watch(void) {}
 extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''
@@ -399,6 +403,10 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+    ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
+    ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
+    ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
+    ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
     ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
     ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h',
