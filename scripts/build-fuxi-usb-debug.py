@@ -28,6 +28,7 @@ GLUE_SOURCE = DEVICE / 'package/BootUsbDebugGlue.c'
 ALLOWED_IMPORTS = {
     '_PE_halt_restart',
     '_PE_parse_boot_argn',
+    '_boot_cpu_id',
     '_cpu_number',
     '_master_cpu',
     '_ml_io_map',
@@ -159,11 +160,12 @@ def main() -> None:
         '-I' + str(USB_ROOT / 'kernel'),
         '-I' + str(USB_ROOT / 'include'),
         f'-DQUD_SOC_HEADER="{SOC_PROFILE}"',
+        '-Dmaster_cpu=boot_cpu_id',
         '-Wno-reserved-identifier',
         '-Wno-pre-c11-compat',
         '-Wno-switch-default',
         '-Wno-missing-designated-field-initializers',
-        '-Wno-unused-but-set-global',
+        '-Wno-unknown-warning-option',
     ]
 
     units = [(USB_ROOT / u, Path(u).stem) for u in UPSTREAM_UNITS]
