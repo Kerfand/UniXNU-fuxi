@@ -12,3 +12,7 @@ fuxi-qcom-usb-debug.patch
 fuxi-cpu-idle.patch
 fuxi-staged-apps-union.patch
 fuxi-8gib-bootstrap-tables.patch
+fuxi-amp-edge.patch
+fuxi-edge-matrix.patch
+fuxi-edge-prime-cpu.patch
+fuxi-jetsam-floor.patch

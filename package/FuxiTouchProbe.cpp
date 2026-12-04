@@ -43,6 +43,9 @@ volatile uint32_t native_touch_count;
 volatile int native_touch_xs[kPublishSlots], native_touch_ys[kPublishSlots], native_touch_ids[kPublishSlots];
 // [0] 0 not armed, 1 armed, 2 attach failed, [1] interrupts, [2] spurious, [3] attach status
 volatile uint32_t native_touch_irq_stats[4];
+extern volatile uint32_t native_touch_hid_multi[3];
+extern volatile uint32_t native_touch_edge_install[3];
+extern volatile uint32_t native_touch_edge_stats[4];
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
 }
@@ -179,7 +182,8 @@ void publish(const Session &s, unsigned count, const fts_point *p) {
         fts_map_point(&s.map, p[i].x, p[i].y, &x, &y);
         native_touch_xs[i] = x;
         native_touch_ys[i] = y;
-        native_touch_ids[i] = p[i].id;
+        // HID Touch Screen Contact Identifier must be non-zero (1..10) so active finger 0 never collides with zeroed unused report slots.
+        native_touch_ids[i] = p[i].id + 1;
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
@@ -421,12 +425,14 @@ static bool drain(Session &s) {
             if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
             native_touch_frames = native_touch_frames + 1;
             publish(s, n, pts);
-            if ((n != prevContacts) && s.loggedEvents < 16) {
+            if ((n != prevContacts) && (s.loggedEvents < 16 || (n >= 2 && s.loggedEvents < 32))) {
                 ++s.loggedEvents;
-                printf("[fuxi-touch] contact n=%u raw=(%d,%d) px=(%d,%d) hid=%u irq=%u\n",
-                       n, native_touch_last_x, native_touch_last_y,
+                printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
+                       n, n ? (pts[0].id + 1) : 0, native_touch_last_x, native_touch_last_y,
                        ftb_to_pixel_x(native_touch_last_x), ftb_to_pixel_y(native_touch_last_y),
-                       native_touch_hid_reports, native_touch_irq_stats[1]);
+                       native_touch_hid_reports, native_touch_irq_stats[1],
+                       native_touch_hid_multi[0], native_touch_hid_multi[1], native_touch_hid_multi[2],
+                       native_touch_edge_install[0], native_touch_edge_stats[1], native_touch_edge_stats[2]);
             }
         }
         if (s.core.reset_needed) {
