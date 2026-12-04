@@ -32,6 +32,7 @@ archives = [
   "component:Adreno740",
   "device:scripts/build-fuxi-adreno740-kits.py",
   "device:scripts/build-fuxi-adreno740-accelerator.py",
+  "device:scripts/build-fuxi-usb-debug.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -149,6 +150,8 @@ kernel_args = [
   "fb-bgra=1",
   "gpu-dcvs=1",
   "gpu-addon=1",
+  "qcom-usb-debug=1",
+  "qcom-usb-ctl=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 

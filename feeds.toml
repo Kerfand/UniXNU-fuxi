@@ -14,3 +14,10 @@ name = "ShengUfs"
 kind = "driver"
 git = "https://github.com/qusno1/ShengUfs.git"
 commit = "3475e76e3342ad6a5197347cebfb1f80e821534c"
+
+# Freestanding SM8550 DWC3 USB CDC-ACM kernel log, control, and screenshot module.
+[[source]]
+name = "QcomXnuUsbDebug"
+kind = "refer"
+git = "https://github.com/ljhhkx529/QcomXnuUsbDebug.git"
+commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"

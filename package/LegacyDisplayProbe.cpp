@@ -14,6 +14,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#include <QcomUsbScreenshot.h>
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -45,6 +46,7 @@ static IOService *activeGOPPresenter, *activeGOPNub;
 static IOService *gpuHandoffPresenter;
 static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
+static IOMemoryMap *usbScreenshotMapping;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
@@ -395,6 +397,29 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
                 diagnosticAnchorMapping = mapping;
             else
                 mapping->release();
+        }
+    }
+    if (!usbScreenshotMapping) {
+        PE_Video shotVideo = {};
+        if (!PE_current_console(&shotVideo) && shotVideo.v_depth == 32 &&
+            shotVideo.v_rowBytes >= (uint64_t)width * 4 && shotVideo.v_rowBytes <= 65536 &&
+            shotVideo.v_width == width && shotVideo.v_height == height &&
+            shotVideo.v_baseAddr == mapping->getPhysicalAddress() && !shotVideo.v_rotate) {
+            struct qcom_usb_framebuffer fb = {};
+            fb.pixels = reinterpret_cast<const volatile uint8_t *>(mapping->getVirtualAddress());
+            fb.bytes = mapping->getLength();
+            fb.width = width;
+            fb.height = height;
+            fb.stride = (uint32_t)shotVideo.v_rowBytes;
+            fb.format = QCOM_USB_BGRA8888;
+            mapping->retain();
+            if (qcom_usb_debug_register_framebuffer(&fb)) {
+                usbScreenshotMapping = mapping;
+                IOLog("fuxi-usb: registered GOP framebuffer %ux%u stride=%u for USB screenshots\n",
+                      width, height, fb.stride);
+            } else {
+                mapping->release();
+            }
         }
     }
     native_legacy_gop_mapping_checkpoint();

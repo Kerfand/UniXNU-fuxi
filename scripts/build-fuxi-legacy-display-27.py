@@ -293,7 +293,7 @@ def compile_cpp(src, dst, extra=()):
 source = DEVICE / 'package/LegacyDisplayProbe.cpp'
 keystore_source = DEVICE / 'package/KeyStoreProbe.cpp'
 gpu_probe_source = DEVICE / 'package/GpuPowerProbe.cpp'
-compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
 adreno_stubs = '' if native_adreno else '''

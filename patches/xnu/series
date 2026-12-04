@@ -8,3 +8,4 @@ fuxi-ios27-bringup.patch
 fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
 fuxi-adreno-sandbox.patch
+fuxi-qcom-usb-debug.patch
