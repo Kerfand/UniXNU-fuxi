@@ -62,6 +62,9 @@ extern "C" volatile int native_staged_apps_stage, native_staged_apps_dirs, nativ
 extern "C" volatile int native_staged_union_stage, native_staged_union_status,
                         native_ls_store_status, native_gestalt_cache_status;
 extern "C" void native_source_storage_mark_internal(void);
+extern "C" void fuxi_stall_diag_tick(unsigned sec);
+extern "C" volatile uint32_t native_touch_contacts, native_touch_hid_reports, native_touch_irq_stats[4];
+extern "C" volatile int native_touch_last_x, native_touch_last_y;
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -595,6 +598,28 @@ static void fuxiDpuDiagLog(unsigned sec) {
           native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
 }
 
+static void fuxiStallDiagThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "fuxi-stall-diag");
+    unsigned interval = 10;
+    PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
+    if (!interval) thread_terminate(current_thread());
+    if (interval < 5) interval = 5;
+    if (interval > 60) interval = 60;
+    IOSleep(35000);
+    unsigned sec = 35;
+    for (unsigned round = 0; round < 30; ++round) {
+        fuxi_stall_diag_tick(sec);
+        const volatile uint32_t *d = native_legacy_direct;
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
+               sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
+               native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
+               d[0], d[9], d[11], d[12], d[13]);
+        IOSleep(interval * 1000u);
+        sec += interval;
+    }
+    thread_terminate(current_thread());
+}
+
 static void fuxiDpuDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-dpu-diag");
     static constexpr unsigned kDelaysMs[3] = {5000, 70000, 30000};
@@ -757,6 +782,9 @@ void native_legacy_display_late_probe(void) {
                                 if (kernel_thread_start(fuxiDpuDiagThread, nullptr, &dpuDiag) == KERN_SUCCESS)
                                     thread_deallocate(dpuDiag);
                             }
+                            thread_t stallDiag = nullptr;
+                            if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)
+                                thread_deallocate(stallDiag);
                         }
                         sheng_thermal_probe();
                         sheng_cpufreq_probe();
