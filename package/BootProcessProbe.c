@@ -46,7 +46,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"kbd",
 	"Spotlight",
 	"Preferences",
-	"MobileNotes",
+	"wifid",
 	"iconservicesagent",
 };
 
@@ -93,6 +93,8 @@ struct fuxi_watch_row {
 	uint64_t main_cont;
 	uint64_t main_pc;
 	uint64_t main_lr;
+	uint64_t main_fp;
+	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
 	unsigned main_dest_port;
@@ -212,6 +214,46 @@ mach_to_ms(uint64_t ticks)
 	return ns / 1000000ULL;
 }
 
+
+extern proc_t proc_find(int pid);
+extern void bsd_getthreadname(void *uth, char *buffer);
+extern int proc_rele(proc_t p);
+extern vm_map_t get_task_map_reference(task_t);
+extern void vm_map_deallocate(vm_map_t map);
+extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src_addr, void *dst_p, vm_size_t size);
+static void
+fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
+{
+	proc_t p = proc_find(pid);
+	if (!p) {
+		return;
+	}
+	task_t task = proc_task(p);
+	vm_map_t map = task ? get_task_map_reference(task) : NULL;
+	if (map) {
+		char line[400];
+		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
+		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
+			uint64_t frame[2] = {0, 0};
+			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			const uint64_t ret = FUXI_STRIP_PC(frame[1]);
+			if (!ret) {
+				break;
+			}
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llx", (unsigned long long)ret);
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		printf("%s\n", line);
+		vm_map_deallocate(map);
+	}
+	proc_rele(p);
+}
+
 static int
 scan_proc(proc_t p, void *arg)
 {
@@ -258,11 +300,10 @@ scan_proc(proc_t p, void *arg)
 		if (visited++ >= 128) {
 			break;
 		}
+		// fuxi: read without the thread's sched_lock. simple_lock_try on it panicked "Invalid spinlock" (lck_spin_try_lock_nopreempt,
+		// locks_arm.c:343) on every boot with this snapshot enabled. The task lock held here keeps the thread on task->threads and its
+		// memory alive; the fields are diagnostics only, so a torn value is acceptable.
 		bool irq = ml_set_interrupts_enabled(false);
-		if (!simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
-			ml_set_interrupts_enabled(irq);
-			continue;
-		}
 		const uint64_t tid = thread->thread_id;
 		const unsigned st = (unsigned)thread->state;
 		const int pri = thread->sched_pri;
@@ -270,19 +311,30 @@ scan_proc(proc_t p, void *arg)
 		const uint64_t wait_ev = (uint64_t)thread->wait_event;
 		const uint64_t cont = (uint64_t)thread->continuation;
 		const uint64_t now_cpu = recount_thread_time_mach(thread);
-		uint64_t pc = 0, lr = 0, opt = 0;
+		uint64_t pc = 0, lr = 0, opt = 0, fp = 0;
 		int64_t trap = 0;
 		unsigned dest_port = 0;
 		arm_saved_state_t *upcb = thread->machine.upcb;
 		if (upcb && is_saved_state64(upcb)) {
 			pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
 			lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
+			fp = (uint64_t)get_saved_state_fp(upcb);
 			trap = (int64_t)get_saved_state_reg(upcb, 16);
 			opt = (uint64_t)get_saved_state_reg(upcb, 1);
 			dest_port = (unsigned)get_saved_state_reg(upcb, 3);
 		}
-		thread_unlock(thread);
 		ml_set_interrupts_enabled(irq);
+		// Probe: the GPU addon plugin names a parked thread "fx ..." with its status bar hook state (build-fuxi-gpu-addon.py).
+		if (wr) {
+			void *uth = get_bsdthread_info(thread);
+			if (uth) {
+				char tname[64] = "";
+				bsd_getthreadname(uth, tname);
+				if (tname[0] == 'f' && tname[1] == 'x' && tname[2] == ' ') {
+					strlcpy(wr->fx, tname, sizeof(wr->fx));
+				}
+			}
+		}
 
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
 		if (delta) {
@@ -315,6 +367,7 @@ scan_proc(proc_t p, void *arg)
 				wr->main_cont = cont;
 				wr->main_pc = pc;
 				wr->main_lr = lr;
+				wr->main_fp = fp;
 				wr->main_trap = trap;
 				wr->main_opt = opt;
 				wr->main_dest_port = dest_port;
@@ -417,6 +470,14 @@ fuxi_stall_diag_tick(unsigned sec)
 		    peer_buf, w->main_peer_pid, w->main_hint,
 		    (unsigned long long)w->main_wait_ev, (unsigned long long)w->main_cont,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
+		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
+		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.
+		if (w->fx[0]) {
+			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
+		}
+		if (w->main_fp && w->main_trap == -47) {
+			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
+		}
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);
 			if (hot_ms >= 200) {
