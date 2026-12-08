@@ -32,6 +32,7 @@
 4. **修改前必须备份**：每次修改源码前先备份到 `backup/roundN/`。
 5. **Write-Combine 内存访问**：在 XNU arm64 内核中，对 `kIOMapWriteCombineCache` 映射的内存禁止直接调用 `memset`（触发 `DC ZVA` 对齐异常）和 ≥ 16 字节 `memcpy`，必须用 `volatile` 循环逐字节/逐字读写。
 6. **无需重复重编内核**：Round 127 已将 `fuxi-appleid-compat-inject.patch` 编入当前内核（`sha256 cf62fe7cc2f2776aa33c23b876e37432301b9b34c4f5e928c13c3a1a4ffd6d0a`），后续迭代 `libFuxiAppleID.dylib`、`fuxi-fpengine`、`fuxi-logdump` 均只需重编用户态 + 重打包 `gpuaddon` / `trustcache` / `boot.img`（约 10 秒一轮）。
+7. **`NGPUADD2` 头字段校验**：手动重打包 `gpuaddon` (`NGPUADD2`) 时，第 4 个字段 `u64 total_bytes`（偏移 `16`）必须等于**整个 `.bin` 文件的实际字节长度**（不是未压缩字节和），否则 UEFI `DarwinBoot` 会拒绝引导内核。
 
 ---
 
@@ -44,6 +45,7 @@
 | `images/boot-ios27-round118.img` | 串口调试 (`qcom-usb-debug=1`) | **稳定可开机** | 加入 `DigitalMic` HAL 设备，待实测麦克风 |
 | `images/boot-ios27-round134.img` | 串口调试 (`qcom-usb-debug=1`) | **里程碑验证** | 首次在 iOS 27 真机上跑通机内 Unicorn `CoreADI`（严格 W^X `mprotect` + `arm64` 无 PAC），`ADIProvisioningStart/End -> 0`，监听 `127.0.0.1:6969/anisette`（内存仅 6 MB） |
 | `images/boot-ios27-round142.img` | 串口调试 (`qcom-usb-debug=1`) | **✅ Apple ID / iCloud 登录成功** | 接入 Mac 局域网 Absinthe 签名中继 (`fuxi-absinthe-relay.m`, `192.168.1.25:16969`)，原生 `/setup/signin/v2/login` 返回 **`HTTP 200` (33,511 bytes)**，已在小米 13 iOS 27.0.1 真机「设置」中成功登录 Apple ID / iCloud 并写入 Keychain！ |
+| `images/boot-ios27-round142-appleusb.img` | Apple USB (`usb=1`) | **✅ 最新日常版（支持爱思助手）** | 在 `round142` 基础上切为 `usb=1`（支持连接爱思助手 / Finder / iTunes，`args` 986 字节），移除高占用 `fuxi-logdump` 并重签 `launchd.plist` 与 7 模块 `ver=2` TrustCache，保留 Apple ID 兼容层、ADT 序列号与 `fuxi-fpengine`（`sha256 0bb784f5...`） |
 
 ---
 
@@ -299,7 +301,11 @@ report.update(runtime.sign_launchd_cache(stage / 'xpc/launchd.plist'))
 launchd_hash = report['cdhash']
 ```
 
-### 5.4 Fastboot 临时引导与串口抓日志
+### 5.4 切换串口调试版 (`qcom-usb-debug=1`) 与 Apple USB 爱思助手版 (`usb=1`)
+
+只需将 `EFI/UniXNU/unixnu.toml` 中两条 `args = "..."` 里的 `qcom-usb-debug=1` 替换为 `usb=1`（替换后长度 986 字节 `< 1000`），再执行 `repack-bootimg-v4-payload.py` 即可生成可连接爱思助手 / Finder / iTunes 的镜像；日常版建议同时从 `gpuaddon` 移除 `wifi-bin/fuxi-logdump` 与 `daemons/org.unixnu.fuxi.logdump.plist` 并重新签名 `xpc/launchd.plist`（合并新 `cdhash` 到 TrustCache `mod 6`）。
+
+### 5.5 Fastboot 临时引导与串口抓日志
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
