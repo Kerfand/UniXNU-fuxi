@@ -106,6 +106,24 @@ loader = "firmware"
 title = "UniXNU"
 panic_screen = true
 text_fixups = [
+  # fuxi round 61: VirtualAudio (24A446) fails the built-in speaker route with "HAL Speaker Protection is missing" because this board has
+  # no closed-loop speaker protection (no Thiele-Small data, no AOP). The check result's branch to the failure is removed in the three
+  # routing handlers: Playback (0x1460b4 tbz w19 -> nop), PlaybackAndRecord (0x10e6e4 tbnz x0,#32 -> b +0xc0), Broadcast (0x35ae74 tbz w0 -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  # round 67: with the speaker on Device_Speaker_Aspen, VirtualAudio's own speaker-protection audit calls std::terminate when a VAD is
+  # routed to the speaker without protection (audiomxd crash loop, stuck Apple logo). Its branch to that path (0x173350 cbnz) is removed.
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  # round 62: with the check skipped, Playback then demands HAL-owned read-only volume (kHardwareOnlyReadOnly, the HAL speaker protection's
+  # volume mode) and throws a precondition failure; that comparison's branch to the throw (0x1464e0 b.ne) is removed too.
+  # merged from Mrioosts/UniXNU-fuxi (549ed16, f11809b): the keyboard's dictation availability notification loop
+  # (100% CPU / 1 GB on every keyboard open). UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]: tbnz -> b.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # -[UIDictationController init]: take Apple's !isDictationAvailable early return-nil path.
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # -[UIDictationController postNotificationName:userInfo:]: return before re-entering the dock controller / search bar.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
   # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
   # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
@@ -124,10 +142,9 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "armcpu-edge=1",
   "edge-prime-cpu=7",
-  "jetsam-min-mb=128",
+  "jetsam-min-mb=256",
   "native-source-storage=1",
   "native-ufs-root=1",
-  "vermeer-root-partition=userdata",
   "data-persist=2",
   "owner-staged-apps=1",
   "-apfs_shared_datavolume",
@@ -145,7 +162,10 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  "vsync=60",
+  "vsync=120",
+  "vsync-fixed=1",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
@@ -158,8 +178,9 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
+  # "usb=1",
   "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
+  # "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
@@ -171,7 +192,8 @@ kernel_args = [
   # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
-  "cpufreq-boost-max-c=85",
+  "bluetooth=1",
+  "audio=5",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
@@ -228,6 +250,9 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
+# merged from Mrioosts/UniXNU-fuxi (e27f9ab): lay out 1080x2400 @3x (360x800 pt) as the iPhone 375x812 pt (2436) geometry instead of
+# V57AP's 402x874 pt (2622), so the status bar, widgets and SpringBoard are not squeezed; scanout stays 1:1.
+"artwork-device-subtype" = 2436
 
 [adt.buttons.string]
 compatible = "buttons"

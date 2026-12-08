@@ -19,6 +19,16 @@
         status = "okay";
     };
 
+    // round 73: bluetoothd / BlueTool launchd jobs are limited to the "bluetooth" device-tree node (as sheng.dts).
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn7850-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
+
     memory@80000000 {
         device_type = "memory";
         // Single contiguous XNU handoff window (verified 8 GiB slice 0x8c0004000..0xac0004000

@@ -2,6 +2,7 @@
 // Xiaomi 13 (fuxi) live stall/CPU/memory diagnostic snapshot over USB serial.
 // Compiled with Mach private headers (osfmk/DEVELOPMENT/startup.o.json) by build-sheng-source-storage.py.
 #include <kern/task.h>
+#include <mach/vm_param.h>
 #include <kern/thread.h>
 #include <kern/simple_lock.h>
 #include <kern/clock.h>
@@ -26,6 +27,14 @@ extern char *proc_best_name(proc_t);
 extern int proc_pid(proc_t);
 extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
+/* fuxi round 48: threads by context switches since the previous snapshot (who wakes up most often) */
+#define FUXI_CSW_SLOTS 1024
+static struct {uint64_t tid; uint32_t last; uint32_t gen;} gCsw[FUXI_CSW_SLOTS];
+static struct {uint32_t delta; int pid; uint64_t tid; char name[20]; char tn[24];} gCswTop[8];
+extern volatile uint64_t armcpu_sample[8][16] __attribute__((weak_import));
+/* fuxi round 46: per core, the thread seen most often in the last 16 timer interrupts */
+static uint64_t gSamp[8][16];
+static struct {unsigned hits; int pid; uint64_t tid; char name[20]; char tn[24];} gSampBest[8];
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 extern uint64_t recount_thread_time_mach(struct thread *thread);
 
@@ -65,6 +74,8 @@ struct fuxi_cpu_row {
 	int64_t trap;
 	unsigned state;
 	int pri;
+	char tname[24];     /* fuxi: kernel thread name (thread_set_thread_name) */
+	uint64_t cont;      /* fuxi: continuation, unslid */
 };
 
 struct fuxi_mem_row {
@@ -297,7 +308,7 @@ scan_proc(proc_t p, void *arg)
 	unsigned visited = 0;
 	thread_t thread;
 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
-		if (visited++ >= 128) {
+		if (visited++ >= 512) {
 			break;
 		}
 		// fuxi: read without the thread's sched_lock. simple_lock_try on it panicked "Invalid spinlock" (lck_spin_try_lock_nopreempt,
@@ -336,7 +347,51 @@ scan_proc(proc_t p, void *arg)
 			}
 		}
 
+		/* fuxi round 34: where the ADSP loader thread waits (state, wait event, block hint, saved kernel frames) */
+		if (pid == 0) {
+			void *uth2 = get_bsdthread_info(thread);
+			char tn2[64] = "";
+			if (uth2) bsd_getthreadname(uth2, tn2);
+			if (!strcmp(tn2, "adsp")) {
+				uint64_t f[8] = {0};
+				const struct arm_kernel_saved_state *ks = (const struct arm_kernel_saved_state *)thread->machine.kstackptr;
+				if (ks && !(st & TH_RUN)) {
+					f[0] = ks->lr; uint64_t fp = ks->fp;
+					for (int i = 1; i < 8 && fp && (fp & 7) == 0 && fp >= VM_MIN_KERNEL_ADDRESS; ++i) {
+						f[i] = ((const uint64_t *)fp)[1]; fp = ((const uint64_t *)fp)[0];
+					}
+				}
+				printf("[fuxi-adsp-thr] st=0x%x pri=%d hint=%u ev=0x%llx cont=0x%llx f=%llx %llx %llx %llx %llx %llx %llx %llx\n",
+				    st, pri, hint, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(wait_ev), (unsigned long long)(cont ? VM_KERNEL_UNSLIDE(cont) : 0),
+				    (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[0])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[1])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[2])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[3])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[4])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[5])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[6])), (unsigned long long)VM_KERNEL_UNSLIDE(FUXI_STRIP_PC(f[7])));
+			}
+		}
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
+		{
+			const uint32_t cs = thread->c_switch;
+			unsigned slot = (unsigned)(tid * 2654435761u) % FUXI_CSW_SLOTS, probes = 0;
+			while (gCsw[slot].tid && gCsw[slot].tid != tid && probes++ < 16) slot = (slot + 1) % FUXI_CSW_SLOTS;
+			uint32_t d = 0;
+			if (gCsw[slot].tid == tid) d = cs - gCsw[slot].last;
+			if (probes < 16) {gCsw[slot].tid = tid; gCsw[slot].last = cs;}
+			unsigned low = 0;
+			for (unsigned k = 1; k < 8; ++k) if (gCswTop[k].delta < gCswTop[low].delta) low = k;
+			if (d > gCswTop[low].delta) {
+				gCswTop[low].delta = d; gCswTop[low].pid = pid; gCswTop[low].tid = tid;
+				strlcpy(gCswTop[low].name, name ? name : "?", sizeof(gCswTop[low].name)); gCswTop[low].tn[0] = 0;
+				void *uth = get_bsdthread_info(thread); if (uth) { char tn[64] = ""; bsd_getthreadname(uth, tn); strlcpy(gCswTop[low].tn, tn, sizeof(gCswTop[low].tn)); }
+			}
+		}
+		for (unsigned c = 0; c < 8; ++c) {
+			unsigned h = 0;
+			for (unsigned k = 0; k < 16; ++k) h += gSamp[c][k] == (uint64_t)(uintptr_t)thread;
+			if (h > gSampBest[c].hits) {
+				gSampBest[c].hits = h; gSampBest[c].pid = pid; gSampBest[c].tid = tid;
+				strlcpy(gSampBest[c].name, name ? name : "?", sizeof(gSampBest[c].name));
+				gSampBest[c].tn[0] = 0;
+				void *uth = get_bsdthread_info(thread); if (uth) { char tn[64] = ""; bsd_getthreadname(uth, tn); strlcpy(gSampBest[c].tn, tn, sizeof(gSampBest[c].tn)); }
+			}
+		}
 		if (delta) {
 			struct fuxi_cpu_row crow;
 			memset(&crow, 0, sizeof(crow));
@@ -348,6 +403,8 @@ scan_proc(proc_t p, void *arg)
 			crow.trap = trap;
 			crow.state = st;
 			crow.pri = pri;
+			crow.cont = cont ? (uint64_t)VM_KERNEL_UNSLIDE(cont) : 0;
+			{ void *uth = get_bsdthread_info(thread); if (uth) { char tn[64] = ""; bsd_getthreadname(uth, tn); strlcpy(crow.tname, tn, sizeof(crow.tname)); } }
 			insert_top_cpu(ctx, &crow);
 		}
 
@@ -410,12 +467,22 @@ fuxi_stall_diag_tick(unsigned sec)
 		return;
 	}
 	memset(&gSnap, 0, sizeof(gSnap));
+	memset(gSampBest, 0, sizeof(gSampBest));
+	memset(gCswTop, 0, sizeof(gCswTop));
+	if (&armcpu_sample[0][0]) for (unsigned c = 0; c < 8; ++c) for (unsigned k = 0; k < 16; ++k) gSamp[c][k] = armcpu_sample[c][k];
 	gSnap.gen = ++gSnapGen;
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
 	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
 	    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
 
+	for (unsigned c = 0; c < 8; ++c)
+		printf("[fuxi-cpusample] cpu%u %u/16 %s[%d] tid=%llu tn=%s\n", c, gSampBest[c].hits, gSampBest[c].name, gSampBest[c].pid,
+		    (unsigned long long)gSampBest[c].tid, gSampBest[c].tn);
+	for (unsigned k = 0; k < 8; ++k)
+		if (gCswTop[k].delta)
+			printf("[fuxi-csw] %u %s[%d] tid=%llu tn=%s\n", gCswTop[k].delta, gCswTop[k].name, gCswTop[k].pid,
+			    (unsigned long long)gCswTop[k].tid, gCswTop[k].tn);
 	/* Top 5 CPU threads over the last interval (skipped on baseline gen==1) */
 	if (gSnap.gen > 1) {
 		for (unsigned i = 0; i < FUXI_TOP_CPU; ++i) {
@@ -427,9 +494,9 @@ fuxi_stall_diag_tick(unsigned sec)
 			if (ms < 50) {
 				break;
 			}
-			printf("[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx\n",
+			printf("[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx tn=%s cont=0x%llx\n",
 			    i + 1, r->name, r->pid, (unsigned long long)r->tid, (unsigned long long)ms,
-			    r->state, r->pri, (long long)r->trap, (unsigned long long)r->pc);
+			    r->state, r->pri, (long long)r->trap, (unsigned long long)r->pc, r->tname, (unsigned long long)r->cont);
 		}
 	}
 

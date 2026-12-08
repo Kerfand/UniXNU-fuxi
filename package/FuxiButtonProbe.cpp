@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fuxi (Xiaomi 13, SM8550) port of UniXNU-sheng 516a780 package/ButtonProbe.cpp: same PMK8550 PON / PM8550 GPIO 6 layout, boot argument
 // buttons=1 (docs/zh/porting/input.md section 4); [fuxi-buttons] log lines are the probes.
-// Power and volume buttons of the sheng board (boot argument sheng-buttons=1), sent as the Consumer Power, Volume Increment and Volume
-// Decrement bits of the HID input device's report 2 (drivers/ShengHidInput).
+// Power and volume buttons of Xiaomi 13 (boot argument buttons=1), delivered directly to our native in-kernel
+// IOHIDEventService subclass (FuxiHidButtons.cpp) as Consumer Power (0x30), Volume Increment (0xe9), and Volume Decrement (0xea).
 // The devicetree facts: power is the PMK8550 PON (SPMI SID 0, peripheral 0x13, interrupt 7 "pwrkey"), volume down its RESIN (interrupt 6),
 // volume up the PM8550 GPIO 6 (SID 1, peripheral 0x8d, active low with a pull-up, gpio-keys). All three are PMIC peripheral interrupts the
 // SPMI arbiter (spmi@c400000, EE 0) gathers into its "periph_irq", PDC pin 1, which the PDC forwards as SPI 481 (qcom,pdc-ranges 0 -> 480).
@@ -14,12 +14,15 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "BootResetCore.h"
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" void fuxi_cpufreq_display_power(bool on);
+extern "C" void fuxi_gpu_display_power(bool on);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -181,27 +184,74 @@ bool setup() {
     return true;
 }
 
+uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-buttons");
     if (!setup()) return;
     uint32_t seen = gEvents, last = 0;
+    uint64_t lastPressNs[4] = {};
+    uint64_t lastReleaseNs[4] = {};
+    constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
     for (;;) {
+        const uint64_t now = nowNs();
         const uint32_t mask = pressed();
         const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
-        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it.
-        const uint32_t missed = edges & ~mask & ~last;
+        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
+        // unless that same button was just released within the contact-bounce window.
+        uint32_t missed = edges & ~mask & ~last;
+        for (unsigned bit = 1; bit < 4; ++bit) {
+            if ((missed & (1u << bit)) && lastReleaseNs[bit] && (now - lastReleaseNs[bit] < kBounceGuardNs)) {
+                missed &= ~(1u << bit);
+            }
+        }
         if (missed) {
+            if (missed & kReportPower) {
+                fuxi_cpufreq_display_power(true);
+                fuxi_gpu_display_power(true);
+            }
             gMissed += __builtin_popcount(missed);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, last | missed); IOSleep(20); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
+            if (sink) {
+                sink(gSinkContext, last | missed);
+                IOSleep(10);
+                sink(gSinkContext, last);
+                native_buttons_stats[2] = native_buttons_stats[2] + 2;
+            }
+            const uint64_t done = nowNs();
+            for (unsigned bit = 1; bit < 4; ++bit) {
+                if (missed & (1u << bit)) lastReleaseNs[bit] = done;
+            }
             printf("[fuxi-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
         if (mask != last) {
+            const uint32_t newlyPressed = mask & ~last;
+            const uint32_t released = last & ~mask;
+            uint64_t heldMs = 0;
+            for (unsigned bit = 1; bit < 4; ++bit) {
+                if (newlyPressed & (1u << bit)) lastPressNs[bit] = now;
+                if (released & (1u << bit)) {
+                    if (lastPressNs[bit] && now > lastPressNs[bit]) {
+                        const uint64_t held = (now - lastPressNs[bit]) / 1000000ULL;
+                        if (held > heldMs) heldMs = held;
+                    }
+                    lastReleaseNs[bit] = now;
+                }
+            }
+            if (newlyPressed & kReportPower) {
+                fuxi_cpufreq_display_power(true);
+                fuxi_gpu_display_power(true);
+            }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
-            printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u\n", mask, !!(mask & kReportPower),
-                   !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown), native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
-                   gSink != nullptr, gMissed);
+            printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u held=%llums\n",
+                   mask, !!(mask & kReportPower), !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown),
+                   native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
+                   gSink != nullptr, gMissed, (unsigned long long)heldMs);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
@@ -213,10 +263,13 @@ void buttonsThread(void *, wait_result_t) {
 }
 }  // namespace
 
-extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+extern "C" void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
     gSinkContext = context;
     __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
 }
+
+// Hardware buttons are delivered natively via FuxiHidButtons (IOHIDEventService), not NativeHidInput report 2.
+extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 
 extern "C" void fuxi_buttons_probe(void) {
     unsigned enabled = 0;
