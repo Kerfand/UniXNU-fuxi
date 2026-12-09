@@ -960,32 +960,34 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     ok = ok && swrUpdate(dev, 0x308f, 0x01, 0);
     if (!ok) {capStage(-1); return false;}
     capStage(2);
-    // fuxi (Xiaomi 13): Micbias 1 (0x3023) at 2.75 V, then on; ADC1 (0x300d) from INP1 (AMIC1); ADC1 clocks; ADC1 normal mode (0x3456); gain 18.
-    ok = swrUpdate(dev, 0x3023, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
-         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3023, 0xc0, 0x40) && swrUpdate(dev, 0x3127, 0x80, 0x80) &&
-         swrUpdate(dev, 0x3408, 0x1c, 0x1c) && swrUpdate(dev, 0x3456, 0x03, 0x02) && swrUpdate(dev, 0x300d, 0x20, 0x20) &&
-         swrUpdate(dev, 0x3410, 0x0f, 0x03) && swrUpdate(dev, 0x3409, 0x10, 0x10) && swrUpdate(dev, 0x300d, 0x20, 0) &&
-         swrUpdate(dev, 0x300d, 0x1f, 18);
+    // fuxi (Xiaomi 13), round146: the sheng route verified on SM8550 WCD9385 (stock routing AMIC3 = MIC BIAS3 too). AMIC1/ADC1 at
+    // master port 2 gave data but only the noise floor (peak 44). Micbias 3 at 2.75 V, then on; ADC2 from INP3 (AMIC3); gain 18.
+    ok = swrUpdate(dev, 0x3025, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
+         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3025, 0xc0, 0x40) && swrUpdate(dev, 0x3127, 0x80, 0x80) &&
+         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x20, 0x20) &&
+         swrUpdate(dev, 0x3410, 0xf0, 0x30) && swrUpdate(dev, 0x3409, 0x20, 0x20) && swrUpdate(dev, 0x300f, 0x20, 0) &&
+         swrUpdate(dev, 0x300f, 0x1f, 18);
     if (!ok) {capStage(-2); return false;}
     capStage(3);
     // Slave data port 1 (ADC1/ADC2), channel 1 (ADC1 = AMIC1), both banks: isochronous normal mode, 1 bit per sample, sample interval 2, offsets 0,
     // horizontal start and stop 15, lane 1; then prepare and enable channel 1.
     for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10)
         ok = swrWrite(dev, (uint16_t)(0x122 + bank), 1) && swrWrite(dev, (uint16_t)(0x123 + bank), 0) && swrWrite(dev, (uint16_t)(0x124 + bank), 0) &&
-             swrWrite(dev, (uint16_t)(0x125 + bank), 0) && swrWrite(dev, (uint16_t)(0x126 + bank), 0xff) && swrWrite(dev, (uint16_t)(0x128 + bank), 1);
-    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x01);
-    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x01);
+             swrWrite(dev, (uint16_t)(0x125 + bank), 0) && swrWrite(dev, (uint16_t)(0x126 + bank), 0xff) && swrWrite(dev, (uint16_t)(0x128 + bank), 2);
+    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x02);
+    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x02);
     if (!ok) {capStage(-3); return false;}
-    // Master data port 1 (ADC1) in both banks: sample interval 1, offsets 0, lane 1, horizontal 0 to 15, word length 1, channel 1 enabled.
+    // Master data port 2 in both banks (SM8550 tx-port-mapping: codec slave port 1 = master port 2, as on sheng; master port 1 carried
+    // nothing, peak 31): sample interval 1, offsets 0, horizontal 0 to 15, word length 1, channel 1 (ADC1 = AMIC1) enabled.
     for (uint32_t bank = 0; bank < 2; ++bank) {
-        wr32(m, 0x1124 + 0x40 * bank, 0x01u | 0x01u << 24);
-        wr32(m, 0x1128 + 0x40 * bank, 0x01);
-        wr32(m, 0x1134 + 0x40 * bank, 0xf0);
+        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x02u << 24);
+        wr32(m, 0x1228 + 0x40 * bank, 0x02);
+        wr32(m, 0x1234 + 0x40 * bank, 0xf0);
     }
-    wr32(m, 0x112c, 0);
+    wr32(m, 0x122c, 0);
     capStage(4);
     // TX macro decimator 0: SWR_MIC0 (ADC1 = AMIC1), 48 kHz, 150 Hz high-pass, clock on, muted until the analog path settles.
-    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 1);
+    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 2);
     wr32(tx, 0x104, (rd32(tx, 0x104) & ~3u) | 1);
     wr32(tx, 0x404, (rd32(tx, 0x404) & ~(3u << 5 | 3u << 1)) | 2u << 5);
     wr32(tx, 0x400, (rd32(tx, 0x400) & ~0x3fu) | 4 | 0x10);
@@ -1355,7 +1357,7 @@ void audioLogThread(void *, wait_result_t) {
         if (m[0]) {
             IOLog("fuxi mic: stage %d prm %d rail %#x swr %#x link %#x devs %#x id %#x/%#x efuse %#x chip %#x tx %#x va %#x int %#x ms %d\n",
                   m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[15]);
-            IOLog("fuxi mic cap: st=%d status=%d asked=%d back=%d bytes=%d peak=%d avg=%d nz=%d ready=%d\n",
+            IOLog("fuxi mic cap: live=%u st=%d status=%d asked=%d back=%d bytes=%d peak=%d avg=%d nz=%d ready=%d\n", ((uint32_t)native_audio_service[7] >> 16) & 0xffffu,
                   (int)native_mic_capture[0], (int)native_mic_capture[1], (int)native_mic_capture[2], (int)native_mic_capture[3],
                   (int)native_mic_capture[4], (int)native_mic_capture[5], (int)native_mic_capture[6], (int)native_mic_capture[7],
                   gAudio.micReady ? 1 : 0);

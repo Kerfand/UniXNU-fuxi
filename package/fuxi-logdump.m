@@ -187,9 +187,8 @@ int main(void)
                                strstr(text, "Absinthe") || strstr(text, "AppleAccount");
             const bool noise = strstr(text, "PERF: [") || strstr(text, "MediaSafetyNet");
             if (noise) {free(text); return true;}
-            const bool fuxiHook = strstr(text, "FuxiAppleID:") != NULL;
-            if (fuxiHook || (netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
-                if (!fuxiHook) ++windowLines;
+            if ((netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
+                ++windowLines;
                 printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
             } else ++dropped;
             free(text);

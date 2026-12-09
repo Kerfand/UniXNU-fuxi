@@ -1,6 +1,6 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 交接文档
 
-> 更新时间：2026-12-08（截至 Round 142 — Apple ID / iCloud 真机登录已打通 ✅）  
+> 更新时间：2026-12-09（截至 Round 168 — Wi-Fi 11d 扫描冲突修复待测 / App Store 真机登录 ✅ / `buyProduct` HTTP 200 ✅ / 机内 Unicorn x86_64 `sapd` + 纯 C++20 `redwood_anisetted` ✅ / `libRedwoodStore.dylib` 已构建）  
 > 工作目录：`/Users/kerfand/UniXNU-Fuxi-iOS27`
 
 ---
@@ -31,7 +31,7 @@
    - 新增 CDHash 时，必须合并进第 7 个模块（`mod 6`）并按字典序排序，**不要追加第 8 个模块**。
 4. **修改前必须备份**：每次修改源码前先备份到 `backup/roundN/`。
 5. **Write-Combine 内存访问**：在 XNU arm64 内核中，对 `kIOMapWriteCombineCache` 映射的内存禁止直接调用 `memset`（触发 `DC ZVA` 对齐异常）和 ≥ 16 字节 `memcpy`，必须用 `volatile` 循环逐字节/逐字读写。
-6. **无需重复重编内核**：Round 127 已将 `fuxi-appleid-compat-inject.patch` 编入当前内核（`sha256 cf62fe7cc2f2776aa33c23b876e37432301b9b34c4f5e928c13c3a1a4ffd6d0a`），后续迭代 `libFuxiAppleID.dylib`、`fuxi-fpengine`、`fuxi-logdump` 均只需重编用户态 + 重打包 `gpuaddon` / `trustcache` / `boot.img`（约 10 秒一轮）。
+6. **无需重复重编内核**：Round 127 已将 `fuxi-appleid-compat-inject.patch` 编入当前内核（`sha256 cf62fe7cc2f2776aa33c23b876e37432301b9b34c4f5e928c13c3a1a4ffd6d0a`），后续迭代 `libFuxiAppleID.dylib`、`fuxi-fpengine`、`fuxi-logdump` 均只需重编用户态 + 重打包 `gpuaddon` / `trustcache` / `boot.img`（约 10 秒一轮）。 Round 143–146 修改了内核内驱动（`FuxiBacklight.cpp` / `GpuPowerProbe.cpp` / `AudioProbe.cpp`），已按 4.2 重编内核（仍含该补丁）并只替换 stage 中的 `kernel.macho`，基础 stage 为 round142 串口版。
 7. **`NGPUADD2` 头字段校验**：手动重打包 `gpuaddon` (`NGPUADD2`) 时，第 4 个字段 `u64 total_bytes`（偏移 `16`）必须等于**整个 `.bin` 文件的实际字节长度**（不是未压缩字节和），否则 UEFI `DarwinBoot` 会拒绝引导内核。
 
 ---
@@ -46,6 +46,13 @@
 | `images/boot-ios27-round134.img` | 串口调试 (`qcom-usb-debug=1`) | **里程碑验证** | 首次在 iOS 27 真机上跑通机内 Unicorn `CoreADI`（严格 W^X `mprotect` + `arm64` 无 PAC），`ADIProvisioningStart/End -> 0`，监听 `127.0.0.1:6969/anisette`（内存仅 6 MB） |
 | `images/boot-ios27-round142.img` | 串口调试 (`qcom-usb-debug=1`) | **✅ Apple ID / iCloud 登录成功** | 接入 Mac 局域网 Absinthe 签名中继 (`fuxi-absinthe-relay.m`, `192.168.1.25:16969`)，原生 `/setup/signin/v2/login` 返回 **`HTTP 200` (33,511 bytes)**，已在小米 13 iOS 27.0.1 真机「设置」中成功登录 Apple ID / iCloud 并写入 Keychain！ |
 | `images/boot-ios27-round142-appleusb.img` | Apple USB (`usb=1`) | **✅ 最新日常版（支持爱思助手）** | 在 `round142` 基础上切为 `usb=1`（支持连接爱思助手 / Finder / iTunes，`args` 986 字节），移除高占用 `fuxi-logdump` 并重签 `launchd.plist` 与 7 模块 `ver=2` TrustCache，保留 Apple ID 兼容层、ADT 序列号与 `fuxi-fpengine`（`sha256 0bb784f5...`） |
+| `images/boot-ios27-round143.img` | 串口调试 (`qcom-usb-debug=1`) | ✅ 面板真 120Hz | `FuxiBacklight.cpp` 开机/亮屏时发送 stock dtbo `timing@1` 的 120Hz 切换 DCS（`60 00`），日志 `[fuxi-backlight] panel rate 120 Hz (60 00) rc=0`；latch 平均间隔 15.2ms → 7.2ms |
+| `images/boot-ios27-round144.img` | 串口调试 | 实验 | GPU DCVS 下限 348→475MHz、触摸 boost 300→600ms；滑动约 76fps，但发热偏高 |
+| `images/boot-ios27-round145.img` | 串口调试 | 实验 | GPU 下限回 348MHz（静止降温），触摸 boost 600ms 拉满 680MHz；麦克风 master 端口 1→2 修正（数据流已通） |
+| `images/boot-ios27-round146.img` | 串口调试 | 历史测试版 | 在 round145 上把麦克风改为 sheng 已验证路径 `AMIC3 / Micbias3 / ADC2`（slave 口1 通道2 → master 口2 → TX DEC0 `SWR_MIC1`），`fuxi mic cap` 日志新增 `live=`（App 录音实时峰值） |
+| `images/boot-ios27-round162.img` | 串口调试 (`qcom-usb-debug=1`) | **✅ App Store 登录成功** | 机内 Unicorn x86_64 `sapd` (`127.0.0.1:8099`) + 纯 C++20 `redwood_anisetted` (`127.0.0.1:6969`, 取代旧 `libCoreADI.so`) + `sheng-video=0` 禁用 Venus 硬解防卡死 + `accountsd` 重写 `/auth/v1/native` → `/auth/v1/native/fast`；真机 App Store 登录成功（`HTTP 200` + 2707B Cookie）且 `buyProduct` 返回 `AMSStatusCode=200` |
+| `images/boot-ios27-round163.img` | 串口调试 (`qcom-usb-debug=1`) | App Store 测试版 | 在 `round162` 基础上集成 `libRedwoodStore.dylib`（移植自 `GIT-LINCC/nx789j-hakios-ios26/userland/inject_store26.m`，由 `FuxiAppleID.mm` 在 `appstored` 中 `dlopen` 加载），用于将下载切换为 Variant B 明文 ZIP（`downloaddispatch.itunes.apple.com`）；原始稳定内核，待实测下载（`sha256 22d05320...`） |
+| `images/boot-ios27-round168.img`（同一文件硬链接为 `round150.img`） | 串口调试 (`qcom-usb-debug=1`) | **🧪 最新 Wi-Fi 修复测试版** | 基于 2026-12-09 22:30 时 `payload/stage` 里的现有内容（即你最后一次打包留下的 gpuaddon / trustcache / `unixnu.toml`，含 `sheng-video=0`），只替换为新编内核：①ath12k 补丁 `ath12k-no-11d-scan.patch` 关闭 802.11d offload 扫描；②`WifiNet.cpp` 固件拒绝扫描时立即回 scan-done；③Wi-Fi 驱动 `wifi-slow:` 计时日志；④含 round143–146 的 120Hz / GPU / 麦克风改动。待实测 |
 
 ---
 
@@ -363,6 +370,16 @@ while True:
 | **机内 `CoreADI` 真机实时 Provisioning** | ✅ 正常 | `libCoreADI.so` + `libstoreapi.so` 在手机上向苹果 GSA 完成 `ADIProvisioningStart -> 0`、`ADIProvisioningEnd -> 0`，状态持久化在 `/private/var/db/fuxi-adi`，实时签发真实 `X-Apple-I-MD` / `X-Apple-I-MD-M` / `X-Apple-I-MD-RINFO` |
 | **Apple ID / iCloud 真机登录 (`setup.icloud.com`)** | ✅ **已登录成功** | Round 142 通过 `fuxi-absinthe-relay.m`（Mac `x86_64` 软件 `AAAbsintheSigner` 中继）补齐真实 `X-Apple-ActionSignature`（1221 字节）+ 剥离 `x-apple-baa-*`，原生 `/setup/signin/v2/login` 返回 **`HTTP 200` (33,511 bytes)**，账号与 Push Token 持久化进 `accountsd` + Keychain，真机「设置」已显示登录成功 |
 
+### 6.3 App Store 登录、机内 `sapd` 与 `redwood_anisetted`（Round 147–163 已验证）
+
+| 子模块 | 状态 | 关键实现 / 验证证据 |
+| --- | --- | --- |
+| **机内 Unicorn `x86_64` `sapd` (`127.0.0.1:8099/sign`)** | ✅ 正常 | `work/sapd-ios`（`ios/arm64`, `-tags netcgo`, `TLSHandshakeTimeout: 30s`, `InsecureSkipVerify: true`），由 `/usr/libexec/fuxi-fpengine` 通过 `posix_spawn("/usr/libexec/sapd")` 拉起（绕过 `launchd.plist.sig` 限制）。加载 4 个 OS X 10.9 SAP 资产（`CoreFP` / `CoreFP.icxs` / `CommerceKit` / `CommerceCore`），实机完成 `fpinit.itunes.apple.com/v1/signSapSetup/legacy` 握手，<1s 签出 485–501B `X-Apple-ActionSignature` |
+| **纯 C++20 `redwood_anisetted` (`127.0.0.1:6969`)** | ✅ 正常 | 移植自 `GIT-LINCC/nx789j-hakios-ios26/userland/redwood_anisetted.mm`（MIT `AppleAuth` + `mbedtls v3.6.2`，交叉编译为 `arm64e` 808 KB，安装为 `/usr/libexec/fuxi-fpengine`）。彻底解决 Android `libCoreADI.so` 仅支持 `dsid=-2`（`dsid=-1` 报 `-45063`）的限制，实机签发 Store AMD（`X-Apple-AMD` 32B / `X-Apple-AMD-M` 80B / `rinfo=17106176`）与 `KBSYNC`（212B） |
+| **App Store 真机登录 & `buyProduct`** | ✅ **已登录成功** | `FuxiAppleID.mm` 为 `accountsd`/`Preferences`/`AppStore`/`appstored`/`amsaccountsd`/`itunesstored` 启用 `kRoleMescal` + `kRoleKeychain`，hook `-[AMSMescalSession signData:bag:]`、`+[AMSAnisette _headersForRequest:account:type:]`、`AMSKeybag`（`kbsync`）、fast-fail `NSPPrivateAccessTokenFetcher`（消除 30s PAT 卡顿），并将 `accountsd` 的 `POST /auth/v1/native` 重写为 `/auth/v1/native/fast`。真机返回 `HTTP 200`（438B plist + 2707B `Set-Cookie`），App Store 成功登录且 `buyProduct` 返回 `AMSStatusCode=200` |
+| **Venus 硬件视频解码器卡死修复** | ✅ 已规避 | 导出卡死日志至 `work/venus-vstep-freeze.log`，在 `unixnu.toml` 中将 `interrupt-masked-debug-mode=0` 替换为 `sheng-video=0`（`args` 长度 981 < 1000），消除硬解死机 |
+| **Variant B 下载兼容库 (`libRedwoodStore.dylib`)** | 🧪 已构建待测 | 编译 `inject_store26.m` 为 `work/r143-stage/bluetooth-lib/libRedwoodStore.dylib`（`arm64e`），由 `FuxiAppleID.mm` 在 `appstored` 中 `dlopen`，已打入 `boot-ios27-round163.img` |
+
 ---
 
 ## 7. 未修复 / 进行中的功能
@@ -375,8 +392,18 @@ while True:
   1. 将 Mac `x86_64` 纯软件 Absinthe 签名（`CoreFP_x86_64` / `absd`）移植进机内 Unicorn `fuxi-fpengine`，实现完全脱离 Mac 中继的纯机内首次登录。
   2. 为日常镜像移除 `fuxi-logdump`（降低后台 CPU 占用），保留 `fuxi-fpengine` + `libFuxiAppleID.dylib`。
 
-### 7.2 麦克风（硬件已通，应用层待实测）
-- `AudioProbe.cpp` 已切至小米 13 的 WCD9385 `AMIC1 / ADC1 / Micbias 1`（`stage 9`, `ready=1`），`round118` 已加入 `"DigitalMic"` HAL 设备，待实测语音备忘录 / Safari 麦克风并验证 `AMIC1` vs `AMIC3` 人声振幅。
+### 7.2 麦克风（能识别设备，App 录不到声音 — 进行中）
+- 现状（round145/146）：`fuxi mic: stage 9`、`fuxi mic cap: st=7 ready=1`，DSP 采集正常返回，HAL 输入流 `back` 计数会随录音增长，但幅度只有底噪（峰值 30–45）。
+- 已定位并修复：原代码把 WCD slave 数据口 1 接到 **master 端口 1**（`0x1124` 段），SM8550 `tx-port-mapping` 应为 **master 端口 2**（`0x1224` 段，同 sheng）。round145 修正后非零采样 19% → 77%（数据流通了），但仍是底噪 → 模拟输入选错。
+- round146：模拟端从 `AMIC1/Micbias1/ADC1`（寄存器 `0x3023`/`0x300d`/`0x3456`）改为 sheng 已验证的 `AMIC3/Micbias3/ADC2`（`0x3025`/`0x300f`/`0x3457`, `0x3410` 高半字节 `0x30`），通道掩码 2，TX DEC0 选 `SWR_MIC1`（`tx+0x100 = 2`）。
+- 诊断：`fuxi mic cap: live=<n>` 是 App 录音期间 capture 实时峰值（`native_audio_service[7] >> 16`）；`peak/avg/nz` 只是开机 2 秒自检。人声应为几千。
+- 下一步：录音期间抓日志看 `live=`；若仍为几十，逐个试 AMIC2（Micbias2）、AMIC4（ADC3）与 TX DMIC0–3（stock routing 中 DMIC0/1 用 Micbias3，DMIC2/3 用 Micbias1）。
+- 参考：<https://unixnu.com/zh/porting/power> 第 3/5 节（`audio=4` 自检、TX/VA macro 时钟、PRM `0x30c`）。备份：`backup/round145/`、`backup/round146/AudioProbe.cpp`。
+
+### 7.6 120Hz 流畅度与发热（进行中）
+- 根因：`vsync=120` 只驱动软件定时器，面板默认 60Hz（TE 60Hz）。round143 在 `FuxiBacklight.cpp` 发送 stock dtbo `qcom,mdss_dsi_m3_38_0c_0a_dsc_cmd` `timing@1` 的 `qcom,mdss-dsi-timing-switch-command`：`F0 5A5A; 60 00; B0 00 30 BD; BD 04; B0 00 16 F2; F2 01 70; F7 0F; F0 A5A5`（60Hz 为 `60 08`，90Hz 为 timing@2）。transfer-time 7300us < 8.33ms。boot-arg `panel-hz=60` 可退回 60Hz（默认 120，未加入 args）。
+- 仍掉帧：瓶颈为 GPU 渲染（fence `slow` 计数、最长 15–20ms）。`GpuPowerProbe.cpp` DCVS：`gpu-dcvs-min` 默认值（3=348MHz）、`gpu-dcvs-boost-ms` 默认 600（触摸直接 680MHz）。实测：floor 348 ≈ 66fps / 49°C；floor 475 ≈ 76fps 但更热；固定 680MHz 发热严重未采用。
+- 下一步：CPU 侧（backboardd `com.apple.coreanimation` / SpringBoard）与 GPU 驱动渲染效率；可试 floor 4（401MHz）折中。
 
 ### 7.3 传感器（自动旋转 / 自动亮度 / 指南针）
 - 源码改动保存在 `backup/round125/`（已修复 WC 内存 `zeroWc`/`copyWc` 崩溃）。
@@ -384,6 +411,25 @@ while True:
 
 ### 7.4 文件 App (`com.apple.DocumentsApp`) 闪退
 - 原因：`DesktopServicesPriv` 的 `TNode::GetNodeFromPath` 在 `-apfs_shared_datavolume` 启动参数下找不到统一 APFS Volume Group 根路径，返回 `NULL` 导致 `SIGSEGV`。
+
+### 7.7 App Store IPA 下载与运行（进行中）
+- **现状**：App Store 浏览、登录与 `buyProduct`（`AMSStatusCode=200`）已全部打通，但原始 `buyProduct` 返回 Variant A（`dpInfo v1` 加密 ZIP），无 SEP 时下载会一直转圈。
+- **当前方案**：Round 163 已编译并集成 `libRedwoodStore.dylib`（`boot-ios27-round163.img`），将 `AppInstallDownloadTask` 重写为 `downloaddispatch.itunes.apple.com`（Variant B 明文 ZIP），待上机实测。
+- **后续步骤**：下载完成后，运行 `cryptid=1` 加密 App 仍需集成 `redwood_fpdec` + `installd` 80% 钩子及用户 `credential.bin`。
+
+### 7.8 连上 Wi-Fi 但偶发显示“无网络” / Wi-Fi 吞吐 / 设置卡死 / 5G 连不上（round165–168 已定位，待实测）
+- **用户反馈**：设备已连上 Wi-Fi（`en0` 已获取局域网 IP 如 `192.168.1.58` 且 TCP4/TCP6 正常收发包），但 iOS UI 或部分 App 偶发提示“无网络”，且整体网速偏慢。
+- **已尝试与回滚记录**：Round 164 曾尝试合并 `Mrioosts/UniXNU-fuxi` 的 Wi-Fi 驱动（`WifiNet.cpp` / `WifiProbe.cpp` / `WifiStateMachine.h` / `NetworkStackProbe.cpp`），但实机打开 App Store 瞬间即卡死，已彻底回滚至原始稳定内核。
+
+- **速率实测（2026-12-09，round146）**：连 2.4G `1806`（2462MHz, 20MHz）链路仅 229–258Mbps；连 5G `1806-5G`（5180MHz, bw-code 5, 2×2, RSSI −29dBm）链路 **2401Mbps (MCS11)**，rx 无缺 buffer、tx 无拒绝、驱动线程 CPU 约 3%。→ 体感慢主要是连了 2.4G。
+- **根因 1：802.11d offload 扫描**。ath12k 在 STA vdev 上启动 11d 扫描（`ath12k_mac_11d_scan_start`），它占着固件扫描引擎：host 扫描报 `received scan start failure event`，连 5G 前的扫描失败 → `join finished: module result 2 (code=9)`（30s 超时，UI “无法连接”）；且每次 11d 判出国家码都触发 `ath12k_regd_update_chan_list_work`，在 `out/ath12k-src/reg.c:838` 等 hw scan 完成 **0.66–1.87s**（工作线程整体停顿，即之前 `max-step-us 1869896`）。
+  - 修复：`UniXNU/drivers/Ath12kWifi/tools/patches/ath12k-no-11d-scan.patch`（`mac.c` 中 `ath12k_mac_11d_scan_start` 直接 `goto fin`，同 Linux 用户设了国家码时的行为），已登记进 `tools/apply-ath12k-patches.py`，内核构建时自动打到 `out/ath12k-src/mac.c`。国家码保持固件默认，5GHz 可见可用。
+- **根因 2：扫描失败不回 scan-done → 设置 > Wi-Fi 卡死**。`WifiNet.cpp` 在 `nw_wifi_scan_frequencies` 返回错误时只把状态机置 IDLE，不通知 wifid，wifid/Preferences 一直等到 22s 看门狗。修复：失败时执行 `WIFI_ACT_POST_SCAN_DONE`，日志 `wifi-net: on-air scan failed (...): scan done posted from the cache`。
+- **教训**：round166（原 148）曾把扫描看门狗 22s→8s，双频全扫 >8s，导致扫描被判超时、新扫描被固件拒绝、5G 连不上 —— 已恢复 22s，**不要再缩短**。
+- **诊断**：`wifi-slow: wait <ms> at <file>:<line>`（`shim/include/lx_os.h` 的 `wait_event_timeout` ≥300ms 打印）与 `wifi-slow: step control/pump/mainline`（`src/nw_wifi.c`）。
+- **参考**：Linux 项目 `rushxai/xiaomi13-fuxi-linux-ubuntu26.10-kernel7.3`（本地 `work/ref/fuxi-linux`）：同样使用高通参考板 board data（小米 BDF 固件不接受）；CN 管制域需其 `0001-ath12k-reg-5ghz-range-single-pdev.patch`，否则 5GHz 消失 —— 如需设 CN 必须一起移植。
+- 备份：`backup/round147/`（`lx_os.h`、`nw_wifi.c`、`WifiNet.cpp`、`apply-ath12k-patches.py` 改前版本）。
+- 镜像编号说明：Claude 这几轮先误用了 round147–150 的编号（与你的编号冲突），147–149 为中间版本已删除（147 仅加计时日志、148 看门狗 8s 有 bug、149 被 150 取代），round150 已硬链接为 round168（同一文件）；165–167 未使用。
 
 ### 7.5 NativeMetal (`NativeAdrenoMetalV2`)
 - 实验归档于 `work/native-metal-ios27/`；上游 `air-to-nir` 暂不支持 iOS 27 `QuartzCore` 的 Apple TBDR `imageblock` 着色器，当前继续使用 `stage5a` `m2v`。
