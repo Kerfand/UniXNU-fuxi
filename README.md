@@ -20,28 +20,6 @@
 
 ---
 
-## 推荐构建方式：GitHub Actions（`macos-26` CI）
-
-由于 iOS 27 (`24A446`) 为全栈 `arm64e`（依赖 Apple Xcode Clang / `ld64` / `iPhoneOS SDK` 以及 macOS 原生 `aea` 与 `hdiutil`），推荐直接使用仓库内置的 [.github/workflows/package.yml](.github/workflows/package.yml) 在 `macos-26` 上构建：
-
-1. 在你的 fork 仓库 Settings → Secrets 中配置：
-   - `UNIXNU_UNIQUE_CHIP_ID`（8–16 位十六进制设备种子）
-   - `FUXI_A740_ZAP_MBN_B64`（从小米 13 手机 `/vendor/firmware_mnt/image/a740_zap.{mdt,b00,b01,b02}` 拼接得到的 12,088 字节小米量产签名 `a740_zap.mbn` 的 base64，不入库）
-2. 打开 Actions → **package** → **Run workflow**：
-   - `os`：`ios-27.0.1-24A446-v57ap`
-   - 仅需构建启动镜像（`boot.img`、`payload.img`、`kernel.macho`、`fuxi-data.dbr`）：保持 `root_image=false`、`root_image_only=false`。
-   - 需要生成刷入独立 `unixnu` 分区的根文件系统稀疏镜像（`userdata-root-sparse.img`）：勾选 `root_image_only=true`（快速通道，仅构建根镜像）或 `root_image=true`。
-3. 下载产物并按需刷入/启动（纯内存启动 `boot.img` 不修改安卓 `boot`/`vendor_boot`/`super` 分区）：
-   ```powershell
-   # 仅首次需要：将根镜像刷入独立 140 GiB unixnu 分区（不影响 Android userdata）
-   fastboot flash unixnu userdata-root-sparse.img
-
-   # 每次测试：纯内存启动（重启即退出）
-   fastboot boot boot.img
-   ```
-
----
-
 ## 本机从零构建步骤
 
 ### 1. 准备主机工具
