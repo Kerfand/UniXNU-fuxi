@@ -3,19 +3,17 @@
 小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
 
 - **目标系统输入**：iPhone 17 标准版（`iPhone18,3` / `V57AP`），iOS 27.0.1（`24A446`，`arm64e`），XNU 编译基线 `12377.121.6`。
-- **当前状态（真机实测已运行 iOS 27.0.1 120Hz 面板直出 + Adreno 740 Metal + Wi-Fi/蓝牙 + 双扬声器 + 线性马达 + 快充 + Apple ID /App Store 登录）**：
+- **当前状态（真机实测已运行 iOS 27.0.1 120Hz 面板直出 + Adreno 740 Metal + Wi-Fi/蓝牙 + 双扬声器/麦克风 + 线性马达 + 快充 + Apple ID / App Store 登录与第三方 App 运行）**：
   - ✅ **UEFI 与内存窗口**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存）+ `FuxiPayloadRamDiskDxe`，在高位连续 9 GiB DRAM（`0x8c0000000..0xb00000000`）划出 **8 GiB** 窗口（`0x8c0004000..0xac0004000`，距首个高位保留区留 926 MiB 余量）。
   - ✅ **内核、CPUFreq、调度与温控**：SM8550 3+4+1 Prime X3 8 核调度、GPU 渲染线程绑核 CPU 7、2-stage Gold WFI parking、EPSS 三域 CPU/L3/LPDDR5X 动态调频、TSENS v2 + LMh 温控、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID、`BOOTSTRAP_TABLE_SIZE=34` 页，以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定与 `CASecureIndicatorLayer` text-fixup。
   - ✅ **存储、持久化 Data 与全部内置 App**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 **140 GiB** `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验挂载 `Rave24A46.V57OS` 与 `Rave24A46.V57SystemCryptex`；`NativeRamBlock` 抢占 `disk0` 挂载 **119 GiB（设置中精确显示 `128 GB`）** 持久化写回 UFS `Data` 卷（`data-persist=2`），通过 `owner-staged-apps=1` 恢复全部系统内置 App。
-  - ✅ **120Hz 显示、背光、触摸与实体按键**：`GopFramebuffer`（1080×2400@3x + SM8550 DPU 9.0 `VIG0`/`CTL0` 120Hz 硬件直出、`vsync=120`、`ca-triple-buffer=1`）+ `FuxiBacklight`（屏幕亮度调节 + 开机/亮屏发送面板 120Hz 切换 DCS `60 00`，实测真 120Hz）+ `Adreno740` + `NativeAdrenoMetal`（`stage5a` `m2v`，`sheng-video=0` 规避 Venus 硬解卡死）+ ST FTM5 触摸屏 + `FuxiHidButtons`（`IOHIDEventService` 电源/音量键）。
-  - ✅ **音频与线性马达震动**：`AudioProbe`（`CS35L41` 双功放 + ADSP `audiopd` + `VirtualAudio` text-fixup）+ `PM8550B` SPMI HV-Haptics（`3600 mV`）+ `ShengAudio.driver` `Actuator` 设备。
-  - ✅ **无线、电池与快充、USB 调试**：`Ath12kWifi`（Wi-Fi）+ `QcaBluetooth` / `BluetoothProbe`（蓝牙）+ `ShengBattery` / `ShengChargeAuth`（电池电量与 PD/PPS/MiPPS `0x2717` 快充认证）+ `QcomXnuUsbDebug`（USB CDC-ACM 实时串口日志）与 Apple USB 模式。
-  - ✅ **Apple ID /App Store 登录**：内核级多进程兼容注入补丁（`fuxi-appleid-compat-inject.patch`）+ `libFuxiAppleID.dylib`（[package/FuxiAppleID.mm](package/FuxiAppleID.mm)：激活兼容、软件 Keychain 降级、AMS Bag Shim、Mescal/Anisette/Keybag 桥接、fast-fail PAT、`/auth/v1/native` → `/auth/v1/native/fast` 重写）+ 机内 Unicorn `x86_64` `sapd`（`127.0.0.1:8099`，OS X 10.9 SAP 签名）+ 纯 C++20 `redwood_anisetted`（`127.0.0.1:6969`，MIT `AppleAuth` + `mbedtls`，签发 Store AMD 与 `kbsync`）。已实测登录 Apple ID /App Store，且 `buyProduct` 返回 `AMSStatusCode=200`。
+  - ✅ **120Hz 显示、背光、触摸与实体按键**：`GopFramebuffer`（默认 `1125×2436` 标准 375pt 逻辑画布 + SM8550 DPU 9.0 `VIG0`/`CTL0` 120Hz 硬件缩放直出至 `1080×2400`，消除第三方 App 上下黑边并保持原生系统 UI 与 `Split1125` 状态栏、`vsync=120`、`ca-triple-buffer=1`）+ `FuxiBacklight`（屏幕亮度调节 + 开机/亮屏发送面板 120Hz 切换 DCS `60 00`，实测真 120Hz）+ `Adreno740` + `NativeAdrenoMetal`（`stage5a` `m2v`，`sheng-video=0` 规避 Venus 硬解卡死）+ ST FTM5 触摸屏 + `FuxiHidButtons`（`IOHIDEventService` 电源/音量键）。
+  - ✅ **音频、麦克风与线性马达震动**：`AudioProbe`（`CS35L41` 双功放 + `WCD9385 AMIC1` 麦克风 + `bobb1` 偏置电源 + ADSP `audiopd`）+ 24 MHz 虚拟时间基准（[patches/xnu/fuxi-virtual-timebase-24m.patch](patches/xnu/fuxi-virtual-timebase-24m.patch)）+ 新版 `ShengAudio.driver`（[hal/ShengAudioPlugIn.c](hal/ShengAudioPlugIn.c)：`Speaker` / `DigitalMic` / `Actuator`）+ `VirtualAudio` text-fixup + `PM8550B` SPMI HV-Haptics（`3600 mV`）。外放与麦克风均已真机实测正常。
+  - ✅ **无线、电池与快充、USB 调试**：`Ath12kWifi`（Wi-Fi，正常联网）+ `QcaBluetooth` / `BluetoothProbe`（蓝牙）+ `ShengBattery` / `ShengChargeAuth`（电池电量与 PD/PPS/MiPPS `0x2717` 快充认证）+ `QcomXnuUsbDebug`（USB CDC-ACM 实时串口日志）与 Apple USB 模式。
+  - ✅ **Apple ID / App Store 登录与第三方 App 运行**：内核级多进程兼容注入补丁（`fuxi-appleid-compat-inject.patch`）+ `libFuxiAppleID.dylib`（[package/FuxiAppleID.mm](package/FuxiAppleID.mm)）+ 机内 `sapd` / `redwood_anisetted` 完成 Apple ID / App Store 登录与下载；配合机内 `redwood_fpdec` + `fuxi-ldid`（保留 XML + DER entitlement slot 7）自动脱壳重签、XNU AMFI 绕过与 `CS_SIGNED` / entitlements 回退补丁（[patches/xnu/fuxi-adhoc-appbundles.patch](patches/xnu/fuxi-adhoc-appbundles.patch)）及启动参数 `thid_should_crash=0`，**已真机实测正常运行 QQ、哔哩哔哩等 App Store 第三方应用**（Keychain 与网络均正常）。
   - 🚧 **进行中 / 未修复**：
-    - App Store IPA 下载与运行：已集成 `libRedwoodStore.dylib`（Variant B 明文 ZIP 下载钩子）待实测，后续需配合 `redwood_fpdec` + `installd` 钩子运行 `cryptid=1` 应用；
-    - Wi-Fi：已修复扫描被拒时设置页卡顿（`WifiNet.cpp`），但仍偶发连上 Wi-Fi 后 iOS UI/应用提示“无网络”及吞吐偏慢，待排查；
-    - 麦克风：已修正 WCD9385 master 端口 2 与 `AMIC3/Micbias3/ADC2` 路由（数据流已通），应用层实时录音振幅待实测；
-    - 传感器（自动旋转 / 自动亮度 / 指南针）：`sensorspd` 供电与 FastRPC 通道已通，待补全 `odm/config/*.json` 解压、QRTR `0x190` 订阅与 `FuxiHidSensors`；
+    - 传感器（自动旋转 / 自动亮度 / 指南针）：`FuxiSensorProbe` 共享 `AudioProbe` FastRPC 通道后 5 步握手已全部成功（`sensorspd` 已发回反向 RPC 请求），待完成反向 RPC 文件桥与 `FuxiHidSensors` 接入；
+    - Wi-Fi 随机 MAC（“专用无线局域网地址”）：当前未实现随机 MAC，设置页会显示“隐私警告”（不影响正常联网）；
     - 文件 App (`com.apple.DocumentsApp`) 在 `-apfs_shared_datavolume` 下的 `TNode::GetNodeFromPath` 闪退。
   - 📖 **完整编译、打包、TrustCache、串口调试与交接指南见**：[HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md) 与 [porting.toml](porting.toml)。
 
