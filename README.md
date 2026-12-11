@@ -99,13 +99,13 @@ UNIXNU_UNIQUE_CHIP_ID=12345678 scripts/package.sh \
 手机解锁 Bootloader 并进入 Fastboot 模式后执行（不刷写内核分区）：
 
 ```bash
-fastboot boot out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot.img
+fastboot boot 镜像位置，如C:\0721\7921\6767\114514\CCB\boot.img
 ```
 
 若在 WSL2 / Windows 侧执行 Fastboot，可在 Windows PowerShell 中直接启动：
 
 ```powershell
-fastboot.exe boot "C:\path\to\ios-27.0.1-24A446-v57ap\fuxi\boot\boot.img"
+fastboot.exe boot "镜像位置，如C:\0721\7921\6767\114514\CCB\boot.img"
 ```
 
 ---
