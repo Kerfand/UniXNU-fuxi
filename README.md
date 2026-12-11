@@ -13,7 +13,7 @@
   - ✅ **Apple ID / App Store 登录与第三方 App 运行**：内核级多进程兼容注入补丁（`fuxi-appleid-compat-inject.patch`）+ `libFuxiAppleID.dylib`（[package/FuxiAppleID.mm](package/FuxiAppleID.mm)）+ 机内 `sapd` / `redwood_anisetted` 完成 Apple ID / App Store 登录与下载；配合机内 `redwood_fpdec` + `fuxi-ldid`（保留 XML + DER entitlement slot 7）自动脱壳重签、XNU AMFI 绕过与 `CS_SIGNED` / entitlements 回退补丁（[patches/xnu/fuxi-adhoc-appbundles.patch](patches/xnu/fuxi-adhoc-appbundles.patch)）及启动参数 `thid_should_crash=0`，**已真机实测正常运行 QQ、哔哩哔哩等 App Store 第三方应用**（Keychain 与网络均正常）。
   - 🚧 **进行中 / 未修复**：
     - 传感器（自动旋转 / 自动亮度 / 指南针）：`FuxiSensorProbe` 共享 `AudioProbe` FastRPC 通道后 5 步握手已全部成功（`sensorspd` 已发回反向 RPC 请求），待完成反向 RPC 文件桥与 `FuxiHidSensors` 接入；
-    - Wi-Fi 随机 MAC（“专用无线局域网地址”）：当前未实现随机 MAC，设置页会显示“隐私警告”（不影响正常联网）；
+    - Wi-Fi 随机 MAC（“专用无线局域网地址”）：当前未实现随机 MAC，设置页会显示“隐私警告”（不影响正常联网，概率出现该 bug）；
     - 文件 App (`com.apple.DocumentsApp`) 在 `-apfs_shared_datavolume` 下的 `TNode::GetNodeFromPath` 闪退。
   - 📖 **完整编译、打包、TrustCache、串口调试与交接指南见**：[HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md) 与 [porting.toml](porting.toml)。
 
