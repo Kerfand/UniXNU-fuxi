@@ -36,7 +36,7 @@ static const char *const kDefaultProcesses[] = {
     "wifid", "WiFiPolicy", "wifianalyticsd", "wifip2pd", "configd", "ipconfig", "Preferences", "symptomsd",
     "appstored", "AppStore", "storekitd", "itunesstored", "akd", "adid", "fairplayd", "fairplayd.H2", "fairplaydeviceidentityd", "MobileGestaltHelper", "mobilegestalt-helper", "mobileactivationd", "apsd",
     "identityservicesd", "accountsd", "appattestd", "devicecheckd", "DeviceCheck", "trustd", "weatherd", "Weather",
-    "WeatherKit", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
+    "WeatherKit", "WeatherWidget", "geod", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
     "gamed", "cloudd", "itunescloudd", "searchpartyd", "softwareupdated", "mobileassetd", "nehelper", "nesessionmanager",
     "dmd", "remotemanagementd", "Setup", "lockdownd", "absd", "keybagd", "securityd", "coreauthd",
 };
@@ -185,9 +185,11 @@ int main(void)
                                strstr(text, "activation") || strstr(text, "Activation") || strstr(text, "xpc") || strstr(text, "mach") ||
                                strstr(text, "JSCodeExecution") || strstr(text, "PresenterError") || strstr(text, "LoginAndUpdateAccount") ||
                                strstr(text, "Absinthe") || strstr(text, "AppleAccount");
+            const bool isWeather = !strcmp(name, "Weather") || !strcmp(name, "weatherd") ||
+                                   !strcmp(name, "WeatherWidget") || !strcmp(name, "WeatherKit") || !strcmp(name, "geod");
             const bool noise = strstr(text, "PERF: [") || strstr(text, "MediaSafetyNet");
             if (noise) {free(text); return true;}
-            if ((netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
+            if ((isWeather && windowLines < 60) || (netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
                 ++windowLines;
                 printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
             } else ++dropped;

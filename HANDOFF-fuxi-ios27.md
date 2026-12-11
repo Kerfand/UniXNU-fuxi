@@ -1,6 +1,6 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 交接文档
 
-> 更新时间：2026-12-09（截至 Round 168 — Wi-Fi 11d 扫描冲突修复待测 / App Store 真机登录 ✅ / `buyProduct` HTTP 200 ✅ / 机内 Unicorn x86_64 `sapd` + 纯 C++20 `redwood_anisetted` ✅ / `libRedwoodStore.dylib` 已构建）  
+> 更新时间：2026-12-10（截至 Round 170 — App Store 完整下载并安装官方应用 ✅ / 消除 `akd` 118s 卡顿 ✅ / 仅差 `credential.bin` + `redwood_fpdec` 即可运行）  
 > 工作目录：`/Users/kerfand/UniXNU-Fuxi-iOS27`
 
 ---
@@ -52,7 +52,8 @@
 | `images/boot-ios27-round146.img` | 串口调试 | 历史测试版 | 在 round145 上把麦克风改为 sheng 已验证路径 `AMIC3 / Micbias3 / ADC2`（slave 口1 通道2 → master 口2 → TX DEC0 `SWR_MIC1`），`fuxi mic cap` 日志新增 `live=`（App 录音实时峰值） |
 | `images/boot-ios27-round162.img` | 串口调试 (`qcom-usb-debug=1`) | **✅ App Store 登录成功** | 机内 Unicorn x86_64 `sapd` (`127.0.0.1:8099`) + 纯 C++20 `redwood_anisetted` (`127.0.0.1:6969`, 取代旧 `libCoreADI.so`) + `sheng-video=0` 禁用 Venus 硬解防卡死 + `accountsd` 重写 `/auth/v1/native` → `/auth/v1/native/fast`；真机 App Store 登录成功（`HTTP 200` + 2707B Cookie）且 `buyProduct` 返回 `AMSStatusCode=200` |
 | `images/boot-ios27-round163.img` | 串口调试 (`qcom-usb-debug=1`) | App Store 测试版 | 在 `round162` 基础上集成 `libRedwoodStore.dylib`（移植自 `GIT-LINCC/nx789j-hakios-ios26/userland/inject_store26.m`，由 `FuxiAppleID.mm` 在 `appstored` 中 `dlopen` 加载），用于将下载切换为 Variant B 明文 ZIP（`downloaddispatch.itunes.apple.com`）；原始稳定内核，待实测下载（`sha256 22d05320...`） |
-| `images/boot-ios27-round168.img`（同一文件硬链接为 `round150.img`） | 串口调试 (`qcom-usb-debug=1`) | **🧪 最新 Wi-Fi 修复测试版** | 基于 2026-12-09 22:30 时 `payload/stage` 里的现有内容（即你最后一次打包留下的 gpuaddon / trustcache / `unixnu.toml`，含 `sheng-video=0`），只替换为新编内核：①ath12k 补丁 `ath12k-no-11d-scan.patch` 关闭 802.11d offload 扫描；②`WifiNet.cpp` 固件拒绝扫描时立即回 scan-done；③Wi-Fi 驱动 `wifi-slow:` 计时日志；④含 round143–146 的 120Hz / GPU / 麦克风改动。待实测 |
+| `images/boot-ios27-round168.img`（同一文件硬链接为 `round150.img`） | 串口调试 (`qcom-usb-debug=1`) | Wi-Fi 修复 + 天气探针 | 含 `ath12k-no-11d-scan.patch`、`WifiNet.cpp` 扫描拒绝回退、`fuxi-logdump` 天气高优先级日志探针，以及 `libRedwoodStore.dylib` 沙盒 `anisette_url` 回退 |
+| `images/boot-ios27-round170.img` | 串口调试 (`qcom-usb-debug=1`) | **✅ 最新里程碑（App Store 已完整下载安装哔哩哔哩）** | 包含：① `libRedwoodStore.dylib` 串口 `/log` 转发 + 沙盒 `anisette_url` 回退 `http://127.0.0.1:6969` + `DownloadDispatch` 超时放宽 `30s/35s`；② `FuxiAppleID.mm` 为 `akd` 增加 `-[APSConnection publicToken]` hook（彻底消除密码验证 118s `APSTokenPopulate` 卡顿），并为 5 个商店进程（`accountsd`/`appstored`/`itunesstored`/`amsaccountsd`/`AppStore`）统一加载 `libRedwoodStore.dylib`；③ `fuxi-logdump` 增加天气高优先级日志探针。真机实测成功下载并安装 `tv.danmaku.bilianime`（`sha256 8f16ac9d...`） |
 
 ---
 
@@ -378,7 +379,7 @@ while True:
 | **纯 C++20 `redwood_anisetted` (`127.0.0.1:6969`)** | ✅ 正常 | 移植自 `GIT-LINCC/nx789j-hakios-ios26/userland/redwood_anisetted.mm`（MIT `AppleAuth` + `mbedtls v3.6.2`，交叉编译为 `arm64e` 808 KB，安装为 `/usr/libexec/fuxi-fpengine`）。彻底解决 Android `libCoreADI.so` 仅支持 `dsid=-2`（`dsid=-1` 报 `-45063`）的限制，实机签发 Store AMD（`X-Apple-AMD` 32B / `X-Apple-AMD-M` 80B / `rinfo=17106176`）与 `KBSYNC`（212B） |
 | **App Store 真机登录 & `buyProduct`** | ✅ **已登录成功** | `FuxiAppleID.mm` 为 `accountsd`/`Preferences`/`AppStore`/`appstored`/`amsaccountsd`/`itunesstored` 启用 `kRoleMescal` + `kRoleKeychain`，hook `-[AMSMescalSession signData:bag:]`、`+[AMSAnisette _headersForRequest:account:type:]`、`AMSKeybag`（`kbsync`）、fast-fail `NSPPrivateAccessTokenFetcher`（消除 30s PAT 卡顿），并将 `accountsd` 的 `POST /auth/v1/native` 重写为 `/auth/v1/native/fast`。真机返回 `HTTP 200`（438B plist + 2707B `Set-Cookie`），App Store 成功登录且 `buyProduct` 返回 `AMSStatusCode=200` |
 | **Venus 硬件视频解码器卡死修复** | ✅ 已规避 | 导出卡死日志至 `work/venus-vstep-freeze.log`，在 `unixnu.toml` 中将 `interrupt-masked-debug-mode=0` 替换为 `sheng-video=0`（`args` 长度 981 < 1000），消除硬解死机 |
-| **Variant B 下载兼容库 (`libRedwoodStore.dylib`)** | 🧪 已构建待测 | 编译 `inject_store26.m` 为 `work/r143-stage/bluetooth-lib/libRedwoodStore.dylib`（`arm64e`），由 `FuxiAppleID.mm` 在 `appstored` 中 `dlopen`，已打入 `boot-ios27-round163.img` |
+| **App Store 完整购买、下载与安装（Round 165–170）** | ✅ **已完整安装** | `FuxiAppleID.mm` 为 `akd` hook `-[APSConnection publicToken]` 消除 118s `APSTokenPopulate` 卡顿（密码验证 0.47s 完成）；5 个商店进程统一 `dlopen("/usr/lib/libRedwoodStore.dylib")`；修复 `rw_anisette_configured_url()` 沙盒读不到 `anisette_url.txt` 时回退 `http://127.0.0.1:6969`；放宽 `DownloadDispatch` 超时至 `30s/35s`。真机实测 `boot-ios27-round170.img` 成功从官方 App Store 下载并安装哔哩哔哩（`tv.danmaku.bilianime`, item `736536022`） |
 
 ---
 
@@ -412,10 +413,16 @@ while True:
 ### 7.4 文件 App (`com.apple.DocumentsApp`) 闪退
 - 原因：`DesktopServicesPriv` 的 `TNode::GetNodeFromPath` 在 `-apfs_shared_datavolume` 启动参数下找不到统一 APFS Volume Group 根路径，返回 `NULL` 导致 `SIGSEGV`。
 
-### 7.7 App Store IPA 下载与运行（进行中）
-- **现状**：App Store 浏览、登录与 `buyProduct`（`AMSStatusCode=200`）已全部打通，但原始 `buyProduct` 返回 Variant A（`dpInfo v1` 加密 ZIP），无 SEP 时下载会一直转圈。
-- **当前方案**：Round 163 已编译并集成 `libRedwoodStore.dylib`（`boot-ios27-round163.img`），将 `AppInstallDownloadTask` 重写为 `downloaddispatch.itunes.apple.com`（Variant B 明文 ZIP），待上机实测。
-- **后续步骤**：下载完成后，运行 `cryptid=1` 加密 App 仍需集成 `redwood_fpdec` + `installd` 80% 钩子及用户 `credential.bin`。
+### 7.7 App Store 已安装应用运行（`cryptid=1` 离线解密 — 进行中）
+- **现状（Round 170 已打通下载与安装 ✅）**：官方 App Store 浏览、登录、密码验证（0.47s）、`buyProduct`、下载进度条与安装已全部打通（实机已安装哔哩哔哩 `tv.danmaku.bilianime`）。点击图标打开时因主程序带 FairPlay 加密段（`LC_ENCRYPTION_INFO_64`, `cryptid=1`），无 SEP 时 XNU 无法内核解密，导致 `launchd` 瞬间退出（`status 0x1`）。
+- **已准备的本地资产（均在 `work/`，不入库）**：
+  - `work/hakios-ref/userland/redwood_fpdec.c` + `redwood_fp_f2.c`（纯 C 离线 `cryptid=1` 解密器源码）。
+  - `work/unfairplay/unfairplay` + `work/bin/ipatool` + `work/sample.ipa`（账号 `374689212@qq.com` 已购专属 IPA）。
+  - `work/corefp-arm64e/libFuxiSecCmsStub.dylib` + `libCoreFP_mac.dylib`（从本机 macOS 26.7.3 提取并 `vtool` 改为 `PLATFORM_IOS` 的 29 MB `arm64e` `CoreFP`）。
+- **下一步**：获取账号专属的 16 字节 `credential.bin` / 4184B `FPSENR2`（Intel 黑苹果的 `SC Info.sidb` 缺 `user` 路由标签，需通过 M 系列 Mac / 越狱 iPhone 运行 `unfairplay`，或逆向 `libCoreFP_mac.dylib` 8 个导出符号做跨机授权），随后编译集成 `redwood_fpdec` + `ldid` + `installd` 钩子即可直接打开运行。
+
+### 7.9 天气 App (`Weather` / `weatherd`) 无法获取数据（待排查）
+- Round 168 已在 `fuxi-logdump.m` 中加入 `Weather` / `weatherd` / `WeatherWidget` / `WeatherKit` / `geod` 高优先级串口输出，但默认级别 `os_log` 未打出报错，下一步需开启 `INFO` 级日志或注入探针定位。
 
 ### 7.8 连上 Wi-Fi 但偶发显示“无网络” / Wi-Fi 吞吐 / 设置卡死 / 5G 连不上（round165–168 已定位，待实测）
 - **用户反馈**：设备已连上 Wi-Fi（`en0` 已获取局域网 IP 如 `192.168.1.58` 且 TCP4/TCP6 正常收发包），但 iOS UI 或部分 App 偶发提示“无网络”，且整体网速偏慢。

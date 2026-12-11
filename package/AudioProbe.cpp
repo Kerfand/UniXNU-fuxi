@@ -1164,9 +1164,13 @@ struct __attribute__((packed)) RpcRsp {uint64_t ctx; int32_t ret; uint32_t flags
 constexpr uint64_t kRpcPa = 0xd0010000ULL, kRpcSid = 5;
 constexpr uint16_t kRpcStreams[] = {0x1005, 0x1085, 0x1065};
 volatile int32_t gRpcUp, gRpcRx, gRpcRet = 0x7fffffff;
+ShengAdspChannel *gSharedRpcCh = nullptr;
+void (*gSensorRpcRx)(void *, const uint8_t *, uint32_t) = nullptr;
 void rpcState(void *, int up) {gRpcUp = up;}
-void rpcReceive(void *, const uint8_t *data, uint32_t length) {
+void rpcReceive(void *ctx, const uint8_t *data, uint32_t length) {
     ++gRpcRx;
+    auto sfn = __atomic_load_n(&gSensorRpcRx, __ATOMIC_ACQUIRE);
+    if (sfn) sfn(ctx, data, length);
     if (length >= sizeof(RpcRsp)) {RpcRsp r; memcpy(&r, data, sizeof r); if (r.ctx == 0x3a3) gRpcRet = r.ret;
         IOLog("fuxi audio rpc: rx len %u ctx %#llx ret %#x flags %#x\n", length, (unsigned long long)r.ctx, (unsigned)r.ret, r.flags);}
     else IOLog("fuxi audio rpc: rx len %u\n", length);
@@ -1179,6 +1183,7 @@ void startAudioPd() {
     for (int i = 0; i < 900 && !gRpcUp; ++i) IOSleep(100);   // round 39: the ADSP comes up tens of seconds into the boot
     IOLog("fuxi audio rpc: channel up %d\n", (int)gRpcUp);
     if (!gRpcUp) return;
+    __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
     struct smmu_io io = {reinterpret_cast<void *>(gAudio.smmu.va), smmuRd, smmuWr};
     unsigned mask = 0;
     for (unsigned i = 0; i < sizeof kRpcStreams / sizeof *kRpcStreams; ++i) {
@@ -1386,4 +1391,12 @@ extern "C" void sheng_audio_probe(void) {
     if (kernel_thread_start(audioThread, nullptr, &thread) != KERN_SUCCESS) {fail(3); return;}
     thread_deallocate(thread);
     if (kernel_thread_start(audioLogThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+extern "C" ShengAdspChannel *fuxi_fastrpc_channel(void) {
+    return __atomic_load_n(&gSharedRpcCh, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void fuxi_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t)) {
+    __atomic_store_n(&gSensorRpcRx, fn, __ATOMIC_RELEASE);
 }

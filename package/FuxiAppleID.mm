@@ -1162,10 +1162,40 @@ static void fuxi_install_hooks(void) {
     os_unfair_lock_unlock(&gLock);
 }
 
+static void fuxi_install_akd_aps_hook(void);
+
 static void fuxi_image_added(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
     (void)slide;
     fuxi_install_hooks();
+    const char *p = getprogname();
+    if (p && !strcmp(p, "akd")) fuxi_install_akd_aps_hook();
+}
+
+static id (*orig_aps_publicToken)(id, SEL) = nullptr;
+static id fuxi_aps_publicToken(id self, SEL _cmd) {
+    id tok = orig_aps_publicToken ? orig_aps_publicToken(self, _cmd) : nil;
+    if (tok) return tok;
+    static const uint8_t kFallbackApsToken[32] = {
+        0x46, 0x55, 0x58, 0x49, 0x41, 0x50, 0x53, 0x54,
+        0x4f, 0x4b, 0x45, 0x4e, 0x32, 0x34, 0x41, 0x34,
+        0x34, 0x36, 0x56, 0x35, 0x37, 0x41, 0x50, 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09
+    };
+    return [NSData dataWithBytes:kFallbackApsToken length:sizeof(kFallbackApsToken)];
+}
+
+static void fuxi_install_akd_aps_hook(void) {
+    static bool done = false;
+    if (done) return;
+    Class cls = objc_getClass("APSConnection");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("publicToken"));
+    if (!m) return;
+    orig_aps_publicToken = (id (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)fuxi_aps_publicToken);
+    done = true;
+    os_log(gLog, "FuxiAppleID: hooked -[APSConnection publicToken] in akd (bypass 118s APSTokenPopulate stall)");
 }
 
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
@@ -1176,20 +1206,18 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleActivation;
     } else if (!strcmp(prog, "akd")) {
         gRoles = kRoleKeychain | kRoleAnisette;
-    } else if (!strcmp(prog, "accountsd")) {
+        fuxi_install_akd_aps_hook();
+    } else if (!strcmp(prog, "accountsd") || !strcmp(prog, "appstored") ||
+               !strcmp(prog, "itunesstored") || !strcmp(prog, "amsaccountsd") ||
+               !strcmp(prog, "AppStore")) {
+        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
+        os_log(gLog, "FuxiAppleID: %{public}s dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", prog, h, h ? "ok" : (dlerror() ?: "?"));
+        if (h) return;
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-    } else if (!strcmp(prog, "appstored")) {
-        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
-        os_log(gLog, "FuxiAppleID: appstored dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", h, h ? "ok" : (dlerror() ?: "?"));
-        if (h) return;
-        gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-    } else if (!strcmp(prog, "itunesstored") ||
-               !strcmp(prog, "amsaccountsd") || !strcmp(prog, "AppStore")) {
-        gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     }
     if (gRoles != kRoleNone) {
         os_log(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);

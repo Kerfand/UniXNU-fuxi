@@ -113,3 +113,13 @@ void sheng_qrtr_start(void)
     gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
+
+QcomQrtr *sheng_qrtr_get(void) { return &gQrtr; }
+void sheng_qrtr_lookup(uint32_t service) { (void)service; }
+void sheng_qrtr_pd_query(const char *path) { (void)path; }
+void sheng_qrtr_dump_remote(void) {}
+typedef void (*ShengQrtrDiag)(uint32_t our_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
+int sheng_qrtr_diag_publish(ShengQrtrDiag cntl, ShengQrtrDiag data) { (void)cntl; (void)data; return 0; }
+int sheng_qrtr_send(uint32_t from_port, uint32_t node, uint32_t port, const void *data, uint32_t length) {
+    return qcom_qrtr_send_data(&gQrtr, from_port, node, port, data, length);
+}
