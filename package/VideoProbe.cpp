@@ -70,6 +70,24 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIO
 }
 void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+// fuxi round 203: the VPU power-up froze the board twice ([fuxi-vstep] ended at "vote" / "pas init"); the USB serial loses whatever
+// is still queued at a hard hang, so each step waits for the line to drain before going on: the last line is then the step that hung.
+#define VSTEP(...) do {printf("[fuxi-vstep] " __VA_ARGS__); IOSleep(150);} while (0)
+// fuxi round 203: the carveout is mapped write-combined; memcpy/bzero there (DC ZVA, unaligned pairs) are what HANDOFF rule 7 forbids.
+void copyWc(volatile uint8_t *to, const uint8_t *from, size_t n)
+{
+    size_t i = 0;
+    if (!((uintptr_t)to & 7))
+        for (; i + 8 <= n; i += 8) {uint64_t w; memcpy(&w, from + i, 8); *reinterpret_cast<volatile uint64_t *>(to + i) = w;}
+    for (; i < n; ++i) to[i] = from[i];
+}
+void zeroWc(volatile uint8_t *to, size_t n)
+{
+    size_t i = 0;
+    for (; i < n && ((uintptr_t)(to + i) & 7); ++i) to[i] = 0;
+    for (; i + 8 <= n; i += 8) *reinterpret_cast<volatile uint64_t *>(to + i) = 0;
+    for (; i < n; ++i) to[i] = 0;
+}
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; barrier();}
 uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
@@ -231,7 +249,9 @@ bool vote()
             native_video_stats[14] |= 2;
         if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
         ok = native_video_stats[14] == 7;
+        VSTEP("vote db res=%d lock\n", native_video_stats[14]);
         AppsSmmuLock guard;
+        VSTEP("vote locked\n");
         auto send = [&](uint32_t address, uint32_t value) {
             QcomRpmhWrite writes[16];
             const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
@@ -242,7 +262,9 @@ bool vote()
         };
         if (ok) {
             send(mxc.address, mxcLevel);
+            VSTEP("vote mxc %x=%u\n", mxc.address, mxcLevel);
             send(mmcx.address, mmcxLevel);
+            VSTEP("vote mmcx %x=%u\n", mmcx.address, mmcxLevel);
             // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
             send(mm1.address, 1u << 30 | 1u << 29 | 1u);
         }
@@ -256,9 +278,9 @@ bool vote()
 // ---- the core's platform ops ----
 int powerOnController(void *)
 {
-    printf("[fuxi-vstep] vote\n");
+    VSTEP("vote\n");
     if (!vote()) return -EIO;
-    printf("[fuxi-vstep] cc on\n");
+    VSTEP("cc on\n");
     if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {
         native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
         return -EIO;
@@ -267,8 +289,8 @@ int powerOnController(void *)
 }
 int powerOnHardware(void *)
 {
-    printf("[fuxi-vstep] hw on\n");
-    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {printf("[fuxi-vstep] hw on ok\n"); return 0;}
+    VSTEP("hw on\n");
+    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {VSTEP("hw on ok\n"); return 0;}
     native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
     return -EIO;
 }
@@ -287,7 +309,7 @@ int loadFirmwareImage()
     if (native_gpu_addon_stage < 1) return -EAGAIN;
     void *file = nullptr;
     uint64_t size = 0;
-    printf("[fuxi-vstep] fw open\n");
+    VSTEP("fw open\n");
     int rc = sheng_fw_open(kFirmware, &file, &size);
     if (rc) return -rc;
     QcomMdtImage *image = IOMallocType(QcomMdtImage);
@@ -306,14 +328,17 @@ int loadFirmwareImage()
         if (qcom_mdt_metadata(image, fileRead, file, va, bytes)) rc = -EIO;
         else cleanToPoc(va, bytes);
     }
-    printf("[fuxi-vstep] pas init rc=%d\n", rc);
+    VSTEP("pas init rc=%d\n", rc);
     if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_INIT_IMAGE, 2, QCOM_IRIS_PAS_ID,
                           meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), 0, 0, 1)))
         rc = -EIO;
+    VSTEP("pas init done rc=%d x0=%d reloc=%d span=%llx\n", rc, native_video_stats[12], image->relocatable,
+          (unsigned long long)qcom_mdt_span(image));
     if (!rc && image->relocatable &&
         !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_MEM_SETUP, 3, QCOM_IRIS_PAS_ID, kCarveout, qcom_mdt_span(image), 0)))
         rc = -EIO;
     bool initialized = !rc;
+    VSTEP("mem setup rc=%d segs=%u\n", rc, image->count);
     if (!rc && !mapWindow(region, kCarveout, kCarveoutSize, kIOMapWriteCombineCache)) rc = -ENOMEM;
     constexpr size_t kChunk = 256 * 1024;
     uint8_t *bounce = rc ? nullptr : static_cast<uint8_t *>(IOMallocData(kChunk));
@@ -323,21 +348,23 @@ int loadFirmwareImage()
         uint64_t at = 0;
         if (!s.load) continue;
         if (qcom_mdt_place(image, i, kCarveout, kCarveoutSize, &at)) {rc = -EINVAL; break;}
-        uint8_t *to = const_cast<uint8_t *>(region.va) + at;
+        volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sheng_fw_read(file, s.file_offset + done, bounce, n)) {rc = -EIO; break;}
-            memcpy(to + done, bounce, n);
+            copyWc(to + done, bounce, n);
             done += n;
         }
-        if (!rc && s.memory_size > s.file_size) bzero(to + s.file_size, (size_t)(s.memory_size - s.file_size));
+        if (!rc && s.memory_size > s.file_size) zeroWc(to + s.file_size, (size_t)(s.memory_size - s.file_size));
+        VSTEP("seg %u at %llx file %llx mem %llx rc=%d\n", i, (unsigned long long)at, (unsigned long long)s.file_size,
+              (unsigned long long)s.memory_size, rc);
     }
     barrier();
     if (bounce) IOFreeData(bounce, kChunk);
     unmap(region);
-    printf("[fuxi-vstep] auth rc=%d\n", rc);
+    VSTEP("auth rc=%d\n", rc);
     if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;
-    printf("[fuxi-vstep] cp rc=%d\n", rc);
+    VSTEP("cp rc=%d\n", rc);
     // tz_cp_config_vpu3
     if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {
         scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);
@@ -355,7 +382,7 @@ int loadFirmware(void *)
 {
     const int rc = loadFirmwareImage();
     native_video_stats[10] = rc;
-    printf("[fuxi-vstep] fw done rc=%d\n", rc);
+    VSTEP("fw done rc=%d\n", rc);
     return rc;
 }
 void unloadFirmware(void *) {scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);}
@@ -383,13 +410,13 @@ void primary(void *)
 }
 bool waitInit(void *, unsigned ms)
 {
-    printf("[fuxi-vstep] wait init %u ms\n", ms);
+    VSTEP("wait init %u ms\n", ms);
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     while (!v.initSignalled && mach_absolute_time() < deadline) IOLockSleepDeadline(v.lock, &v.initSignalled, deadline, THREAD_UNINT);
     const bool signalled = v.initSignalled;
     v.initSignalled = false;
-    printf("[fuxi-vstep] wait init -> %d irq=%d\n", signalled, native_video_stats[3]);
+    VSTEP("wait init -> %d irq=%d\n", signalled, native_video_stats[3]);
     return signalled;
 }
 void signalInit(void *) {v.initSignalled = true; IOLockWakeup(v.lock, &v.initSignalled, false);}
@@ -678,8 +705,55 @@ bool start()
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
+// fuxi round 203: the [fuxi-video] / [fuxi-vtpv] rows (dropped from CpuFreqProbe.cpp after round 108), printed when they change.
+extern "C" {
+extern volatile int native_vtpv_stats[4] __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
+    vt_host_frames_out __attribute__((weak_import)), vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
+extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern char vt_host_trace[64][112] __attribute__((weak_import));
+extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens __attribute__((weak_import)),
+    vt_paravirt_messages __attribute__((weak_import)), vt_paravirt_refused __attribute__((weak_import)),
+    vt_paravirt_closes __attribute__((weak_import));
+}
+namespace {
+uint32_t weakU(const volatile uint32_t *p) {return p ? *p : 0;}
+void statusThread(void *, wait_result_t)
+{
+    char last[256] = {}, row[256];
+    uint32_t shownTrace = 0, shownFw = 0, shownErr = 0;
+    for (;;) {
+        IOSleep(3000);
+        snprintf(row, sizeof row, "[fuxi-video] st=%d err=%d fw=%d scm=%x/%x rpmh=%x cc=%x irq=%d sys=%d core=%d alloc=%d/%d/%d | vt=%d s=%u in=%u out=%u e=%u es=%u ev=%d"
+                 " | vtpv stage=%u opens=%u msgs=%u refused=%u closes=%u %s\n",
+                 native_video_stats[0], native_video_stats[1], native_video_stats[10], native_video_stats[12], native_video_stats[13],
+                 native_video_stats[14], native_video_stats[11], native_video_stats[3], native_video_stats[6], native_video_stats[5],
+                 native_video_alloc[0], native_video_alloc[2], native_video_alloc[3],
+                 &native_vtpv_stats ? native_vtpv_stats[0] : 9, weakU(&vt_host_sessions), weakU(&vt_host_frames_in),
+                 weakU(&vt_host_frames_out), weakU(&vt_host_errors), weakU(&vt_host_error_stage), &vt_host_error_value ? vt_host_error_value : 0,
+                 weakU(&vt_paravirt_stage), weakU(&vt_paravirt_opens), weakU(&vt_paravirt_messages), weakU(&vt_paravirt_refused),
+                 weakU(&vt_paravirt_closes), native_video_text);
+        if (strcmp(row, last)) {printf("%s", row); strlcpy(last, row, sizeof last);}
+        if (&vt_host_trace_count && &vt_host_trace)
+            for (const uint32_t n = vt_host_trace_count; shownTrace < n; ++shownTrace)
+                if (n - shownTrace <= 64) printf("[fuxi-vt] %s\n", vt_host_trace[shownTrace % 64]);
+        for (const uint32_t n = native_video_fw_lines; shownFw < n; ++shownFw)
+            if (n - shownFw <= 4) printf("[fuxi-vfw] %s\n", native_video_fw_text[shownFw % 4]);
+        if (native_video_fw_errors != shownErr) {
+            shownErr = native_video_fw_errors;
+            printf("[fuxi-vfw-err] %u %s | %s\n", shownErr, native_video_fw_error[0], native_video_fw_error[1]);
+        }
+    }
+}
+}  // namespace
+
 extern "C" void sheng_video_probe(void)
 {
+    {
+        thread_t status = nullptr;
+        if (kernel_thread_start(statusThread, nullptr, &status) == KERN_SUCCESS) thread_deallocate(status);
+    }
     unsigned enabled = 1;   /* sheng-video=0 leaves the VPU off and VideoToolbox its own codecs */
     PE_parse_boot_argn("sheng-video", &enabled, sizeof enabled);
     if (!enabled) return;
