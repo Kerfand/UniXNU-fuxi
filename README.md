@@ -1,3 +1,5 @@
+**中文** | [English](README_EN.md)
+
 # 小米 13（`fuxi`）
 
 小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
