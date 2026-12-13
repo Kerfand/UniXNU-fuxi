@@ -916,6 +916,39 @@ bool micRail() {
     return true;
 }
 
+// fuxi r342: one camera rail per call (voltage, mode, enable in one TCS request), as scyx2611/fuxi-ios fuxi_camera.c does.
+// The r33x fuxi_cam_vrm_enable() voted 12 rails at once with guessed voltages and reset the phone; the camera probe now
+// powers one sensor at a time with that driver's tables. Returns 0, or 1 = rail missing from cmd-db, 2 = map failed.
+extern "C" int fuxi_cam_rail(const char *name, uint32_t mv, uint32_t mode, int on) {
+    constexpr size_t kDbSize = 0x20000;
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}} copy;
+    uint8_t *const db = copy.bytes;
+    if (!db) return 2;
+    Region cmdDb, rsc;
+    if (!mapRegion(0x81c60000ULL, kDbSize, cmdDb) || !mapRegion(0x17a20000ULL, 0x10000, rsc)) return 2;
+    for (size_t i = 0; i < kDbSize; i += 4) {const uint32_t w = rd32(cmdDb.va, (uint32_t)i); memcpy(db + i, &w, 4);}
+    QcomRpmhResource r;
+    if (qcom_cmd_db_find(db, kDbSize, name, &r)) return 1;
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
+    uint32_t addresses[3], values[3];
+    unsigned count = 0;
+    if (on) {
+        addresses[count] = r.address;     values[count++] = mv;
+        addresses[count] = r.address + 8; values[count++] = mode;
+        addresses[count] = r.address + 4; values[count++] = 1;
+    } else {
+        addresses[count] = r.address + 4; values[count++] = 0;
+    }
+    AppsSmmuLock tcsOwner;   // TCS 2 is shared with USB, touch, mic and cpufreq mem-bcm
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&layout, 2, addresses, values, count, writes, 16);
+    for (unsigned i = 0; i < n; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+    IOSleep(2);
+    const unsigned m = qcom_rpmh_finish(&layout, 2, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+    return 0;
+}
+
 // The PRM commands go out from the PRM's own port, as its client sends them (i504: from our port the first vote was refused with status 1).
 // [1] the three results: status of the macro vote | digital codec vote << 8 | clock request << 16 (0xff: no answer).
 bool micPrm() {

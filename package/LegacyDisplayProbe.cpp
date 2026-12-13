@@ -33,6 +33,7 @@ extern "C" void native_keystore_probe(void);
 extern "C" void sheng_software_aes_probe(void);
 extern "C" void sheng_usb_probe(void);
 extern "C" void fuxi_haptics_probe(void);
+extern "C" void fuxi_cam_sensor_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
@@ -714,6 +715,7 @@ void native_legacy_display_late_probe(void) {
     sheng_software_aes_probe();
     sheng_usb_probe();
     fuxi_haptics_probe();
+    fuxi_cam_sensor_probe();
     native_keystore_probe();
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
