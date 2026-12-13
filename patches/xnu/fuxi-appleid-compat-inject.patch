@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,54 @@ grade:
+@@ -2044,6 +2044,69 @@ grade:
  	}
  #endif
  
@@ -48,7 +48,22 @@ index 2467b24..a7f393b 100644
 +						if ((nlen > 22 && strcmp(fpath + nlen - 22, "/AppStore.app/AppStore") == 0) ||
 +						    (nlen > 28 && strcmp(fpath + nlen - 28, "/Preferences.app/Preferences") == 0)) {
 +							imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
++						} else if (nlen > 34 && strcmp(fpath + nlen - 34, "/bili-universal.app/bili-universal") == 0) {
++							/* fuxi round 209: OpenGL ES / CoreVideo probe for the bilibili player */
++							imgp->ip_fuxi_compat = "/usr/lib/libFuxiGLProbe.dylib";
++						} else if (nlen > 30 && strcmp(fpath + nlen - 30, "/MobileSafari.app/MobileSafari") == 0) {
++							/* fuxi round 258: WebKit extension lookup probe, Safari as the working reference */
++							imgp->ip_fuxi_compat = "/usr/lib/libFuxiWebProbe.dylib";
 +						}
++					}
++					if (imgp->ip_fuxi_compat == NULL && strcmp(fpath, "/usr/libexec/lsd") == 0) {
++						imgp->ip_fuxi_compat = "/usr/lib/libFuxiWebProbe.dylib";
++					}
++					/* fuxi round 261: Safari wherever it is installed (staged system apps are not under the container path) */
++					if (imgp->ip_fuxi_compat == NULL && strlen(fpath) > 30 &&
++					    strcmp(fpath + strlen(fpath) - 30, "/MobileSafari.app/MobileSafari") == 0) {
++						printf("fuxi-webprobe safari exec %s\n", fpath);
++						imgp->ip_fuxi_compat = "/usr/lib/libFuxiWebProbe.dylib";
 +					}
 +				}
 +				zfree(ZV_NAMEI, fpath);
@@ -59,7 +74,7 @@ index 2467b24..a7f393b 100644
  	/* Copy in arguments/environment from the old process */
  	error = exec_extract_strings(imgp);
  	if (error) {
-@@ -6897,6 +6945,50 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +6948,50 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -110,7 +125,7 @@ index 2467b24..a7f393b 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -8791,6 +8883,20 @@ done:
+@@ -8791,6 +8886,20 @@ done:
  		}
  	}
  

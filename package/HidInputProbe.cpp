@@ -183,7 +183,7 @@ void native_hid_input_probe(void) {
     sheng_wifi_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
     sheng_adsp_probe();
-    // fuxi_sensor_probe(); // paused while fixing App Store / QQ crash
+    // fuxi_sensor_probe(); // round 214: off again (hangs on the first reverse-RPC reply, see round 212/213)
     sheng_battery_probe();
     sheng_audio_probe();
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");

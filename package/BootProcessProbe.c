@@ -43,7 +43,8 @@ extern uint64_t recount_thread_time_mach(struct thread *thread);
 #define PROC_NOWAITTRANS (1U << 2)
 
 #define FUXI_TOP_CPU 5
-#define FUXI_TOP_MEM 5
+#define FUXI_TOP_MEM 10
+#define FUXI_TOP_PCPU 12
 #define FUXI_WATCHED 8
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
@@ -127,6 +128,8 @@ struct fuxi_snap_ctx {
 	unsigned busy_tasks;
 	struct fuxi_cpu_row top_cpu[FUXI_TOP_CPU];
 	struct fuxi_mem_row top_mem[FUXI_TOP_MEM];
+	struct fuxi_mem_row top_pcpu[FUXI_TOP_PCPU];   /* fuxi: per-process CPU (fp_bytes holds the mach-time delta) */
+	uint64_t cur_proc_delta, all_delta, all_fp;
 	struct fuxi_watch_row watched[FUXI_WATCHED];
 };
 
@@ -268,6 +271,7 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 static int
 scan_proc(proc_t p, void *arg)
 {
+	((struct fuxi_snap_ctx *)arg)->cur_proc_delta = 0;
 	struct fuxi_snap_ctx *ctx = (struct fuxi_snap_ctx *)arg;
 	const char *name = proc_best_name(p);
 	const int pid = proc_pid(p);
@@ -367,6 +371,7 @@ scan_proc(proc_t p, void *arg)
 			}
 		}
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
+		ctx->cur_proc_delta += delta;
 		{
 			const uint32_t cs = thread->c_switch;
 			unsigned slot = (unsigned)(tid * 2654435761u) % FUXI_CSW_SLOTS, probes = 0;
@@ -455,6 +460,19 @@ scan_proc(proc_t p, void *arg)
 	}
 
 	insert_top_mem(ctx, name, pid, fp_bytes, total_thr);
+	ctx->all_fp += fp_bytes;
+	if (pid != 0 || 1) {
+		const uint64_t d = ctx->cur_proc_delta;
+		ctx->all_delta += d;
+		for (unsigned i = 0; d && i < FUXI_TOP_PCPU; ++i) {
+			if (d > ctx->top_pcpu[i].fp_bytes) {
+				for (unsigned j = FUXI_TOP_PCPU - 1; j > i; --j) ctx->top_pcpu[j] = ctx->top_pcpu[j - 1];
+				strlcpy(ctx->top_pcpu[i].name, name ? name : "?", sizeof(ctx->top_pcpu[i].name));
+				ctx->top_pcpu[i].pid = pid; ctx->top_pcpu[i].fp_bytes = d; ctx->top_pcpu[i].threads = total_thr;
+				break;
+			}
+		}
+	}
 	return PROC_RETURNED;
 }
 
@@ -500,8 +518,15 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 	}
 
-	/* Top 5 memory processes */
-	printf("[fuxi-mem]");
+	/* fuxi: CPU per process over the interval (ms of CPU time; kernel_task includes the idle threads) */
+	if (gSnap.gen > 1) {
+		printf("[fuxi-pcpu] all=%llums |", (unsigned long long)mach_to_ms(gSnap.all_delta));
+		for (unsigned i = 0; i < FUXI_TOP_PCPU && gSnap.top_pcpu[i].fp_bytes; ++i)
+			printf(" %s[%d]=%llums", gSnap.top_pcpu[i].name, gSnap.top_pcpu[i].pid, (unsigned long long)mach_to_ms(gSnap.top_pcpu[i].fp_bytes));
+		printf("\n");
+	}
+	/* Top memory processes */
+	printf("[fuxi-mem] all=%lluMB |", (unsigned long long)(gSnap.all_fp >> 20));
 	for (unsigned i = 0; i < FUXI_TOP_MEM; ++i) {
 		const struct fuxi_mem_row *m = &gSnap.top_mem[i];
 		if (!m->fp_bytes) {

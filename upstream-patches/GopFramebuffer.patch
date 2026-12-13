@@ -1,0 +1,51 @@
+# GopFramebuffer: changes against https://github.com/UniXNU/GopFramebuffer.git @ 2bb3503f0d6206a14011abe5104448e82700f19d (merge-base with origin/main)
+# apply: git -C <checkout of 2bb3503f0d6206a14011abe5104448e82700f19d> apply GopFramebuffer.patch
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a26472a..032f4bd 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -67,6 +67,13 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+ // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+ extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}
++// fuxi r307: animation frame rate: flips that came within 50 ms of the previous one, and the sum of those intervals (us).
++extern "C" {volatile uint32_t native_legacy_anim[4];}
++static inline void noteAnimFlip() {
++ static uint64_t last=0;const uint64_t now=mach_absolute_time();
++ if(last){uint64_t ns=0;absolutetime_to_nanoseconds(now-last,&ns);if(ns<50000000ull){native_legacy_anim[0]=native_legacy_anim[0]+1;native_legacy_anim[1]=native_legacy_anim[1]+uint32_t(ns/1000);if(ns>=25000000ull)native_legacy_anim[3]=native_legacy_anim[3]+1;else if(ns>=12500000ull)native_legacy_anim[2]=native_legacy_anim[2]+1;}}
++ last=now;
++}
+ // Direct scanout v3 (40 u64, backward-compatible prefix [0..34] with v2):
+ // [0]=3; [19..25] active confirmed intervals in units of period; [26..30] 5 paths;
+ // [31] first confirmations; [32] rate changes; [33] invalid clock intervals;
+@@ -1048,7 +1055,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         clearStaged();
+         native_legacy_swap_stage(1);
+         flip(directSlots[slot].iova,stride);directBoot=false;
+-        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
++        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);noteAnimFlip();
+         if(phase1) {
+             Phase1Write update;
+             if(obsGet(5)!=stride) {
+@@ -1310,7 +1317,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
+-            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
++            // fuxi r311: the render server's vsync leads the latch by 2 ms (a phone's vsync offset): a frame that takes up to
++            // 10.3 ms from its vsync to GPU done still makes the latch one period later instead of waiting a second one.
++            uint64_t leadAbs=0;nanoseconds_to_absolutetime(2000000ull,&leadAbs);
++            if(leadAbs>=vsyncInterval/2)leadAbs=0;
++            const uint64_t rem=(vsyncNext+leadAbs-vsyncPllAnchor)%vsyncInterval;
+             if(rem<=vsyncInterval/2) {
+                 uint64_t step=rem/2;
+                 if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;
+@@ -1637,7 +1648,7 @@ public:
+                 noteScanTaken(request,directSlots[slot].memory);
+                 native_legacy_swap_stage(1);
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+-                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
++                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);noteAnimFlip();
+                 if(phase1) {
+                     Phase1Write update;
+                     obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;

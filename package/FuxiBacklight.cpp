@@ -294,6 +294,9 @@ public:
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         printf("[fuxi-backlight] published (stage %d, AppleARMBacklight %s)\n", native_backlight_stats[0], impersonated ? "yes" : "no");
+        // fuxi r238: the panel stayed at the bootloader's 60 Hz until the first brightness change (latch avg 16.3 ms in r237);
+        // switch it now (panel-hz, default 120).
+        if (gRateDirty) sendPanelRate();
         return true;
     }
     void onDisplayPower(bool on) {

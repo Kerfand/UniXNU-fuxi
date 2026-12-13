@@ -194,8 +194,8 @@ index 0c9cfd9..dd49fc8 100644
 +	__atomic_store_n(&qcom_usb_worker_state, 2u, __ATOMIC_RELEASE);
 +	printf("QCOM USB WORKER active cpu=%d period_ms=20 buffer=%llu\n",
 +	    cpu_number(), (unsigned long long)status.buffer_capacity);
-+	if (PE_parse_boot_argn("qcom-usb-ctl", &control_enabled, sizeof(control_enabled)) &&
-+	    control_enabled == 1) {
++	control_enabled = 1; /* fuxi: USB control (reboot/fastboot/gestures) on unless qcom-usb-ctl=0 */
++	if ((void)PE_parse_boot_argn("qcom-usb-ctl", &control_enabled, sizeof(control_enabled)), control_enabled == 1) {
 +		if (!qcom_usb_debug_control_start()) {
 +			printf("QCOM USB CONTROL unavailable\n");
 +		} else {

@@ -8,6 +8,15 @@
  *     refuse unimplemented audio/modem diagnostic ladder steps cleanly.
  */
 #include <stdint.h>
+#include <stddef.h>
+#include "BootResetCore.h"
+
+extern uintptr_t ml_io_map(uint64_t phys_addr, uint64_t size);
+
+/* fuxi: USB gesture mailbox (TAP/SWP control verbs). The control worker fills args then bumps seq; the touch
+ * driver (FuxiTouchProbe.cpp) polls seq and performs the gesture. args: x0 y0 x1 y1 (screen pixels) and ms. */
+volatile uint32_t fuxi_usb_gesture_seq;
+volatile int32_t fuxi_usb_gesture_args[5];
 
 int qcom_reset_request(int mode);
 int fuxi_audio_diag_run(unsigned int step);
@@ -17,7 +26,26 @@ unsigned int fuxi_modem_diag_resources(void);
 int
 qcom_reset_request(int mode)
 {
-    (void)mode;
+    if (mode == 1) {
+        /* fuxi (from yigezhong011-ops/ios-fuxi 2026-12-08): write the PMIC reboot-reason cell so the reset lands in
+         * fastboot. ee must be 0 (qcom,ee = <0>); the SPMI write is retried, one dropped transaction must not cost the
+         * host its fastboot. */
+        struct br_arbiter a = {0};
+        struct br_found f;
+        a.ee = 0;
+        a.core = (volatile uint32_t *)ml_io_map(0xc400000ULL, 0x3000ULL);
+        a.cnfg = (volatile uint32_t *)ml_io_map(0xc42d000ULL, 0x4000ULL);
+        if (a.core && a.cnfg && br_find(&a, &f) == 0 && f.owner == 0) {
+            unsigned off = BR_OBS_APID_STRIDE * (unsigned)f.apid;
+            uintptr_t obs_page = ml_io_map(0xc440000ULL + (off & ~4095u), 4096ULL);
+            volatile uint32_t *chn = (volatile uint32_t *)ml_io_map(0xc500000ULL + BR_CHNL_APID_STRIDE * (unsigned)f.apid, 4096ULL);
+            if (obs_page && chn) {
+                uint8_t before = 0xff, after = 0xff;
+                for (int tries = 0; tries < 3; ++tries)
+                    if (br_set_bootloader((volatile uint32_t *)(obs_page + (off & 4095u)), chn, &a, 0, &before, &after) == 0) break;
+            }
+        }
+    }
     __asm__ volatile(
         "msr daifset, #15\n"
         "movz w0, #9\n"
@@ -48,7 +76,7 @@ fuxi_audio_diag_resources(void)
     return 0u;
 }
 
-unsigned int
+__attribute__((weak)) unsigned int   /* fuxi r242: FuxiModemProbe.cpp has the real one */
 fuxi_modem_diag_resources(void)
 {
     return 0u;

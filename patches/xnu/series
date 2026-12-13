@@ -26,3 +26,6 @@ fuxi-vmm-present-proc-filter.patch
 fuxi-appleid-compat-inject.patch
 fuxi-adhoc-appbundles.patch
 fuxi-virtual-timebase-24m.patch
+fuxi-webprobe-r258.patch
+fuxi-bindfs-vol-uuid.patch
+fuxi-interrupt-masked-off.patch

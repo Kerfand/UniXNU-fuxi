@@ -80,11 +80,15 @@ static const char *imagePath(const fx_stream_entry *e, size_t *messageOffset)
     return NULL;
 }
 
+// round 263: "!name" in processes.txt takes only that process's "fuxi-web " probe lines (quiet), nothing else of it.
+static bool gQuiet;
 static bool wanted(const char *path)
 {
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
+    gQuiet = false;
     for (unsigned i = 0; i < gProcessCount; ++i) {
+        if (gProcesses[i][0] == '!' && !strcmp(name, gProcesses[i] + 1)) {gQuiet = true; return true;}
         if (!strcmp(name, gProcesses[i])) return true;
         if (strchr(gProcesses[i], '/') && strstr(path, gProcesses[i])) return true;
     }
@@ -159,6 +163,7 @@ int main(void)
             if (offset == 52) ++layoutA; else ++layoutB;
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
+            if (gQuiet && !strstr(text, "fuxi-web ")) {free(text); return true;}
             ++kept;
             const char *name = strrchr(path, '/');
             name = name ? name + 1 : path;
@@ -189,6 +194,15 @@ int main(void)
                                    !strcmp(name, "WeatherWidget") || !strcmp(name, "WeatherKit") || !strcmp(name, "geod");
             const bool noise = strstr(text, "PERF: [") || strstr(text, "MediaSafetyNet");
             if (noise) {free(text); return true;}
+            // round 211: the board's own probes (fuxi-gl, fuxi-surftex) and failed service look-ups always reach the console.
+            if (strstr(text, "fuxi-gl ") || strstr(text, "fuxi-surftex") || strstr(text, "fuxi-web ") /* round 258 */ || strstr(text, "bootstrap look-up") ||
+                strstr(text, "appex record") || strstr(text, "Error launching process") ||
+                strstr(text, "fuxi-nm") || strstr(text, "NMV2") || strstr(text, "nmv2") || strstr(text, "NativeAdrenoMetal") || strstr(text, "nm_v2") ||
+                (!strcmp(name, "backboardd") && (strstr(text, "Metal") || strstr(text, "metal") || strstr(text, "GPU") || strstr(text, "render")))) {
+                printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
+                free(text);
+                return true;
+            }
             if ((isWeather && windowLines < 60) || (netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
                 ++windowLines;
                 printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);

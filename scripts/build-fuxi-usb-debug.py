@@ -171,6 +171,7 @@ def main() -> None:
     old_log_def = '#define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)'
     if old_log_def not in buf_text:
         raise SystemExit(f'Expected {old_log_def!r} in {buf_hdr}')
+    # r260: back to 64 KiB (r242 shrank it to 32 KiB for the baseband bridge, now removed).
     buf_hdr.write_text(buf_text.replace(old_log_def, '#define SOC_USB_LOG_BUFFER_BYTES (64u * 1024u)', 1))
 
     shot_src = staged / 'kernel/QcomUsbScreenshot.c'
@@ -195,6 +196,57 @@ def main() -> None:
     if old_pixels not in shot_text or old_capture not in shot_text:
         raise SystemExit(f'Unexpected QcomUsbScreenshot.c layout in {shot_src}')
     shot_src.write_text(shot_text.replace(old_pixels, new_pixels, 1).replace(old_capture, new_capture, 1))
+
+    # fuxi: USB gestures. TAP-xxxx-yyyy and SWP-xxxx-yyyy-xxxx-yyyy-mmmm (hex screen pixels, ms) are a verb of their own
+    # (GESTURE): the arguments go to the glue's mailbox (fuxi_usb_gesture_*), FuxiTouchProbe performs the gesture.
+    ctl_hdr = staged / 'kernel/QcomUsbControl.h'
+    ctl = ctl_hdr.read_text()
+    def need(text, old, new, count=1):
+        if text.count(old) != count:
+            raise SystemExit(f'QcomUsbControl/QcomXnuUsbDebug layout changed: {old[:60]!r}')
+        return text.replace(old, new)
+    ctl = need(ctl, '    SXNU_CONTROL_VERB_DIAGRESET\n', '    SXNU_CONTROL_VERB_DIAGRESET,\n    SXNU_CONTROL_VERB_GESTURE\n')
+    ctl = need(ctl, '> SXNU_CONTROL_VERB_DIAGRESET', '> SXNU_CONTROL_VERB_GESTURE', 2)
+    ctl = need(ctl, 'static inline enum sxnu_control_verb\nsxnu_control_parse_verb(const uint8_t *text, size_t bytes)\n{\n',
+        'static int32_t sxnu_gesture_args[5];\n'
+        'static inline int sxnu_gesture_field(const uint8_t *t, int32_t *out)\n'
+        '{\n    uint64_t v;\n    if (!sxnu_control_parse_hex(t, 4u, &v)) return 0;\n    *out = (int32_t)v;\n    return 1;\n}\n'
+        'static inline enum sxnu_control_verb\nsxnu_control_parse_verb(const uint8_t *text, size_t bytes)\n{\n'
+        '    if (bytes == 13u && text[0] == \'T\' && text[1] == \'A\' && text[2] == \'P\' && text[3] == \'-\' && text[8] == \'-\' &&\n'
+        '        sxnu_gesture_field(text + 4, &sxnu_gesture_args[0]) && sxnu_gesture_field(text + 9, &sxnu_gesture_args[1])) {\n'
+        '        sxnu_gesture_args[2] = sxnu_gesture_args[0]; sxnu_gesture_args[3] = sxnu_gesture_args[1]; sxnu_gesture_args[4] = 60;\n'
+        '        return SXNU_CONTROL_VERB_GESTURE;\n    }\n'
+        '    if (bytes == 28u && text[0] == \'S\' && text[1] == \'W\' && text[2] == \'P\' && text[3] == \'-\' && text[8] == \'-\' &&\n'
+        '        text[13] == \'-\' && text[18] == \'-\' && text[23] == \'-\' &&\n'
+        '        sxnu_gesture_field(text + 4, &sxnu_gesture_args[0]) && sxnu_gesture_field(text + 9, &sxnu_gesture_args[1]) &&\n'
+        '        sxnu_gesture_field(text + 14, &sxnu_gesture_args[2]) && sxnu_gesture_field(text + 19, &sxnu_gesture_args[3]) &&\n'
+        '        sxnu_gesture_field(text + 24, &sxnu_gesture_args[4]))\n'
+        '        return SXNU_CONTROL_VERB_GESTURE;\n')
+    ctl = need(ctl, '    case SXNU_CONTROL_VERB_DIAGRESET: return "DIAGRESET";\n',
+               '    case SXNU_CONTROL_VERB_DIAGRESET: return "DIAGRESET";\n    case SXNU_CONTROL_VERB_GESTURE: return "GESTURE";\n')
+    ctl_hdr.write_text(ctl)
+    main_src = staged / 'kernel/QcomXnuUsbDebug.c'
+    main = main_src.read_text()
+    main = need(main, '    case SXNU_CONTROL_VERB_REBOOT_FASTBOOT:\n        if (__atomic_load_n(',
+        '    case SXNU_CONTROL_VERB_GESTURE: {\n'
+        '        extern volatile uint32_t fuxi_usb_gesture_seq;\n'
+        '        extern volatile int32_t fuxi_usb_gesture_args[5];\n'
+        '        for (int g = 0; g < 5; ++g) fuxi_usb_gesture_args[g] = sxnu_gesture_args[g];\n'
+        '        __atomic_add_fetch(&fuxi_usb_gesture_seq, 1u, __ATOMIC_RELEASE);\n'
+        '        reply_bytes = control_reply_reboot(reply, sizeof(reply), frame, "OK", "gesture");\n'
+        '        break;\n    }\n'
+        '    case SXNU_CONTROL_VERB_REBOOT_FASTBOOT:\n        if (__atomic_load_n(')
+    # fuxi: faster screenshots: 1600 B per SHOTNEXT (was 192), replies up to 4 KiB; the big buffers are static (one
+    # control worker, wire[] is used under the port lock) so the worker's kernel stack does not grow.
+    ctl = ctl_hdr.read_text()
+    ctl = need(ctl, '#define SXNU_CONTROL_REPLY_BYTES 512u', '#define SXNU_CONTROL_REPLY_BYTES 4096u')
+    ctl_hdr.write_text(ctl)
+    shot_hdr = staged / 'include/QcomUsbScreenshot.h'
+    shot_hdr.write_text(need(shot_hdr.read_text(), '#define QUD_SCREENSHOT_CHUNK 192u', '#define QUD_SCREENSHOT_CHUNK 1600u'))
+    main = need(main, '    uint8_t wire[SXNU_CONTROL_REPLY_BYTES + 1u];', '    static uint8_t wire[SXNU_CONTROL_REPLY_BYTES + 1u];')
+    main = need(main, '    char reply[SXNU_CONTROL_REPLY_BYTES];', '    static char reply[SXNU_CONTROL_REPLY_BYTES];', 2)
+    main = need(main, '        uint8_t chunk[QUD_SCREENSHOT_CHUNK];', '        static uint8_t chunk[1600u]; /* not QUD_SCREENSHOT_CHUNK: the xnu flags put refer/.../include (192) first */')
+    main_src.write_text(main)
 
     defines = [
         '-I' + str(staged),

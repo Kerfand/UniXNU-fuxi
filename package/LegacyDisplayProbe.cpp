@@ -96,20 +96,25 @@ static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
         (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
     // When DPU direct scanout is active, copy the live IOSurface into boot memory first.
     native_legacy_direct_snapshot();
+    // fuxi: 6x downscale (fuxi-shot-scale, 1..8) — the SXNU1 channel moves 192 B per round trip, a full frame takes ~25 min.
+    static unsigned scale = 0;
+    if (!scale) { unsigned s = 6; PE_parse_boot_argn("fuxi-shot-scale", &s, sizeof s); scale = (s >= 1 && s <= 8) ? s : 6; }
+    const uint32_t ow = fb->width / scale, oh = fb->height / scale;
     uint8_t *dst = rgb;
-    for (uint32_t y = 0; y < fb->height; ++y) {
-        const volatile uint8_t *row = fb->pixels + (size_t)y * fb->stride;
-        for (uint32_t x = 0; x < fb->width; ++x) {
-            const uint8_t b = row[x * 4u + 0u];
-            const uint8_t g = row[x * 4u + 1u];
-            const uint8_t r = row[x * 4u + 2u];
+    for (uint32_t y = 0; y < oh; ++y) {
+        const volatile uint8_t *row = fb->pixels + (size_t)(y * scale + scale / 2) * fb->stride;
+        for (uint32_t x = 0; x < ow; ++x) {
+            const uint32_t sx = x * scale + scale / 2;
+            const uint8_t b = row[sx * 4u + 0u];
+            const uint8_t g = row[sx * 4u + 1u];
+            const uint8_t r = row[sx * 4u + 2u];
             *dst++ = r;
             *dst++ = g;
             *dst++ = b;
         }
     }
-    *width = fb->width;
-    *height = fb->height;
+    *width = ow;
+    *height = oh;
     return 1;
 }
 static IORegistryEntry *unitScaleChosen;
@@ -620,8 +625,8 @@ static void fuxiDpuDiagLog(unsigned sec) {
 
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
-    unsigned interval = 10;
-    const bool customInterval = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
+    unsigned interval = 5;   // fuxi: every 5 s (was 10, then 30)
+    const bool customInterval = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval)) || true;
     if (!interval) thread_terminate(current_thread());
     if (interval < 5) interval = 5;
     if (interval > 60) interval = 60;

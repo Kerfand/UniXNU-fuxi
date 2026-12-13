@@ -933,6 +933,22 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
                 row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, width,
                     to.plane[1].bytesPerRow);
         }
+        // fuxi round 205 probe: do the pictures change? 64 luma samples of the device's buffer and of the pixel buffer, every 30th.
+        static uint32_t copies;
+        if (copies++ % 30 == 0) {
+            uint32_t hs = 2166136261u, hd = 2166136261u, hc = 2166136261u;
+            for (uint32_t k = 0; k < 64; ++k) {
+                const uint32_t y = (height * (k + 1)) / 66, x = (width * ((k * 37) % 64)) / 64;
+                hs = (hs ^ luma[uint64_t(y) * s->captureStride + x]) * 16777619u;
+                hd = (hd ^ surface[to.plane[0].offset + uint64_t(y) * to.plane[0].bytesPerRow + x]) * 16777619u;
+                hc = (hc ^ chroma[uint64_t(y / 2) * s->captureStride + x]) * 16777619u;
+            }
+            trace("copy %u src %08x dst %08x chroma %08x y0 %u fmt %08x %llux%llu bpr %llu/%llu off %llu/%llu", copies - 1, hs, hd, hc,
+                  luma[uint64_t(height / 2) * s->captureStride + width / 2], to.format, (unsigned long long)to.plane[0].width,
+                  (unsigned long long)to.plane[0].height, (unsigned long long)to.plane[0].bytesPerRow,
+                  (unsigned long long)to.plane[1].bytesPerRow, (unsigned long long)to.plane[0].offset,
+                  (unsigned long long)to.plane[1].offset);
+        }
     }
     OSSafeReleaseNULL(map);
     memory->complete();

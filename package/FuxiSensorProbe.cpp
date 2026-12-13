@@ -551,6 +551,8 @@ bool sensorRails() {
     return ok;
 }
 
+// round 211: a hard hang loses the console's queued lines; these wait for them to drain, so the last one names the step that hung.
+#define SLOG(...) do {IOLog(__VA_ARGS__); IOSleep(120);} while (0)
 static void zeroWc(void *p, size_t n) {
     volatile uint8_t *b = reinterpret_cast<volatile uint8_t *>(p);
     for (size_t i = 0; i < n; ++i) b[i] = 0;
@@ -748,11 +750,11 @@ void sensorWorker(void *, wait_result_t) {
         msg.addr = 0;
         msg.size = 0;
         rc = sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
-        IOLog("fuxi sensor fastrpc: sent DEFAULT_LISTENER_REGISTER h=%#x ctx=0x92 rc=%d\n", defHandle, rc);
+        SLOG("fuxi sensor fastrpc: sent DEFAULT_LISTENER_REGISTER h=%#x ctx=0x92 rc=%d\n", defHandle, rc);
     }
 
     // Reverse-RPC loop on LISTENER_NEXT2 (ctx=0x52+0x100*k): decode, serve apps_std, reply through prevbufs.
-    IOLog("fuxi sensor rev: alloc start rx=%u\n", gFastrpcRxCount);
+    SLOG("fuxi sensor rev: alloc start rx=%u\n", gFastrpcRxCount);
     gFiles = static_cast<BridgeFile *>(IOMalloc(sizeof(BridgeFile) * kBridgeFiles));
     gDirs = static_cast<BridgeDir *>(IOMalloc(sizeof(BridgeDir) * 8));
     gRecent = static_cast<char *>(IOMalloc(32 * 96));
@@ -768,7 +770,7 @@ void sensorWorker(void *, wait_result_t) {
     uint8_t *pbuf = va + 0x4000;
     uint8_t *reqBuf = static_cast<uint8_t *>(IOMalloc(8192));
     if (!reqBuf) return;
-    IOLog("fuxi sensor rev: loop enter next2=%u rx=%u\n", gNext2RxCount, gFastrpcRxCount);
+    SLOG("fuxi sensor rev: loop enter next2=%u rx=%u\n", gNext2RxCount, gFastrpcRxCount);
     for (int iter = 0; ; ++iter) {
         if (iter == 20 || iter == 200 || iter == 2000) diagResend(iter == 20 ? "request 20" : iter == 200 ? "request 200" : "request 2000");
         bool gotNext = false;
@@ -795,9 +797,10 @@ void sensorWorker(void *, wait_result_t) {
         uint32_t o0[4] = {};
         copyWc(o0, va + 192, sizeof(o0));
         const uint32_t rctx = o0[0], rh = o0[1], rsc = o0[2], rreq = o0[3] < 8192u ? o0[3] : 8192u;
-        if (iter < 3) IOLog("fuxi sensor rev[%d]: got rctx=%#x rh=%#x rsc=%#x rreq=%u\n", iter, rctx, rh, rsc, rreq);
+        if (iter < 30) SLOG("fuxi sensor rev[%d]: got rctx=%#x rh=%#x rsc=%#x rreq=%u\n", iter, rctx, rh, rsc, rreq);
         if (rreq) copyWc(reqBuf, req, rreq);
         const uint32_t nIn = (rsc >> 16) & 0xffu, nOut = (rsc >> 8) & 0xffu, method = (rsc >> 24) & 0x1fu;
+        if (iter < 3) SLOG("fuxi sensor step[%d] A read ok\n", iter);
         const uint8_t *inPtr[8] = {}; uint32_t inLen[8] = {}, outLen[8] = {};
         uint32_t at = 0; bool parsed = nIn <= 8 && nOut <= 8;
         for (uint32_t b = 0; parsed && b < nIn; ++b) {
@@ -815,7 +818,9 @@ void sensorWorker(void *, wait_result_t) {
             w0 += 4; if (outLen[b]) {w0 = (w0 + 7u) & ~7u; outOff[b] = w0; w0 += outLen[b];}
         }
         if (w0 > 16384u) parsed = false;
+        if (iter < 3) SLOG("fuxi sensor step[%d] B parsed=%d nIn=%u nOut=%u w0=%u out0=%u\n", iter, parsed, nIn, nOut, w0, outLen[0]);
         zeroWc(pbuf, w0 < 16384u ? w0 + 8u : 16384u);
+        if (iter < 3) SLOG("fuxi sensor step[%d] C pbuf zeroed\n", iter);
         uint32_t prim[8] = {};                                     // in[0]: the scalar inputs
         if (parsed && nIn >= 1 && inPtr[0]) copyWc(prim, inPtr[0], inLen[0] < sizeof prim ? inLen[0] : sizeof prim);
         auto str = [&](uint32_t b) -> const char * {
@@ -1029,11 +1034,13 @@ void sensorWorker(void *, wait_result_t) {
             // C4: the 64 slots filled with registry reads (all fine); now only failures and the reads outside the registry
             const bool readOpen = (mid == 0 || mid == 19 || mid == 22 || mid == 26) && !writeSide && !inRegistry(path);
             if (gEarly && gEarlyAt < 64 && (prevRes || readOpen)) memcpy(gEarly + (gEarlyAt++) * 96, slot, 96);
-            if ((logged++ < 400 && mid != 4 && mid != 20) || prevRes || writeSide)
+            if (iter < 60) SLOG("fuxi sensor apps_std[%d]: %s(%s,%s) -> %u (slow)\n", iter, mid < 37u ? kNames[mid] : "?", path, mode, prevRes);
+            else if ((logged++ < 400 && mid != 4 && mid != 20) || prevRes || writeSide)
                 IOLog("fuxi sensor apps_std[%d]: %s(%s,%s) len=%u -> %u\n", iter, mid < 37u ? kNames[mid] : "?", path, mode, mid == 5 ? inLen[1] : 0u, prevRes);
         } else {
             IOLog("fuxi sensor rev[%d]: unhandled h=%#x sc=%#x\n", iter, rh, rsc);
         }
+        if (iter < 3) SLOG("fuxi sensor step[%d] D handled res=%u\n", iter, prevRes);
         uint32_t prevLen = 0;
         if (parsed) {
             uint32_t w = 0;
@@ -1045,7 +1052,9 @@ void sensorWorker(void *, wait_result_t) {
         }
 
         // next adsp_listener_next2 with prevCtx=rctx, prevResult, prevbufs
+        if (iter < 3) SLOG("fuxi sensor step[%d] E lens written\n", iter);
         zeroWc(va, 256);
+        if (iter < 3) SLOG("fuxi sensor step[%d] F header zeroed\n", iter);
         rpra[0] = dspBase + 128ULL; rpra[1] = 16ULL;
         rpra[2] = prevLen ? (dspBase + 0x4000ULL) : 0ULL; rpra[3] = prevLen;
         rpra[4] = dspBase + 192ULL; rpra[5] = 16ULL;
@@ -1058,6 +1067,7 @@ void sensorWorker(void *, wait_result_t) {
         p1[1] = 32768ULL;
         uint32_t nextIn0[4] = {rctx, prevRes, prevLen, 8192u};
         copyWc(va + 128, nextIn0, sizeof(nextIn0));
+        if (iter < 3) SLOG("fuxi sensor step[%d] G args written\n", iter);
         __asm__ volatile("dsb sy" ::: "memory");
         msg.tid = client_id;
         msg.ctx = 0x52ULL + (static_cast<uint64_t>((iter + 1) & 0xfff) << 8);
@@ -1065,7 +1075,9 @@ void sensorWorker(void *, wait_result_t) {
         msg.sc = (4u << 24) | (2u << 16) | (2u << 8);
         msg.addr = dspBase;
         msg.size = 32768ULL;
+        if (iter < 30) SLOG("fuxi sensor rev[%d]: reply res=%u len=%u\n", iter, prevRes, prevLen);
         sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+        if (iter < 30) SLOG("fuxi sensor rev[%d]: reply sent\n", iter);
         if (iter == 40) {    // after the registry load, check whether the sensor client service is up
             QcomQrtr *qq = sheng_qrtr_get();
             if (qq) IOLog("fuxi sensor rev: sns190=%d after %d requests\n", qcom_qrtr_find_remote(qq, kSnsClientSvc), iter);

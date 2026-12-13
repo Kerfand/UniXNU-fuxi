@@ -190,6 +190,48 @@ void publish(const Session &s, unsigned count, const fts_point *p) {
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
 }
 
+// fuxi: USB gestures (TAP/SWP control verbs, BootUsbDebugGlue.c mailbox). One synthetic finger (id 10)
+// is published through the same arrays and sink as the panel's contacts: down at (x0,y0), moved every 8 ms to (x1,y1) over ms, up.
+extern "C" volatile uint32_t fuxi_usb_gesture_seq;
+extern "C" volatile int32_t fuxi_usb_gesture_args[5];
+volatile uint32_t native_touch_injected;
+static void injectContact(bool down, int px, int py) {
+    if (px < 0) px = 0; if (px > 1079) px = 1079; if (py < 0) py = 0; if (py > 2399) py = 2399;
+    native_touch_seq = native_touch_seq + 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    native_touch_count = down ? 1 : 0;
+    if (down) {
+        native_touch_xs[0] = px * (kHidXMax - 1) / 1079;
+        native_touch_ys[0] = py * (kHidYMax - 1) / 2399;
+        native_touch_ids[0] = 10;   // HID contact ids are 1..10
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    native_touch_seq = native_touch_seq + 1;
+    if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+}
+static void gestureThread(void *, wait_result_t) {
+    uint32_t seen = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        IOSleep(20);
+        const uint32_t now = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
+        if (now == seen) continue;
+        seen = now;
+        const int x0 = fuxi_usb_gesture_args[0], y0 = fuxi_usb_gesture_args[1], x1 = fuxi_usb_gesture_args[2],
+                  y1 = fuxi_usb_gesture_args[3];
+        int ms = fuxi_usb_gesture_args[4];
+        if (ms < 16) ms = 16; if (ms > 10000) ms = 10000;
+        printf("[fuxi-gesture] (%d,%d)->(%d,%d) %d ms\n", x0, y0, x1, y1, ms);
+        const int steps = ms / 8;
+        injectContact(true, x0, y0);
+        for (int i = 1; i <= steps; ++i) {
+            IOSleep(8);
+            injectContact(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
+        }
+        injectContact(false, x1, y1);
+        native_touch_injected = native_touch_injected + 1;
+    }
+}
+
 bool snapshot(Session &s) {
     mark(s, 1);
     if (!mapRegion(TB_GCC_BASE + 0x0000, 0x1000, s.gccLow) || !mapRegion(TB_GCC_BASE + 0x18000, 0x1000, s.gccS4) ||
@@ -538,4 +580,6 @@ extern "C" void native_touch_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_touch_error = -12;
+    thread_t gesture = nullptr;
+    if (kernel_thread_start(gestureThread, nullptr, &gesture) == KERN_SUCCESS) thread_deallocate(gesture);
 }
