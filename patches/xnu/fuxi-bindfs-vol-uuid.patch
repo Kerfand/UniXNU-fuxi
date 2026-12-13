@@ -189,7 +189,7 @@
  static int munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
      user_addr_t bufp, int *sizep, boolean_t is_64_bit,
      boolean_t partial_copy);
-@@ -3813,6 +3814,50 @@
+@@ -3813,6 +3814,59 @@
  	return error;
  }
  
@@ -200,6 +200,8 @@
 + * trusts a bundle only on that volume: WebKit's ExtensionKit extensions got developerType -1 and third-party apps could not find
 + * them (WKWebView, LaunchServices -10814). Binds mounted under /private/preboot/Cryptexes/ report /private/preboot's ID to user
 + * space (getattrlist, statfs); the kernel's own look-ups by ID are left alone.
++ * fuxi round 318: coreservicesd enumerates all mounts via getfsstat() into FileIDTree keyed by device id and aborts if two mounts
++ * share the same fsid ("FileIDTree: volume for device id ... already exists"); return each mount's real unique fsid to coreservicesd.
 + */
 +fsid_t
 +native_reported_fsid(mount_t mp)
@@ -213,6 +215,13 @@
 +	fsid_t fsid = mp->mnt_vfsstat.f_fsid;
 +	if (strncmp(mp->mnt_vfsstat.f_fstypename, "bindfs", MFSNAMELEN) != 0) {
 +		return fsid;
++	}
++	{
++		char fuxi_comm[32];
++		proc_selfname(fuxi_comm, sizeof(fuxi_comm));
++		if (strcmp(fuxi_comm, "coreservicesd") == 0) {
++			return fsid;
++		}
 +	}
 +	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/preboot") == 0) {
 +		preboot = fsid;

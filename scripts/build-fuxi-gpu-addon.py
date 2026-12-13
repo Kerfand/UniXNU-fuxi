@@ -806,7 +806,24 @@ static void *fuxiAodReport(void *unused) {
     }
     return NULL;
 }
+static void (*fuxiOrigMetalLayerSetPF)(id, SEL, NSUInteger);
+static void fuxiMetalLayerSetPF(id self, SEL cmd, NSUInteger pf) {
+    // Map Apple-proprietary XR10 extended-range formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
+    // to RGBA16Float (115), preventing Weather's CAMetalLayerInvalid crash.
+    if (pf >= 552 && pf <= 555) pf = 115;
+    fuxiOrigMetalLayerSetPF(self, cmd, pf);
+}
+static void fuxiHookMetalLayer(void) {
+    if (fuxiOrigMetalLayerSetPF) return;
+    Class cls = objc_getClass("CAMetalLayer");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("setPixelFormat:"));
+    if (m && method_getNumberOfArguments(m) == 3) {
+        fuxiOrigMetalLayerSetPF = (void (*)(id, SEL, NSUInteger))method_setImplementation(m, (IMP)fuxiMetalLayerSetPF);
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+    fuxiHookMetalLayer();
     // Round 18: the backboardd hooks (AOD getters, brightness setProperty:forKey:) made backboardd crash at boot (round 17); off.
     if (0 && !strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
@@ -901,11 +918,46 @@ def main():
         if args.target in ('ios', 'ios27'):
             if frontend.is_file():
                 text = frontend.read_text()
+                updated = text
                 old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
                 new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-                if old in text:
+                if old in updated:
+                    updated = updated.replace(old, new, 1)
+                # Expose -[NBFunctionConstant required] for Weather (com.apple.weather)
+                old_fc = (
+                    '@property(nonatomic,getter=isRequired) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '@end'
+                )
+                new_fc = (
+                    '@property(nonatomic) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '-(BOOL)isRequired {return _required;}\n'
+                    '@end'
+                )
+                if old_fc in updated:
+                    updated = updated.replace(old_fc, new_fc, 1)
+                # Map XR10 pixel formats (552..555) to RGBA16Float (115) in NBTexture and NBDevice render pipelines
+                old_pvrtc = ' if(isPvrtc(out->format)) {'
+                new_pvrtc = (
+                    ' if(out->format>=552 && out->format<=555)out->format=MTLPixelFormatRGBA16Float;\n'
+                    ' if(isPvrtc(out->format)) {'
+                )
+                if old_pvrtc in updated:
+                    updated = updated.replace(old_pvrtc, new_pvrtc, 1)
+                old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
+                new_rp_col = (
+                    '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
+                    '  if(fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
+                )
+                if old_rp_col in updated:
+                    updated = updated.replace(old_rp_col, new_rp_col, 1)
+                if updated != text:
                     restores.append((frontend, text))
-                    frontend.write_text(text.replace(old, new, 1))
+                    frontend.write_text(updated)
             if plugin_mm.is_file():
                 text = plugin_mm.read_text()
                 old_qc = (

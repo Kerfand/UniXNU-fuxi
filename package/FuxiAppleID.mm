@@ -28,6 +28,7 @@ enum : unsigned {
     kRoleAbsinthe   = 1u << 4,
     kRoleAnisette   = 1u << 5,
     kRoleMescal     = 1u << 6,
+    kRoleApsd       = 1u << 7,
 };
 
 static unsigned gRoles = kRoleNone;
@@ -1053,6 +1054,7 @@ static void fuxi_swizzle(Class cls, const char *selName, IMP replacement, IMP *o
 
 static BOOL gHookedHactivate;
 
+static void fuxi_install_apsd_hooks(void);
 static void fuxi_install_hooks(void) {
     os_unfair_lock_lock(&gLock);
 
@@ -1118,6 +1120,9 @@ static void fuxi_install_hooks(void) {
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
     }
 
+    if (gRoles & kRoleApsd) {
+        fuxi_install_apsd_hooks();
+    }
     if (gRoles & kRoleMescal) {
         Class mescal = objc_getClass("AMSMescal");
         if (mescal) {
@@ -1198,6 +1203,112 @@ static void fuxi_install_akd_aps_hook(void) {
     os_log(gLog, "FuxiAppleID: hooked -[APSConnection publicToken] in akd (bypass 118s APSTokenPopulate stall)");
 }
 
+static SecIdentityRef gApsdIdentity = NULL;
+static BOOL gApsdTriedLoad = NO;
+static BOOL (*gOrigApsBaaEnabled)(id, SEL);
+static BOOL (*gOrigApsUseMulti)(id, SEL);
+static BOOL (*gOrigApsDevIdSup)(id, SEL);
+static BOOL (*gOrigApsAlbertSup)(id, SEL);
+static void (*gOrigApsCopyId)(id, SEL, SecIdentityRef *);
+static BOOL (*gOrigApsHasChanged)(id, SEL);
+static BOOL gHookedApsBaa, gHookedApsMulti, gHookedApsDevId, gHookedApsAlbert, gHookedApsCopy, gHookedApsChanged;
+
+static SecIdentityRef fuxi_apsd_copy_identity(void) {
+    os_unfair_lock_lock(&gLock);
+    if (gApsdIdentity) {
+        SecIdentityRef out = (SecIdentityRef)CFRetain(gApsdIdentity);
+        os_unfair_lock_unlock(&gLock);
+        return out;
+    }
+    if (!gApsdTriedLoad) {
+        gApsdTriedLoad = YES;
+        static const char *const kP12Paths[] = {
+            "/usr/lib/apns_identity.p12",
+            "/private/var/ngpu/fp-engines/apns_identity.p12",
+            "/private/var/hakios_sapd/apns_identity.p12",
+            "/private/var/mobile/Library/ApplePushService/apns_identity.p12",
+        };
+        static const char *const kPassPaths[] = {
+            "/usr/lib/apns_identity.pass",
+            "/private/var/ngpu/fp-engines/apns_identity.pass",
+            "/private/var/hakios_sapd/apns_identity.pass",
+            "/private/var/mobile/Library/ApplePushService/apns_identity.pass",
+        };
+        for (size_t i = 0; i < sizeof(kP12Paths) / sizeof(kP12Paths[0]) && !gApsdIdentity; ++i) {
+            NSData *p12 = [NSData dataWithContentsOfFile:@(kP12Paths[i])];
+            if (!p12 || p12.length < 128) continue;
+            NSString *pass = [NSString stringWithContentsOfFile:@(kPassPaths[i]) encoding:NSUTF8StringEncoding error:nil];
+            pass = pass ? [pass stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]] : @"";
+            CFArrayRef items = NULL;
+            NSDictionary *opts = @{ (__bridge id)kSecImportExportPassphrase : pass };
+            OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)opts, &items);
+            if (st == errSecSuccess && items) {
+                for (CFIndex j = 0; j < CFArrayGetCount(items); ++j) {
+                    CFTypeRef elem = CFArrayGetValueAtIndex(items, j);
+                    if (!elem || CFGetTypeID(elem) != CFDictionaryGetTypeID()) continue;
+                    CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)elem, kSecImportItemIdentity);
+                    if (val && CFGetTypeID(val) == SecIdentityGetTypeID()) {
+                        gApsdIdentity = (SecIdentityRef)CFRetain(val);
+                        os_log_error(gLog, "FuxiAppleID[apsd]: loaded standalone P12 identity from %{public}s (%lu bytes)", kP12Paths[i], (unsigned long)p12.length);
+                        break;
+                    }
+                }
+                CFRelease(items);
+            } else {
+                os_log_error(gLog, "FuxiAppleID[apsd]: SecPKCS12Import failed path=%{public}s st=%d", kP12Paths[i], (int)st);
+            }
+        }
+    }
+    SecIdentityRef out = gApsdIdentity ? (SecIdentityRef)CFRetain(gApsdIdentity) : NULL;
+    os_unfair_lock_unlock(&gLock);
+    return out;
+}
+static BOOL fuxi_apsd_has_id(void) {
+    SecIdentityRef idRef = fuxi_apsd_copy_identity();
+    if (idRef) { CFRelease(idRef); return YES; }
+    return NO;
+}
+static BOOL fuxi_aps_baa_enabled(id self, SEL _cmd) { return fuxi_apsd_has_id() ? NO : (gOrigApsBaaEnabled ? gOrigApsBaaEnabled(self, _cmd) : NO); }
+static BOOL fuxi_aps_use_multi(id self, SEL _cmd) { return fuxi_apsd_has_id() ? NO : (gOrigApsUseMulti ? gOrigApsUseMulti(self, _cmd) : NO); }
+static BOOL fuxi_aps_dev_id_sup(id self, SEL _cmd) { return fuxi_apsd_has_id() ? NO : (gOrigApsDevIdSup ? gOrigApsDevIdSup(self, _cmd) : NO); }
+static BOOL fuxi_aps_albert_sup(id self, SEL _cmd) { return fuxi_apsd_has_id() ? YES : (gOrigApsAlbertSup ? gOrigApsAlbertSup(self, _cmd) : NO); }
+static void fuxi_aps_copy_id(id self, SEL _cmd, SecIdentityRef *outId) {
+    SecIdentityRef idRef = fuxi_apsd_copy_identity();
+    if (idRef) {
+        if (outId) *outId = idRef; else CFRelease(idRef);
+        return;
+    }
+    if (gOrigApsCopyId) gOrigApsCopyId(self, _cmd, outId);
+}
+static BOOL fuxi_aps_has_changed(id self, SEL _cmd) { return fuxi_apsd_has_id() ? NO : (gOrigApsHasChanged ? gOrigApsHasChanged(self, _cmd) : NO); }
+
+static void fuxi_install_apsd_hooks(void) {
+    static BOOL loggedInit = NO;
+    if (!loggedInit) {
+        loggedInit = YES;
+        SecIdentityRef testId = fuxi_apsd_copy_identity();
+        os_log_error(gLog, "FuxiAppleID[apsd]: init identity=%{public}s", testId ? "LOADED" : "NULL");
+        if (testId) CFRelease(testId);
+    }
+    Class util = objc_getClass("APSIdentityUtilities");
+    if (util) {
+        Class utilMeta = object_getClass(util);
+        fuxi_swizzle(util, "baaPushIdentityEnabled", (IMP)fuxi_aps_baa_enabled, (IMP *)&gOrigApsBaaEnabled, &gHookedApsBaa, "APSIdentityUtilities.baa");
+        if (!gHookedApsBaa && utilMeta) fuxi_swizzle(utilMeta, "baaPushIdentityEnabled", (IMP)fuxi_aps_baa_enabled, (IMP *)&gOrigApsBaaEnabled, &gHookedApsBaa, "+APSIdentityUtilities.baa");
+        fuxi_swizzle(util, "useMultiIdentityProvider", (IMP)fuxi_aps_use_multi, (IMP *)&gOrigApsUseMulti, &gHookedApsMulti, "APSIdentityUtilities.multi");
+        if (!gHookedApsMulti && utilMeta) fuxi_swizzle(utilMeta, "useMultiIdentityProvider", (IMP)fuxi_aps_use_multi, (IMP *)&gOrigApsUseMulti, &gHookedApsMulti, "+APSIdentityUtilities.multi");
+        fuxi_swizzle(util, "deviceIdentitySupported", (IMP)fuxi_aps_dev_id_sup, (IMP *)&gOrigApsDevIdSup, &gHookedApsDevId, "APSIdentityUtilities.devid");
+        if (!gHookedApsDevId && utilMeta) fuxi_swizzle(utilMeta, "deviceIdentitySupported", (IMP)fuxi_aps_dev_id_sup, (IMP *)&gOrigApsDevIdSup, &gHookedApsDevId, "+APSIdentityUtilities.devid");
+        fuxi_swizzle(util, "albertIdentitySupported", (IMP)fuxi_aps_albert_sup, (IMP *)&gOrigApsAlbertSup, &gHookedApsAlbert, "APSIdentityUtilities.albert");
+        if (!gHookedApsAlbert && utilMeta) fuxi_swizzle(utilMeta, "albertIdentitySupported", (IMP)fuxi_aps_albert_sup, (IMP *)&gOrigApsAlbertSup, &gHookedApsAlbert, "+APSIdentityUtilities.albert");
+    }
+    Class kc = objc_getClass("APSKeychainClientIdentityProvider");
+    if (kc) {
+        fuxi_swizzle(kc, "_copyClientIdentityFromKeychain:", (IMP)fuxi_aps_copy_id, (IMP *)&gOrigApsCopyId, &gHookedApsCopy, "APSKeychain.copyId");
+        fuxi_swizzle(kc, "hasUnderlyingIdentityChanged", (IMP)fuxi_aps_has_changed, (IMP *)&gOrigApsHasChanged, &gHookedApsChanged, "APSKeychain.changed");
+    }
+}
+
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
     const char *prog = getprogname();
     gLog = os_log_create("org.unixnu.fuxi.appleid", "compat");
@@ -1218,6 +1329,12 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+    } else if (!strcmp(prog, "Weather") || !strcmp(prog, "weatherd") || !strcmp(prog, "WeatherWidget") ||
+               !strcmp(prog, "Stocks") || !strcmp(prog, "StocksWidget")) {
+        gRoles = kRoleMescal;
+    } else if (!strcmp(prog, "apsd")) {
+        gRoles = kRoleApsd;
+        fuxi_install_apsd_hooks();
     }
     if (gRoles != kRoleNone) {
         os_log(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);

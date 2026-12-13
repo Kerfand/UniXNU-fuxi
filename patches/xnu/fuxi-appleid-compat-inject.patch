@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,69 @@ grade:
+@@ -2044,6 +2044,74 @@ grade:
  	}
  #endif
  
@@ -34,6 +34,9 @@ index 2467b24..a7f393b 100644
 +						"/Applications/Preferences.app/Preferences",
 +						"/System/Applications/Preferences.app/Preferences",
 +						"/Applications/AppStore.app/AppStore",
++						"/Applications/Weather.app/Weather",
++						"/Applications/Stocks.app/Stocks",
++						"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
 +					};
 +					for (size_t i = 0; i < sizeof(fuxi_appleid_targets) / sizeof(fuxi_appleid_targets[0]); ++i) {
 +						if (strcmp(fpath, fuxi_appleid_targets[i]) == 0) {
@@ -46,7 +49,9 @@ index 2467b24..a7f393b 100644
 +					     strncmp(fpath, "/var/containers/Bundle/Application/", 35) == 0)) {
 +						size_t nlen = strlen(fpath);
 +						if ((nlen > 22 && strcmp(fpath + nlen - 22, "/AppStore.app/AppStore") == 0) ||
-+						    (nlen > 28 && strcmp(fpath + nlen - 28, "/Preferences.app/Preferences") == 0)) {
++						    (nlen > 28 && strcmp(fpath + nlen - 28, "/Preferences.app/Preferences") == 0) ||
++						    (nlen > 20 && strcmp(fpath + nlen - 20, "/Weather.app/Weather") == 0) ||
++						    (nlen > 18 && strcmp(fpath + nlen - 18, "/Stocks.app/Stocks") == 0)) {
 +							imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
 +						} else if (nlen > 34 && strcmp(fpath + nlen - 34, "/bili-universal.app/bili-universal") == 0) {
 +							/* fuxi round 209: OpenGL ES / CoreVideo probe for the bilibili player */

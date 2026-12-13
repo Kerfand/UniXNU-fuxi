@@ -1,46 +1,45 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 完整交接文档
 
-> **更新时间**：2026-12-11（截至 **Round 202**）  
-> **最新里程碑**：App Store 第三方应用（QQ、哔哩哔哩等）自动脱壳重签并正常运行 ✅ / `1125×2436` 消除应用上下黑边且系统 UI 正常 ✅ / WCD9385 AMIC1 麦克风 + 24 MHz 虚拟时间基准 + 新版 `ShengAudio.driver` 外放与录音全部正常 ✅ / 已安全清理 69 GB 旧产物 ✅ / 已推送至 `Kerfand/UniXNU-fuxi`（commit `a944297`）  
+> **更新时间**：2026-12-13（截至 **Round 323**）  
+> **最新里程碑**：`coreservicesd` 零崩溃 ✅ / 天气 App 快速加载 ✅ / 股市 App 行情正常加载 ✅ / APNs 消息推送正常接收 ✅ / 第三方 App 内 WKWebView 网页正常加载 ✅ / 哔哩哔哩 App 内（OpenGL ES）视频正常播放 ✅ / Iris VPU 硬件解码 ✅ / GPU 调频 + ACD + 关闭 500 µs 关中断 panic，动画帧率约 97～107 fps 且不再卡死 ✅ / 无人值守 USB 控制与帧率测试脚本 ✅  
 > **工作目录**：`/Users/kerfand/UniXNU-Fuxi-iOS27`  
-> **设备仓库**：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi`（`origin`: `https://github.com/Kerfand/UniXNU-fuxi.git`，`mrioosts`: `https://github.com/Mrioosts/UniXNU-fuxi.git`）
+> **设备仓库**：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi`（推送用远程 `kerfand`: `https://github.com/Kerfand/UniXNU-fuxi.git`；`mrioosts`: `https://github.com/Mrioosts/UniXNU-fuxi.git`，Kerfand 账号无推送权限）  
+> **本文档有两份内容相同的副本**：`/Users/kerfand/UniXNU-Fuxi-iOS27/HANDOFF-fuxi-ios27.md` 与 `UniXNU-fuxi/HANDOFF-fuxi-ios27.md`，修改时两份一起改。
 
 ---
 
 ## 1. 设备与系统信息
 
-- **目标机型**：Xiaomi 13 (`fuxi`, Qualcomm SM8550 / 骁龙 8 Gen 2)
-- **目标系统**：iOS 27.0.1 (`24A446`, `V57AP`, `iPhone18,3`, `arm64e`)，XNU 基线 `12377.121.6`
+- **目标机型**：Xiaomi 13 (`fuxi`, Qualcomm SM8550 / 骁龙 8 Gen 2)，屏幕 1080×2400
+- **目标系统**：iOS 27.0.1 (`24A446`, `V57AP`, `iPhone18,3`, `arm64e`)，XNU 基线 `12377.121.6`，DEVELOPMENT 内核
 - **Fastboot 序列号**：`92442d3d`
-- **USB 调试串口**（开启 `qcom-usb-debug=1` 时）：`/dev/cu.usbmodem*`（通常 `/dev/cu.usbmodem14901`，115200 8N1）
+- **USB 调试串口**（`qcom-usb-debug=1`，当前默认开）：`/dev/cu.usbmodem*`，115200 8N1。同一个 USB 通道还承载控制命令（截图、点按、滑动、重启回 fastboot），见 6.6
 - **关键路径**：
   - 设备仓库：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi`
-  - 主构建仓库：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU`
+  - 主构建仓库：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU`（驱动在 `UniXNU/drivers/*`，多为独立 git 子模块）
   - UEFI 固件仓库：`/Users/kerfand/UniXNU-Fuxi-iOS27/uefi-fuxi`
-  - Payload 打包 Stage：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage`
-  - 内核输出路径：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho`
-  - 备份目录：`/Users/kerfand/UniXNU-Fuxi-iOS27/backup/roundN/`（已覆盖至 `round202`）
-  - 镜像目录：`/Users/kerfand/UniXNU-Fuxi-iOS27/images/`
-  - 临时与工具产物：`/Users/kerfand/UniXNU-Fuxi-iOS27/work/`
+  - Payload Stage：`UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage`（下文记作 `$STAGE`）
+  - 内核产物：`UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho`
+  - 备份目录：`backup/roundN/`（已到 `round317`）
+  - 镜像目录：`images/`
+  - 临时产物、日志与测试脚本：`work/`
 
 ---
 
 ## 2. 铁律与硬性约束（务必严格遵守）
 
-1. **严禁 `fastboot flash`**：只能使用 `fastboot -s 92442d3d boot images/boot-ios27-roundN.img` 临时启动到 RAM，绝对禁止刷写任何分区。
-2. **修改前必须先备份**：每次修改源码、补丁、配置或 payload 文件前，必须先备份到 `backup/roundN/`。
-3. **先探针确认根因，再修改**：遇到闪退、卡死或白屏，先通过串口日志 / `fuxi-logdump` / 内核探针拿到确切根因后再修复。
-4. **`kernel_args` 长度限制**：`EFI/UniXNU/unixnu.toml`（以及 `board.toml`）中的 `args` 拼接后必须严格 **< 1000 字节**（当前 `round201/202` 为 956 字节）。
-5. **TrustCache 模块数与版本限制**：
-   - `EFI/UniXNU/Payloads/kernel.macho.trustcache` 必须保持 **≤ 7 个模块**（当前 7 个），每个模块必须是 **TrustCache `ver=2`**（24B 头 + 24B/条，尾部 4B `02 00 00 00`），否则 UEFI `DarwinBoot` 会拒绝引导内核。
-   - 新增 CDHash 时，必须合并进第 7 个模块（`mod 6`）并按 20B hash 字典序排序，**不要追加第 8 个模块**。
-6. **`NGPUADD2` 格式要求**：更新 `kernel.macho.gpuaddon` 时务必使用 `UniXNU/scripts/addon-add-dir.py`，确保头部第 4 字段 `u64 total_bytes`（偏移 16）等于整个文件实际字节数，否则 UEFI 拒绝引导。
-7. **Write-Combine (WC) 内存规则**：在 XNU arm64 内核中，对 `kIOMapWriteCombineCache` 映射的内存**严禁**调用 `memset`（触发 `DC ZVA` 对齐异常）、≥ 16 字节 `memcpy`，或将 WC 指针直接传给 `strcmp`/`strlen`/`IOLog("%s")`，必须用 `volatile` 逐字节循环（`zeroWc`/`copyWc`）先拷贝到普通内存再操作。
-8. **编译速度与 LTO 缓存规则**：
-   - **仅修改 `UniXNU-fuxi/package/*.cpp` 或 `scripts/build-fuxi-*.py`（未改 `patches/xnu/*`）**：`unixnu kernel` 自动复用 LTO `fileset-reference` 缓存，编译约 **4.5 分钟**。
-   - **修改 `patches/xnu/*.patch` 或 `patches/xnu/series`**：必须重编 XNU + `--lto`（约 **12~15 分钟**），**严禁**跳过 `--lto` 混用旧 `fileset-reference`（会直接 panic `original component called an unmapped kernel function`）。
-   - **仅修改用户态（`ShengAudio.driver`、`fuxi-ldid`、`redwood_fpdec`、`libFuxiAppleID.dylib`、`etc/logdump/processes.txt`、`unixnu.toml`、`kernel.macho.adt`）**：**无需重编内核**，只需更新对应 payload 文件并 `repack-bootimg-v4-payload.py`，**3~15 秒**即可出包。
-9. **隐私安全**：严禁将账号 FairPlay 凭证（`5b7212f1-00000004*.bin`、`mac-enrollment*.snapshot`）、苹果二进制或大体积 `.img` 提交到 Git 仓库。
+1. **严禁 `fastboot flash`**：只能 `fastboot -s 92442d3d boot images/boot-ios27-roundN.img` 临时启动到 RAM。
+2. **修改前必须先备份**：改源码、补丁、配置或 payload 文件前，先复制到 `backup/roundN/`。
+3. **先探针确认根因，再修改**：遇到闪退、卡死、黑屏，先用串口日志 / `fuxi-logdump` / 内核探针拿到根因再修。
+4. **不要往串口日志里灌大量输出**：每秒大量打印会拖慢系统、触发卡死。新探针要限频（例如只打印前 N 条，之后每 500 条打一条）。
+5. **“重新启动”= 用已有镜像再启动一次**，不要重新编译。
+6. **不要动基带**（`QcomBaseband` 已试过合并，后按要求去除）；**不要动影响 Apple ID / App Store / FairPlay 的内容**（`lite_jobs` 里已有的 `com.apple.fairplayd.A2` 保持原样）。
+7. **启动参数长度**：`$STAGE/EFI/UniXNU/unixnu.toml` 的 `args` 必须 **< 1000 字节**，当前已用 **997 字节**，基本没有余量。**新开关一律改代码默认值，不要加启动参数**。
+8. **TrustCache**：`kernel.macho.trustcache` 必须保持 **7 个模块**、每个都是 `ver=2`；新增 CDHash 合并进第 7 个模块（`mod 6`）并按 20 字节 hash 排序，不要追加第 8 个模块，否则 UEFI 拒绝引导。
+9. **`NGPUADD2` 格式**：改 `kernel.macho.gpuaddon` 只能用 `UniXNU/scripts/addon-add-dir.py`，保证偏移 16 的 `u64 total_bytes` 等于文件大小（且 ≤ 64 MiB），否则 UEFI 拒绝引导。
+10. **Write-Combine 内存**：对 `kIOMapWriteCombineCache` 映射的内存，禁止 `memset` / `bzero`（`DC ZVA` 会卡死）、≥16 字节 `memcpy`、直接 `strcmp`/`strlen`/`IOLog("%s")`；一律用 `volatile` 循环（`zeroWc`/`copyWc`）。
+11. **不要运行 `unixnu build payload`**：它会重建整个 stage，覆盖手工合并过的 `gpuaddon` 与 `trustcache`。日常只替换 stage 里的单个文件，再用 `repack-bootimg-v4-payload.py` 封包。
+12. **隐私与上传**：严禁把 FairPlay 凭证（`5b7212f1-00000004*.bin`、`mac-enrollment*.snapshot`）、APNs 推送证书与私钥（`apns_identity.p12` / `identity.der` / `activation-private.der`）、苹果二进制、`.img`、固件、编译产物提交到 Git。
 
 ---
 
@@ -48,12 +47,15 @@
 
 | 镜像文件 | 状态 | 说明 |
 | --- | --- | --- |
-| `images/boot-ios27-round115.img` | **打包基线模板** | `repack-bootimg-v4-payload.py --boot` 必须使用的原始模板，**严禁删除** |
-| `images/boot-ios27-round188.img` | 安全回退镜像 | 传感器改动前的稳定回退版 |
-| `images/boot-ios27-round193.img` | 里程碑：App Store 首通 | `CS_SIGNED` 补丁 + `thid_should_crash=0`，首次真机稳定运行 QQ |
-| `images/boot-ios27-round197.img` | 里程碑：无黑边显示 | 在 `round193` 基础上将默认逻辑画布改为 `1125×2436`，系统 UI 正常且消除第三方 App 黑边 |
-| `images/boot-ios27-round201.img` | **✅ 当前最完整稳定版** | **App Store 第三方应用（QQ/哔哩哔哩）正常运行 + `1125×2436` 无黑边 + WCD9385 AMIC1 麦克风 + 24 MHz 虚拟时间基准 + 新版 `ShengAudio.driver` + `VirtualAudio` 3 条新补丁**（外放、麦克风、Wi-Fi、App Store 全部实测正常） |
-| `images/boot-ios27-round202.img` | 探针版（待启动） | 在 `round201` 基础上向 `gpuaddon` 注入 `etc/logdump/processes.txt`，专门抓取 `QQ`/`bili-universal`/`WebKit`/`WebContent`/`Networking`/`GPU`/`runningboardd`/`trustd` 日志，用于排查第三方 App `WKWebView` 白屏 |
+| `images/boot-ios27-round115.img` | **打包模板** | `repack-bootimg-v4-payload.py --boot` 固定使用的模板，**严禁删除** |
+| `images/boot-ios27-round201.img` | 旧稳定版 | App Store 第三方应用、无黑边、麦克风全部正常，但 GPU 固定 220 MHz、WKWebView 白屏、App 内视频黑屏 |
+| `images/boot-ios27-round299.img` | 里程碑 | 哔哩哔哩 App 内视频正常（GL 深度换算修复），去掉了排查用日志 |
+| `images/boot-ios27-round315.img` | 帧率版 | 680 MHz + ACD + 关闭关中断 panic，动画帧率约 97 fps，20 轮无 panic |
+| `images/boot-ios27-round316.img` | 帧率 + 调频 | 在 315 基础上开 GPU DCVS、禁用 airplayd；gpuaddon 里带临时 `etc/logdump/processes.txt`（抓 coreservicesd / StocksWidget 日志） |
+| `images/boot-ios27-round317.img` | 旧稳定版 | 与 316 内核相同，去掉了临时 logdump 进程名单。实测设置↔桌面 106.4 fps、控制中心↔桌面 106.9 fps（`[fuxi-anim]`），无 panic，空闲 GPU 降到 348 MHz |
+| `images/boot-ios27-round323.img` | **✅ 当前最新已验证版** | 修复 `coreservicesd` 反复 SIGABRT、天气 App 正常快速加载、股市 App 行情正常加载、APNs 消息推送正常接收（`bluetooth-lib/` 内置 `/usr/lib/apns_identity.p12` 1 年期证书）；当前仍保留临时 `etc/logdump/processes.txt` |
+
+其余 `round2xx/3xx` 镜像是中间实验版本，可按需删除（保留 115、299、317 即可）。
 
 ---
 
@@ -61,48 +63,104 @@
 
 ### 4.1 已修复并真机验证的功能 ✅
 
-| 模块 | 状态 | 核心实现与验证结论 |
-| --- | --- | --- |
-| **UEFI 与 8 GiB 内存窗口** | ✅ 正常 | `SimpleFbDxe` (1080×2400×32) + `UniXNU` + `DarwinBoot` + `FuxiPayloadRamDiskDxe`，高位划出 8 GiB DRAM 窗口 |
-| **存储与持久化 Data** | ✅ 正常 | `ShengUfs` 挂载 140 GiB 独立 `unixnu` GPT 分区（`sda33`），`NativeRamBlock` 挂载 119 GiB（设置显示 128 GB）持久化 Data 卷，全部内置 App 完整恢复 |
-| **120Hz 显示与无黑边分辨率** | ✅ 正常 | SM8550 DPU 9.0 `VIG0`/`CTL0` 120Hz 硬件直出 + `FuxiBacklight` 亮度调节与 120Hz DCS (`60 00`)；`build-fuxi-legacy-display-27.py` 默认画布改为苹果标准 **`1125×2436`**（375×812 pt），系统 UI / `Split1125` 状态栏与第三方 App 满屏无黑边均正常（`round197` 实测通过） |
-| **触控、按键与线性马达** | ✅ 正常 | ST FTM5 10 指触摸（1-based ID 修复多指卡住）+ `FuxiHidButtons` 电源/音量键 + `PM8550B` HV-Haptics (`3600 mV`) |
-| **外放音频与麦克风录音** | ✅ 正常 | 合并 `mrioosts/main` 全部麦克风更新：`AudioProbe.cpp`（`CS35L41` 双功放 + `WCD9385 AMIC1` + `bobb1` 偏置电源 + `audiopd`）+ `patches/xnu/fuxi-virtual-timebase-24m.patch`（24 MHz 虚拟时间基准）+ 新版 `hal/ShengAudioPlugIn.c`（`ShengAudio.driver`：`Speaker`/`DigitalMic`/`Actuator`）+ `board.toml` / `kernel.macho.adt` 新增 3 条 `VirtualAudio` text-fixup（`10e468`/`1464e0`/`31caac`）。`round201` 真机实测扬声器与麦克风均正常 |
-| **Wi-Fi / 蓝牙 / 电池与快充** | ✅ 正常 | `Ath12kWifi`（已修复 11d 扫描阻塞与扫描失败卡设置页，DNS 5ms，HTTPS 正常通网）+ `QcaBluetooth` + `ShengBattery` / `ShengChargeAuth`（PD/PPS/MiPPS `0x2717`） |
-| **Apple ID / App Store 登录与下载** | ✅ 正常 | `fuxi-appleid-compat-inject.patch` + `libFuxiAppleID.dylib` + 机内 Unicorn `x86_64` `sapd` (`:8099`) + 纯 C++20 `redwood_anisetted` (`:6969`) + `libRedwoodStore.dylib`，支持完整登录、购买、下载与安装 |
-| **App Store 第三方应用运行（QQ / 哔哩哔哩等）** | ✅ 正常 | 1. 在 M 系列 Mac 用 `unfairplay` 导出账号 `374689212@qq.com` 的已验证 4184B `FPSENR2` 凭证（`5b7212f1:00000004`），打包进 `gpuaddon` 的 `fp-engines/`；<br>2. `redwood_anisetted` 通过 `kqueue` 自动调用 `/usr/libexec/redwood_fpdec` + 自研零依赖 `/usr/libexec/ldid`（`work/r172-fpdec/fuxi-ldid.c`，保留 XML slot 5 + **DER slot 7 `0xFADE7172`**，且仅对 `MH_EXECUTE` 设 `CS_EXECSEG_MAIN_BINARY`）完成全量页脱壳重签（如哔哩哔哩 22 二进制 / 157,196 页约 15 秒）；<br>3. `patches/xnu/fuxi-adhoc-appbundles.patch`：在 `mac_vnode_check_signature` 对 `/private/var/containers/Bundle/Application/` 置 `CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY` 并去 `CS_REQUIRE_LV`（修复 `SecTaskLoadEntitlements error=85` 与 Keychain `-34018`），并在 `CS_OPS_ENTITLEMENTS_BLOB` 补齐 `csblob_get_entitlements` 回退；<br>4. `unixnu.toml` 增加 `thid_should_crash=0`（绕过平台二进制异常端口加固 `kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE=6`）。<br>真机实测 **QQ**（212MB/55 线程，Keychain 正常）与 **哔哩哔哩**（69MB/87 线程）均可稳定打开运行。 |
+| 模块 | 核心实现与验证结论 |
+| --- | --- |
+| **UEFI 与 8 GiB 内存窗口** | `SimpleFbDxe` (1080×2400×32) + `UniXNU` + `DarwinBoot` + `FuxiPayloadRamDiskDxe`，高位划出 8 GiB DRAM 窗口 |
+| **存储与持久化 Data** | `ShengUfs` 挂载 140 GiB 独立 `unixnu` GPT 分区（`sda33`），`NativeRamBlock` 挂载 119 GiB（设置显示 128 GB）持久化 Data 卷，全部内置 App 恢复 |
+| **120Hz 显示与无黑边** | DPU 9.0 `VIG0`/`CTL0` 120Hz 硬件缩放直出；默认画布 `1125×2436`；`FuxiBacklight` 亮度调节与 120Hz DCS `60 00`（亮度失效问题已修） |
+| **触控、按键与线性马达** | ST FTM5 10 指触摸 + `FuxiHidButtons` 电源/音量键 + `PM8550B` HV-Haptics (`3600 mV`) |
+| **外放与麦克风** | `CS35L41` 双功放 + `WCD9385 AMIC1` + 24 MHz 虚拟时间基准 + `ShengAudio.driver`（`Speaker`/`DigitalMic`/`Actuator`）+ 3 条 `VirtualAudio` text-fixup |
+| **Wi-Fi / 蓝牙 / 电池与快充** | `Ath12kWifi` 正常联网 + `QcaBluetooth` + `ShengBattery` / `ShengChargeAuth`（PD/PPS/MiPPS `0x2717`） |
+| **Apple ID / App Store** | `fuxi-appleid-compat-inject.patch` + `libFuxiAppleID.dylib` + 机内 `sapd` + `redwood_anisetted` + `libRedwoodStore.dylib`，可登录、购买、下载、安装 |
+| **App Store 第三方应用运行** | `redwood_anisetted` 自动调用 `redwood_fpdec` + 自研 `ldid` 脱壳重签；`fuxi-adhoc-appbundles.patch` 放行 AMFI 并补齐 entitlements；启动参数 `thid_should_crash=0`。QQ、哔哩哔哩、抖音可打开运行 |
+| **Iris VPU 硬件视频解码** | `QcomIris` + `VtParavirt` / `VtHost`；`VideoProbe.cpp` 用 8 字节 volatile 写把固件拷进 WC carveout（`0x9bb00000`）。H.264 硬解 600 帧 0 错误，Safari 视频正常 |
+| **第三方 App 内 WKWebView** | 根因：bindfs 卷不报告卷 UUID，LaunchServices 找不到 `com.apple.WebKit.WebContent` 扩展记录，报 `-10814`，第三方 App 内网页白屏（Safari 不受影响）。修复：`patches/xnu/fuxi-bindfs-vol-uuid.patch` 让 bindfs 卷报告下层卷 UUID，`/private/preboot/Cryptexes/` 下的绑定挂载统一报告 `/private/preboot` 的 UUID。QQ、哔哩哔哩内嵌网页已正常加载 |
+| **哔哩哔哩 App 内视频（OpenGL ES）** | 第三方播放器走 OpenGL ES（`AppleMetalGLRenderer`），以前在本驱动上画不出来。逐层修复（`UniXNU/drivers/AdrenoMetal`，补丁见 `upstream-patches/AdrenoMetal.patch`）：<br>1. `maxFramebufferStorageBits=1024`（否则 FBO 不完整）；<br>2. 支持 `newFunctionWithGLESIR:` / `GLCoreIR:`，在进程内用 `libGLVMPlugin.dylib` 的 `oglCodeGenServiceGenerateIR` 转成 LLVM，再写成 AIR 交给 `metal2vulkan`；<br>3. 翻译器补丁 `0098-gl-language-version.patch`：接受 “OpenGL ES GLSL”、跳过未知 `air.compile.*`、`air.mad`→fma；<br>4. 三角扇（primitive 6）在驱动里转三角形列表；<br>5. 管线反射 `usageFlags` 置 0（否则崩溃）；<br>6. **最终黑屏的根因**：GL 裁剪空间 z∈[-w,w]，Metal 是 [0,w]，驱动用 LLVM C API 改写顶点函数的 `air.position`，令 z=(z+w)/2（`nbGLRemapDepth`）。<br>真机确认哔哩哔哩 App 视频正常播放 |
+| **GPU 调频、帧率与卡死** | 1. 根因一：GPU 一直停在开机投票的 220 MHz（`gpuOn()` 里 `perf=1`、DCVS 关）。现改为 `perf=8`（680 MHz），`gpu-dcvs` 默认 1；<br>2. 根因二：475 MHz 以上会死机，因为 `gVoteInputs.enable_acd` 为 0，现置 1；<br>3. 根因三：多次“卡死”其实是 DEVELOPMENT 内核的“关中断超过 500 µs 即 panic”检查（`board.toml` 里的 `interrupt-masked-debug-mode=0` 没进到实际启动参数），新增 `patches/xnu/fuxi-interrupt-masked-off.patch` 把默认值改为关闭；<br>4. `CpuFreqProbe.cpp` 有画面时 CPU 频率下限 60%→100%。<br>结果：开 DCVS 后不再卡死；空闲 GPU 降到 348 MHz，动画时 680 MHz；无人值守测试动画帧率约 97～107 fps |
+| **异常进程处理** | `com.apple.airplayd` 每次开机 SIGSEGV 反复重启十余次，已加入 `BootWatchdogPolicy.c` 的 `lite_jobs` 禁用（与 Apple ID / App Store / FairPlay 无关） |
+| **`coreservicesd` 零崩溃** | 根因：`fuxi-bindfs-vol-uuid.patch` 让所有 `/private/preboot/Cryptexes/*` 返回 `/private/preboot` 的 `fsid`，`coreservicesd` 用 `getfsstat()` 建 `FileIDTree` 时因重复 `fsid` 触发 `SIGABRT`。修复：在 `native_reported_fsid()` 中对 `proc_selfname() == "coreservicesd"` 返回真实唯一 `fsid`，其余进程保持统一 `fsid`（不影响 LaunchServices / WKWebView / App Store）。实测开机 0 崩溃 |
+| **天气 App 正常快速加载** | 合入 `mrioosts/main` `153a530`（`-[NBFunctionConstant required]`）与 `1816d43`（`XR10 -> MTLPixelFormatRGBA16Float`）到 `scripts/build-fuxi-gpu-addon.py`；将 `Weather` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`，消除 `AMSMescal` 硬件签名超时。实测天气数据正常且快速加载 |
+| **股市 App 行情正常加载** | 根因：`Stocks` 报 `HTTP 401`（缺少 `AMSMescal` 签名）。将 `Stocks` / `StocksWidget` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`。实测股市行情已可正常加载 |
+| **APNs 消息推送（`apsd`）** | 参考 `GIT-LINCC/nx789j-hakios-ios26` Stage 3 方案：通过 `mint_macos_apns_identity.sh` 在 Mac 签发 1 年期可导出 Apple iPhone Device CA 客户端证书 `apns_identity.p12`（有效至 2027-12-13），放入 `gpuaddon` 的 `bluetooth-lib/`（挂载在 `/usr/lib/apns_identity.p12`，沙盒内可读）；`fuxi-appleid-compat-inject.patch` 注入 `apsd`，`FuxiAppleID.mm` 新增 `kRoleApsd` hook `APSIdentityUtilities` 与 `APSKeychainClientIdentityProvider`。实测可正常接收推送消息 |
+| **无人值守测试** | 内核 USB 控制通道支持截图、点按、滑动、状态、重启回 fastboot；`work/fuxi-boot.sh`、`work/fuxi-ctl.py`、`work/fuxi-fpsrun.sh`、`work/fuxi-fpsbench.py` 可自动启动、解锁、跑帧率测试（见 6.6） |
+| **硬件看门狗** | `FuxiHwdt.inc.c`：Gunyah 看门狗默认 20 s，内核卡死后自动重启回 fastboot（`fuxi-hwdt=0` 可关） |
 
 ### 4.2 未修复 / 进行中的功能 🚧
 
 | 编号 | 模块 | 现状与根因 | 下一步建议 |
 | --- | --- | --- | --- |
-| **1** | **第三方 App 内嵌 `WKWebView` 白屏**（如 QQ 登录验证页、哔哩哔哩内嵌网页） | 系统自带 **Safari** 正常加载网页（`com.apple.WebKit` 正常运行），系统日期准确，但**所有第三方 App 里的网页均白屏**。 | 启动已打好的 **`images/boot-ios27-round202.img`**（含 `etc/logdump/processes.txt` 探针），打开 QQ 任意网页抓取 `WebKit`/`WebContent`/`Networking`/`GPU`/`runningboardd` 实时日志定位根因。 |
-| **2** | **传感器（自动旋转 / 自动亮度 / 指南针）** | `FuxiSensorProbe.cpp` 共享 `AudioProbe.cpp` 的 `fastrpcglink-apps-dsp` 通道后，**5 步 FastRPC 握手已全部成功**（`ATTACH_SENSORS_PD`/`LISTENER_INIT2`/`OPEN(adsp_default_listener)`/`DEFAULT_LISTENER_REGISTER` 全 `ret=0`，且 `sensorspd` 已发回 `rx #6 ctx=0x52` 首条反向 RPC 请求）。但 `rx #4`/`rx #6` 后发生卡死（已修复 `reqBuf`/`dlerrBuf` WC 内存读取与 `gNext2RxCount` 竞争，目前在 `HidInputProbe.cpp` 第 186 行暂时注释掉 `fuxi_sensor_probe()`）。44 个纯 UTF-8 JSON 配置已打包在 `gpuaddon` 的 `sensors/`。 | 取消 `HidInputProbe.cpp` 注释，根据探针日志定位反向 RPC 循环冻结行 → 喂完 `sensors/` 配置让 QRTR `0x190` (`SNS_CLIENT_SVC`) 上线 → 参照 `FuxiHidButtons.cpp` 编写 `FuxiHidSensors` (`IOHIDEventService`)。 |
-| **3** | **Wi-Fi「隐私警告」** | Wi-Fi 已正常联网，但驱动尚未实现随机 MAC 地址（“专用无线局域网地址”），设置页会提示“隐私警告”（纯提示，不影响上网）。 | 如需消除提示，可在 `Ath12kWifi` / `WifiNet.cpp` 实现 MAC 变更支持，或在设置中关闭该网络的专用地址开关。 |
-| **4** | **文件 App (`com.apple.DocumentsApp`) 闪退** | `-apfs_shared_datavolume` 下 `TNode::GetNodeFromPath` 返回 `NULL` 触发 `SIGSEGV`。 | 参考 `mrioosts/main` commit `1816d43`（Files root union fsid 修复）按需合入。 |
-| **5** | **天气 App (`Weather` / `weatherd`)** | 无法拉取数据，参考 `mrioosts/main` commit `153a530` / `1816d43`（`NBFunctionConstant required` / `XR10` 像素格式）。 | 按需从 `mrioosts/main` 合入对应 `build-fuxi-gpu-addon.py` 修复。 |
-| **6** | **摄像头 (`ISP.mediacapture`)** | `mrioosts/main` 已有 Phase 1 HAL，当前本地分支尚未合入。 | 按需从 `mrioosts/main` 合并 `camera/` 及相关补丁。 |
+| **1** | **抖音 App 内视频停在封面** | 哔哩哔哩已正常；抖音仍只显示封面。用户要求暂缓 | 用 `FuxiGLProbe` 注入抖音进程，看它走 OpenGL ES 还是 Metal / AVPlayer，再对照哔哩哔哩的修复逐层排查 |
+| **2** | **帧率还差一点稳定 100+** | 约 25% 的帧晚一个 vsync（16.7 ms），与 GPU/CPU 频率无关（615 与 680 MHz 结果相同），也不是缓冲区槽位抖动（`evict 0`）。怀疑是显示缓冲区归还时机（shown + pending + staged 三级流水） | 在 `NativeLegacyDisplay.cpp` 给缓冲区归还加时间戳探针，确认后再改；r311 加的 2 ms vsync 提前量无效果，可撤掉 |
+| **3** | **传感器（自动旋转 / 自动亮度 / 指南针）** | `FuxiSensorProbe.cpp` 的 5 步 FastRPC 握手已成功，但收到第一个反向 RPC 回复后卡死；`HidInputProbe.cpp` 第 186 行 `fuxi_sensor_probe()` 已注释（round 214）。用户要求暂缓 | 取消注释后定位反向 RPC 冻结点 → 让 QRTR `0x190` 上线 → 写 `FuxiHidSensors` |
+| **4** | **相机** | 只做过评估（前后摄、各焦段、1080p/4K 30/60fps），未开始 | 从 `mrioosts/main` 的 Phase 1 HAL 起步 |
+| **5** | **基带** | 曾合并 `yigezhong011-ops` 的基带代码尝试，后按要求去除，`UniXNU/drivers/QcomBaseband` 未启用。**不要动** | 等用户指示 |
+| **6** | **m2v 全面换成 NativeMetal** | 尝试过（`work/NativeMetal`），进系统黑屏，已改回当前的 `NativeAdrenoMetal` + m2v 方案，并合并了上游可合并的优化 | 暂缓 |
+| **7** | **Wi-Fi “隐私警告”** | 未实现随机 MAC，设置页提示，不影响上网 | 在 `Ath12kWifi` 实现 MAC 变更 |
+| **8** | **文件 App 闪退** | `TNode::GetNodeFromPath` 返回 NULL | 按需排查 |
 
 ---
 
 ## 5. 所有编译方式与指令
 
-### 5.1 初始化环境（每次新终端必做）
+### 5.1 初始化环境（每个新终端必做）
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
 ```
 
-### 5.2 编译并预链接 iOS 27 内核
+### 5.2 编译并预链接 iOS 27 内核（约 10～15 分钟）
+
+内核包含 XNU 补丁（`patches/xnu/*`）以及编进内核的探针：`GpuPowerProbe.cpp`、`CpuFreqProbe.cpp`、`LegacyDisplayProbe.cpp`、`BootWatchdogPolicy.c`、`UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp` 等（经 `scripts/build-fuxi-legacy-display-27.py` / `build-fuxi-touch-hid-27.py` 编入）。
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
-python3 UniXNU/unixnu kernel --config UniXNU/unixnu.local.toml -D UniXNU-fuxi -j 8
+cd UniXNU
+python3 unixnu build kernel -D ../UniXNU-fuxi --os ios-27.0.1-24A446-v57ap -j 8 > ../work/rN-kernel.log 2>&1; echo exit $?
 # 产物：UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho
-# 耗时：未改 patches/xnu/* 时约 4.5 分钟（复用 LTO 缓存）；改了 patches/xnu/* 时约 13~15 分钟
 ```
 
-### 5.3 编译新版音频 HAL 插件 (`ShengAudio.driver`)
+- 只改 `package/*` 时会复用 LTO 缓存，较快；改了 `patches/xnu/*` 或 `series` 要重编 XNU，约 13～15 分钟。
+- **编译中途被打断**后再编译，可能报 `No rule to make target .../fileset-reference/lto-<hash>/source/makedefs/MakeInc.cmd`：把这个不完整的 `lto-<hash>` 目录移走，再重新编译即可。
+
+### 5.3 编译 GPU 驱动 `NativeAdrenoMetal`（gpuaddon，约 3～5 分钟）
+
+GPU 用户态驱动源码在 `UniXNU/drivers/AdrenoMetal`（`NativeBridgeMetalFrontend.mm`、`NativeAdrenoMetalPlugin.mm`、`bridge/patches/*` 等）。`build-fuxi-gpu-addon.py` 会生成一个完整的 gpuaddon，但**不要整个替换 stage 里的 gpuaddon**（会丢掉手工加的文件），只取出其中的 `addons/NativeAdrenoMetal.bundle` 合并进去：
+
+```bash
+cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
+mkdir -p work/rN-gpu && cd UniXNU-fuxi
+python3 scripts/build-fuxi-gpu-addon.py --unixnu ../UniXNU --apple-trust ../work/apple-trust.bundle \
+  --output-addon ../work/rN-gpu/gpuaddon.bin --output-trust ../work/rN-gpu/owner-trust.bundle --target ios27 \
+  > ../work/rN-gpu/build.log 2>&1; echo exit $?
+cd ..
+# 取出 NativeAdrenoMetal.bundle
+X=work/rN-gpu/x; mkdir -p $X; python3 - work/rN-gpu/gpuaddon.bin $X <<'PY'
+import sys,os,importlib.util
+spec=importlib.util.spec_from_file_location("a","UniXNU/scripts/addon-add-dir.py"); a=importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+for name,mode,body in a.read(sys.argv[1]):
+    name=name if isinstance(name,str) else name.decode()
+    p=os.path.join(sys.argv[2],name); os.makedirs(os.path.dirname(p),exist_ok=True); open(p,'wb').write(body); os.chmod(p,mode)
+PY
+B=$X/addons/NativeAdrenoMetal.bundle; codesign -dvvv $B 2>&1 | sed -n s/^CDHash=//p   # 记下 CDHash
+# 然后按 6.3：addon-add-dir.py 写入前缀 addons/NativeAdrenoMetal.bundle，并把 CDHash 合并进 TrustCache mod 6
+```
+
+### 5.4 编译调试注入库 `libFuxiGLProbe.dylib`
+
+```bash
+cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
+O=work/r258-probe
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -fobjc-arc -O2 \
+  -Wl,-not_for_dyld_shared_cache -Wl,-no_warn_inits -dynamiclib -install_name /usr/lib/libFuxiGLProbe.dylib \
+  -framework Foundation -framework OpenGLES -framework CoreVideo -framework QuartzCore -framework IOSurface \
+  -framework Metal -framework CoreMedia -framework VideoToolbox \
+  UniXNU-fuxi/package/FuxiGLProbe.m UniXNU-fuxi/package/FuxiWebProbe.m -o $O/libFuxiGLProbe.dylib
+codesign -f -s - -i org.unixnu.fuxi.libfuxiglprobe $O/libFuxiGLProbe.dylib
+codesign -dvvv $O/libFuxiGLProbe.dylib 2>&1 | sed -n s/^CDHash=//p
+# 放入 gpuaddon 前缀 bluetooth-lib/（装到 /usr/lib/），并合并 CDHash（6.3）
+```
+
+### 5.5 编译新版音频 HAL 插件 (`ShengAudio.driver`)
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
@@ -110,7 +168,7 @@ python3 UniXNU-fuxi/scripts/build-audio-hal.py work/r199-audio-hal ios27
 # 产物：work/r199-audio-hal/ShengAudio.driver（自动 4K ad-hoc 签名并输出 CDHash）
 ```
 
-### 5.4 编译自研零依赖 `ldid`（`work/r172-fpdec/fuxi-ldid.c`）
+### 5.6 编译自研零依赖 `ldid`（`work/r172-fpdec/fuxi-ldid.c`）
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
@@ -124,12 +182,12 @@ codesign --force --sign - --pagesize 4096 \
   work/r172-fpdec/ldid
 ```
 
-### 5.5 编译离线脱壳器 `redwood_fpdec` 与自动脱壳守护 `redwood_anisetted`
+### 5.7 编译离线脱壳器 `redwood_fpdec` 与自动脱壳守护 `redwood_anisetted`
 
 - `redwood_fpdec` 源码：`work/hakios-ref/userland/redwood_fpdec.c` + `redwood_fp_f2.c`（签名需附 `work/fpdec-ent.plist`，包含 `no-container`、`no-sandbox`、`platform-application`、`storage.AppBundles`）。
 - `redwood_anisetted` 源码：`work/redwood-anisetted-src/redwood_anisetted.mm`（集成 `FairPlayAutoDecrypt` `kqueue` 监听，调用 `/usr/libexec/redwood_fpdec` + `/usr/libexec/ldid` + `/private/var/ngpu/fp-engines`）。
 
-### 5.6 编译 Apple ID 兼容注入库 (`libFuxiAppleID.dylib`)
+### 5.8 编译 Apple ID 兼容注入库 (`libFuxiAppleID.dylib`)
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
@@ -164,18 +222,16 @@ codesign --force --sign - --pagesize 4096 \
 | `etc/logdump/` | `/private/var/ngpu/etc/logdump/` | 可选 `processes.txt` 动态覆盖 `fuxi-logdump` 监听进程列表 |
 | `daemons/` | `/private/var/ngpu/daemons/` | LaunchDaemon `.plist` 源定义 |
 | `xpc/` | `/System/Library/xpc/` | 合并签名后的 `launchd.plist` + `launchd.plist.sig` |
+| `addons/` | GPU 用户态驱动 | `NativeAdrenoMetal.bundle`（5.3） |
 
-### 6.2 仅更新内核并打包 `boot-ios27-roundN.img`（~3 秒）
+### 6.2 仅更新内核并打包 `boot-ios27-roundN.img`（约 3 秒）
 
 ```bash
 cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
 STAGE="UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage"
-cp UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho \
-  "$STAGE/EFI/UniXNU/Payloads/kernel.macho"
-python3 repack-bootimg-v4-payload.py \
-  --boot images/boot-ios27-round115.img \
-  --stage "$STAGE" \
-  --output images/boot-ios27-roundN.img
+cp UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho "$STAGE/EFI/UniXNU/Payloads/kernel.macho"
+python3 repack-bootimg-v4-payload.py --boot images/boot-ios27-round115.img --stage "$STAGE" --output images/boot-ios27-roundN.img
+# 输出最后一行应为：verified: header, shim, UEFI FD and tail unchanged; payload volume holds exactly the stage files
 ```
 
 ### 6.3 增量向 `gpuaddon` 添加文件 + 合并 TrustCache `mod 6`（~10 秒，无需重编内核）
@@ -224,41 +280,59 @@ python3 repack-bootimg-v4-payload.py \
   --output images/boot-ios27-roundN.img
 ```
 
-### 6.4 修改启动参数（`unixnu.toml`）或 `VirtualAudio` text-fixups（`kernel.macho.adt`）
+### 6.4 修改启动参数（`unixnu.toml`）或 text-fixups（`kernel.macho.adt`）
 
-- 修改启动参数：直接编辑 `$STAGE/EFI/UniXNU/unixnu.toml` 中的两条 `args = "..."`（必须 `< 1000` 字节），执行 `repack-bootimg-v4-payload.py` 即可（3 秒）。
-- 修改 `/chosen/text-fixups`：同步更新 `UniXNU-fuxi/board.toml`，并通过解析/重写 Apple ADT 节点树更新 `$STAGE/EFI/UniXNU/Payloads/kernel.macho.adt`（参见 `round201` 做法，3 秒）。
+- 启动参数：编辑 `$STAGE/EFI/UniXNU/unixnu.toml` 中两条 `args = "..."`，**必须 < 1000 字节（当前 997）**，然后执行 `repack-bootimg-v4-payload.py`。新开关优先改代码默认值。
+- `/chosen/text-fixups`：同步改 `UniXNU-fuxi/board.toml`，并重写 `$STAGE/EFI/UniXNU/Payloads/kernel.macho.adt`（参见 round201 做法）。
+- 禁用 launchd 任务：改 `package/BootWatchdogPolicy.c` 的 `lite_jobs`（需要重编内核），**不要加 FairPlay / Apple ID / App Store 相关任务**。
 
-### 6.5 Fastboot 临时引导与串口实时抓日志
-
-```bash
-cd /Users/kerfand/UniXNU-Fuxi-iOS27 && . ./env.sh
-fastboot devices
-fastboot -s 92442d3d boot images/boot-ios27-round202.img   # 严禁 fastboot flash
-```
-
-后台持续抓串口日志（自动等待 `/dev/cu.usbmodem*` 出现）：
+### 6.5 Fastboot 临时引导与串口抓日志（推荐用脚本）
 
 ```bash
-python3 -u -c '
-import glob, os, sys, termios, time
-port = None
-for _ in range(120):
-    ports = sorted(glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/cu.usbserial*"))
-    if ports: port = ports[0]; break
-    time.sleep(0.5)
-fd = os.open(port, os.O_RDONLY | os.O_NOCTTY)
-attrs = termios.tcgetattr(fd)
-attrs[0] = attrs[1] = attrs[3] = 0
-attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-attrs[4] = attrs[5] = termios.B115200
-termios.tcsetattr(fd, termios.TCSANOW, attrs)
-with open("/Users/kerfand/UniXNU-Fuxi-iOS27/work/round202-live.log", "ab", buffering=0) as out:
-    while True:
-        data = os.read(fd, 4096)
-        if data: out.write(data)
-'
+cd /Users/kerfand/UniXNU-Fuxi-iOS27/work
+./fuxi-boot.sh N        # 启动 images/boot-ios27-roundN.img，串口日志写入 work/roundN-live.log
 ```
+
+`fuxi-boot.sh` 会：手机在 iOS 时先通过 USB 控制通道发 `REBOOT-FASTBOOT` 回到 fastboot → `fastboot boot`（不刷写）→ 等待 `/dev/cu.usbmodem*` 出现后持续追加串口日志。手动方式：`fastboot -s 92442d3d boot images/boot-ios27-roundN.img`。
+
+常看的日志行：
+
+| 前缀 | 含义 |
+| --- | --- |
+| `[fuxi-stat]` | 每 5 秒：内存、GPU 忙碌度与频率、fps（翻页数/5 秒，空闲约 10）。CPU% 把 idle 线程也算进去了，偏高，只看趋势 |
+| `[fuxi-anim]` | 仅动画期间：相邻两帧间隔 < 50 ms 的帧的平均 fps，以及 late（12.5～25 ms）和 long（≥25 ms）帧数 |
+| `[fuxi-disp]` | 显示流水线计数，含 `evict` / `map` |
+| `[fuxi-pcpu]` | 每进程 CPU 占用，用来找异常进程 |
+| `[fuxi-thermal]` | 各区温度 |
+| `fuxi-exit:` | 进程退出（信号、状态），用来找反复崩溃的进程 |
+| `FXLOG` | `fuxi-logdump` 转发的用户态 `os_log`；转发哪些进程由 gpuaddon 的 `etc/logdump/processes.txt` 控制 |
+
+### 6.6 无人值守控制与帧率测试
+
+```bash
+cd /Users/kerfand/UniXNU-Fuxi-iOS27/work
+python3 fuxi-ctl.py --log roundN-live.log status                       # 状态
+python3 fuxi-ctl.py --log roundN-live.log shot --out /path/x.png       # 截图（约 12 秒，180x400 缩略）
+python3 fuxi-ctl.py --log roundN-live.log tap 660 1680                  # 点按（坐标为 1080x2400）
+python3 fuxi-ctl.py --log roundN-live.log swipe 540 2395 540 1200 200   # 滑动，最后一个参数是毫秒；从底部上滑 = 回桌面/解锁
+python3 fuxi-ctl.py --log roundN-live.log reboot-fastboot               # 重启回 fastboot
+./fuxi-fpsrun.sh N 10 > rN-bench.out 2>&1                               # 一条龙：启动 roundN → 等锁屏 → 解锁 → 跑 10 轮帧率测试
+```
+
+- `fuxi-fpsbench.py`：设置↔桌面 N 轮、控制中心（右上角下拉 980,8→980,1400）↔桌面 N 轮，最后打印 `settings ... anim [...] -> X fps` 与 `cc ... -> X fps`。
+- 注意：手机会自动锁屏、熄屏，目前没有唤醒命令，所以每次测试都是重新启动一遍。
+- 截图 `shot` 必须带 `--log`，并且要有一个正在写入的串口日志（回复从日志里读）。
+
+### 6.7 上传 GitHub
+
+```bash
+cd /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+git status --short          # 确认没有 .img、固件、苹果二进制、FairPlay 凭证
+git add -A -- . ':!drivers/QcomDwc3'   # QcomDwc3 是独立 git 仓库，不要加
+git commit -m "..." && git push kerfand HEAD:main
+```
+
+`UniXNU` 主仓库与 `UniXNU/drivers/*` 子模块推不上去（无权限），改动以补丁形式导出到 `UniXNU-fuxi/upstream-patches/`（每个补丁第一行写着基于的上游提交），每次上传前重新导出一次。
 
 ---
 
@@ -268,48 +342,77 @@ with open("/Users/kerfand/UniXNU-Fuxi-iOS27/work/round202-live.log", "ab", buffe
 
 | 路径 | 作用 |
 | --- | --- |
-| `env.sh` | 配置 Python 3.12、LLVM/Clang、Xcode SDK、`fastboot`、`mtools` 等构建环境变量（每次必 `source`） |
-| `repack-bootimg-v4-payload.py` | 以 `boot-ios27-round115.img` 为模板无损替换 FAT payload 卷（保持 UEFI header/shim/FD 不变）并输出校验 |
-| `UniXNU/` | UniXNU 主构建框架与驱动子模块；`UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/` 存放编译产物、LTO 缓存与 `payload/stage` |
-| `UniXNU-fuxi/` | 小米 13 设备仓库（Git 仓库，推送至 `Kerfand/UniXNU-fuxi`） |
-| `uefi-fuxi/` | 小米 13 配套 EDK2 / Mu UEFI 固件仓库 |
-| `images/` | 可引导的 `boot-ios27-roundN.img` 镜像集合 |
-| `backup/roundN/` | 每一轮修改前的原文件完整备份 |
-| `work/` | 临时构建目录、实时串口日志（`roundN-live.log`）、自研 `fuxi-ldid.c`（`r172-fpdec/`）、`redwood-anisetted-src/`、`sensors-stage/`、`r199-audio-hal/`、`r202-logdump/`、`fp-engines/` 等（均不入库） |
-| `firmware/` / `tools/` / `ext/` | 本地提取的基带/ADSP/Wi-Fi 固件资产与辅助工具 |
+| `env.sh` | 构建环境变量（Python、LLVM/Clang、Xcode SDK、`fastboot`、`mtools`），每个终端先 `source` |
+| `repack-bootimg-v4-payload.py` | 以 `round115.img` 为模板替换 FAT payload 卷并校验，输出 `boot-ios27-roundN.img` |
+| `HANDOFF-fuxi-ios27.md` | 本交接文档（与 `UniXNU-fuxi/` 中的副本内容相同） |
+| `UniXNU/` | 主构建框架（`unixnu` 命令）、驱动子模块（`drivers/`）、脚本（`scripts/addon-add-dir.py` 等）与产物（`out/`） |
+| `UniXNU-fuxi/` | 小米 13 设备仓库（git，推送到 `Kerfand/UniXNU-fuxi`） |
+| `uefi-fuxi/` | 配套 EDK2 / Mu UEFI 固件仓库 |
+| `images/` | `boot-ios27-roundN.img` 镜像 |
+| `backup/roundN/` | 每轮改动前的原文件备份 |
+| `work/` | 不入库：串口日志 `roundN-live.log`、测试脚本（`fuxi-boot.sh`、`fuxi-ctl.py`、`fuxi-fpsrun.sh`、`fuxi-fpsbench.py`、`fuxi-bench.py`、`fuxi-appbench.py`）、各轮临时产物（`rN-gpu/`、`r258-probe/`、`r199-audio-hal/`、`r172-fpdec/`、`redwood-anisetted-src/`、`fp-engines/`）、`apple-trust.bundle`、`NativeMetal/`（NativeMetal 移植尝试）、旧 `rebuild-round*.sh` |
+| `firmware/` / `tools/` / `ext/` / `export/` | 本地提取的固件、辅助工具、外部参考代码与导出文件 |
+| `UniXNU-fuxi.zip`, `UniXNU-fuxi 2.zip` | 旧的仓库打包备份 |
 
-### 7.2 设备仓库根目录 (`UniXNU-fuxi/`)
+### 7.2 `UniXNU/` 中与 fuxi 相关的部分
+
+| 路径 | 作用 |
+| --- | --- |
+| `unixnu` | 构建命令入口（`build kernel` / `build payload` / `ipsw fetch` 等） |
+| `drivers/AdrenoMetal/` | GPU 用户态驱动 `NativeAdrenoMetal`：Metal 前端（`NativeBridgeMetalFrontend.mm`，含 GL ES 着色器转换与深度换算）、`metal2vulkan` 翻译器补丁 `bridge/patches/` |
+| `drivers/GopFramebuffer/` | 显示驱动，`NativeLegacyDisplay.cpp`（直出槽位、120 Hz vsync 合成、`native_legacy_anim` 帧间隔统计） |
+| `drivers/Adreno740/` | Adreno 740 内核侧驱动 |
+| `drivers/ArmCpu/` | CPU 调度/调频 |
+| `drivers/Ath12kWifi/` | Wi-Fi 驱动（未跟踪目录，204 MB，含 `.o`，未上传） |
+| `drivers/QcomBaseband/` | 基带（未启用，不要动） |
+| `drivers/SoftwareAES/`, `kits/XnuPrelink/` | 软件 AES、内核预链接工具 |
+| `scripts/addon-add-dir.py` | 读写 `NGPUADD2` gpuaddon（参数：IN OUT PREFIX DIR） |
+| `out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/` | `kernel/`、`payload/stage/`（实际打包内容）、LTO 缓存 |
+
+### 7.3 设备仓库根目录 (`UniXNU-fuxi/`)
 
 | 文件 / 目录 | 作用 |
 | --- | --- |
-| `README.md` | 项目对外说明与最新进展总结 |
-| `HANDOFF-fuxi-ios27.md` | 本文档：完整交接、编译/打包指令与进度记录 |
-| `board.toml` | 小米 13 板级配置、内核启动参数、`VirtualAudio`/`CASecureIndicatorLayer` text-fixups 定义 |
-| `porting.toml` | 详细移植日志与硬件验证证据索引 |
-| `feeds.toml` / `unixnu.lock` | 固定 SM8550 共享组件与上游仓库提交锁 |
-| `configs/` | `fuxi_defconfig` 等内核与组件配置 |
-| `os-profiles/` | `ios-27.0.1-24A446-v57ap` 目标系统配置 |
-| `dts/` | 小米 13 Linux/SM8550 设备树源码（`fuxi.dts` 等） |
-| `hal/` | CoreAudio AudioServerPlugIn 源码：`ShengAudioPlugIn.c`、`ShengAudioHalMath.h`、`Info.plist` 及宿主机单测 `tests/sheng_hal_math_host.c` |
-| `drivers/` | 本地驱动实验目录（如 `QcomDwc3/`，独立 `.git`，不纳入主仓库提交） |
+| `README.md` | 对外说明与进展 |
+| `HANDOFF-fuxi-ios27.md` | 本文档 |
+| `AGENTS.md` | 给代码助手的仓库说明 |
+| `board.toml` | 板级配置、启动参数、text-fixups |
+| `porting.toml` | 移植日志与硬件验证证据索引 |
+| `feeds.toml` / `unixnu.lock` | SM8550 共享组件与上游提交锁 |
+| `local.toml.example` | 本地配置示例 |
+| `proprietary-files.txt` | 需要从官方固件提取的文件清单（不入库） |
+| `configs/` | `fuxi_defconfig` 等 |
+| `os-profiles/` | `ios-27.0.1-24A446-v57ap` 系统配置 |
+| `dts/` | 设备树源码 |
+| `evidence/` | 硬件验证证据 |
+| `hal/` | CoreAudio 插件 `ShengAudioPlugIn.c` 等 |
+| `package/` | 驱动、探针与用户态源码（7.4） |
+| `patches/xnu/` | XNU 补丁（7.5） |
+| `scripts/` | 构建与固件脚本（7.6） |
+| `upstream-patches/` | 对 `UniXNU` 主仓库及 `AdrenoMetal`、`GopFramebuffer`、`ArmCpu`、`SoftwareAES`、`XnuPrelink`、`QcomDwc3` 的本地改动补丁 |
+| `drivers/QcomDwc3/` | 独立 git 仓库，不纳入主仓库提交（改动见 `upstream-patches/QcomDwc3.patch`） |
 
-### 7.3 设备驱动与用户态源码 (`UniXNU-fuxi/package/`)
+### 7.4 设备驱动与用户态源码 (`UniXNU-fuxi/package/`)
 
 | 子系统 | 文件 | 作用 |
 | --- | --- | --- |
 | **音频 & 麦克风 & 震动** | `AudioProbe.cpp`, `ShengAudioService.cpp`, `ShengAudioAbi.h`, `FuxiAudioRt.c`, `FuxiCs35l41.{c,h}`, `ShengAudioReach.{c,h}`, `ShengGpr.{c,h}`, `FuxiHaptics.cpp` | `CS35L41` 双功放、`WCD9385 AMIC1` 麦克风、`bobb1` 偏置电源、ADSP `audiopd` 共享 FastRPC 通道（导出 `fuxi_fastrpc_channel`/`fuxi_fastrpc_set_rx`）、`PM8550B` 线性马达与 CoreAudio HAL 内核共享内存服务 |
 | **ADSP / IPC / 传感器** | `AdspProbe.cpp`, `AdspFirmware.c`, `ShengAdsp.h`, `QcomGlink.{c,h}`, `QcomQrtr.{c,h}`, `ShengQrtr.c`, `QcomMdt.{c,h}`, `QcomQmp.{c,h}`, `QcomRpmh.{c,h}`, `QcomSmem.{c,h}`, `QcomSmp2p.{c,h}`, `QcomScm.h`, `FuxiSensorProbe.cpp` | SM8550 ADSP 启动与 GLINK/QRTR/RPMh/SMEM/SMP2P 通信栈；`FuxiSensorProbe.cpp` 为 `sensorspd` FastRPC 反向文件桥与 `0x190` 探针（当前在 `HidInputProbe.cpp` 中暂停） |
-| **显示 & 背光 & GPU** | `LegacyDisplayProbe.cpp`, `FuxiBacklight.cpp`, `FuxiBacklightProbe.cpp`, `GpuPowerProbe.cpp`, `GpuPowerBoard.h`, `ShengGmuVotes.c`, `AppsSmmuLock.h`, `SmmuBypass.h` | DPU 9.0 直出探针、DCS 背光与 120Hz 切换、Adreno 740 GMU/DCVS 调频与 SMMU 锁 |
+| **显示 & 背光 & GPU** | `LegacyDisplayProbe.cpp`, `FuxiBacklight.cpp`, `FuxiBacklightProbe.cpp`, `GpuPowerProbe.cpp`, `GpuPowerBoard.h`, `ShengGmuVotes.c`, `AppsSmmuLock.h`, `SmmuBypass.h` | DPU 9.0 直出探针、DCS 背光与 120Hz 切换；`GpuPowerProbe.cpp` 负责 Adreno 740 GMU 上电、开机频率投票（`perf=8` 即 680 MHz）、ACD、GPU DCVS（默认开）以及每 5 秒的 `[fuxi-stat]`/`[fuxi-disp]`/`[fuxi-anim]` 统计行 |
 | **触摸 & 按键 & HID** | `HidInputProbe.cpp`, `FuxiTouchProbe.cpp`, `FuxiTouchBoard.h`, `TouchBoard.h`, `FuxiButtonProbe.cpp`, `FuxiHidButtons.cpp` | ST FTM5 SPI 触控驱动、电源/音量实体键 `IOHIDEventService` 与探针启动总入口 |
 | **无线（Wi-Fi & 蓝牙）** | `WifiProbe.cpp`, `WifiNet.cpp`, `WifiFirmware.{c,h}`, `WifiPcieTables.h`, `WifiProtocol.h`, `WifiScan*.h`, `WifiStateMachine.h`, `FuxiWifiGlue.c`, `MhiBoot.{c,h}`, `WcnPower.h`, `BluetoothProbe.cpp`, `BluetoothFirmware.{c,h}`, `BluetoothHciTrace.h` | WCN7850 PCIe/MHI Wi-Fi 驱动与状态机、蓝牙固件加载与 HCI 桥接 |
 | **电源 & 电池 & 温控 & CPUFreq** | `BatteryProbe.cpp`, `ShengBattery.cpp`, `ShengBattmgr.{c,h}`, `ShengChargeAuth.{c,h}`, `CpuFreqProbe.cpp`, `CpuFreqSnapshot.h`, `ThermalProbe.{cpp,h}`, `ThermalPolicy.h` | ADSP `battmgr` 电量、PD/PPS/MiPPS 快充认证、EPSS CPU/L3/DDR 调频与 TSENS/LMh 温控 |
-| **存储 & 启动 & 诊断** | `SourceStorage.cpp`, `SourceRootBinding.cpp`, `SourceRootPolicies.cpp`, `FatVolume.{c,h}`, `KeyStoreProbe.cpp`, `SoftwareAesProbe.cpp`, `UsbProbe.cpp`, `FuxiUcsiStubs.c`, `VideoProbe.cpp`, `VideoToolboxProbe.cpp`, `Boot*.{c,h}`, `GeniI2c.{c,h}`, `fuxi-logdump.m` | UFS 根卷校验挂载、AKS/AES/USB 调试胶水、进程/UI/内存诊断探针与实时 `os_log` 串口转发守护进程 `fuxi-logdump` |
+| **存储 & 启动 & 诊断** | `SourceStorage.cpp`, `SourceRootBinding.cpp`, `SourceRootPolicies.cpp`, `FatVolume.{c,h}`, `KeyStoreProbe.cpp`, `SoftwareAesProbe.cpp`, `UsbProbe.cpp`, `FuxiUcsiStubs.c`, `VideoProbe.cpp`, `VideoToolboxProbe.cpp`, `Boot*.{c,h}`, `GeniI2c.{c,h}`, `fuxi-logdump.m` | UFS 根卷校验挂载、AKS/AES/USB 调试胶水、进程/UI/内存诊断探针与实时 `os_log` 串口转发守护进程 `fuxi-logdump`；`BootWatchdogPolicy.c` 内含 `lite_jobs`（`lite=1` 时禁用的 launchd 任务，含 `com.apple.airplayd`），并 `#include "FuxiHwdt.inc.c"`（Gunyah 硬件看门狗，默认 20 s，卡死后自动回 fastboot，`fuxi-hwdt=0` 关闭） |
 | **Apple ID / App Store** | `FuxiAppleID.mm`, `fuxi-fpengine.mm`, `fuxi-absinthe-relay.m` | 注入库 `libFuxiAppleID.dylib`（激活/Keychain/Anisette/Mescal/Keybag/APS/RedwoodStore 桥接）、机内 Unicorn 引擎源码与 Mac Absinthe 签名中继 |
+| **调试 / 探针（用户态注入库）** | `FuxiGLProbe.m`, `FuxiWebProbe.m` | 编译成 `libFuxiGLProbe.dylib`（放在 gpuaddon `bluetooth-lib/`），由内核注入 `bili-universal`；记录 OpenGL ES / CoreVideo / WKWebView 扩展查找情况，日志前缀 `fuxi-gl` / `fuxi-web`，供 `fuxi-logdump` 转发。当前只保留少量日志 |
 
-### 7.4 XNU 内核补丁 (`UniXNU-fuxi/patches/xnu/`，按 `series` 应用)
+### 7.5 XNU 内核补丁 (`UniXNU-fuxi/patches/xnu/`，按 `series` 顺序应用)
 
 | 补丁文件 | 作用 |
 | --- | --- |
+| `fuxi-bindfs-vol-uuid.patch` | **WKWebView 修复**：bindfs 卷报告卷 UUID，`/private/preboot/Cryptexes/` 下统一用 `/private/preboot` 的 UUID，修复 LaunchServices `-10814` |
+| `fuxi-interrupt-masked-off.patch` | **卡死修复**：`interrupt_masked_debug_mode` 默认值从 PANIC 改为 OFF（`osfmk/arm/arm_init.c`、`osfmk/arm64/sptm/arm_init_sptm.c`） |
+| `fuxi-webprobe-r258.patch` | `security/mac_vfs.c` 中排查 WKWebView 的探针（round 258） |
 | `fuxi-adhoc-appbundles.patch` | **App Store 第三方 App 核心补丁**：绕过 `/private/var/containers/Bundle/Application/` AMFI 拒签，补齐 `CS_VALID \| CS_SIGNED \| CS_PLATFORM_BINARY`、去 `CS_REQUIRE_LV`，并在 `CS_OPS_ENTITLEMENTS_BLOB` 补 `csblob_get_entitlements` 回退 |
 | `fuxi-virtual-timebase-24m.patch` | **24 MHz 虚拟时间基准补丁**：将 SM8550 19.2 MHz 硬件计数映射为苹果原生 24 MHz，新版 `ShengAudio.driver` 与 `audiomxd` 必需 |
 | `fuxi-appleid-compat-inject.patch` | 内核 `exec` 阶段向 9 个系统/商店进程注入 `/usr/lib/libFuxiAppleID.dylib` 并放行 AMFI dyld policy call 90 |
@@ -320,7 +423,7 @@ with open("/Users/kerfand/UniXNU-Fuxi-iOS27/work/round202-live.log", "ab", buffe
 | `fuxi-source-storage.patch`, `fuxi-staged-apps-union.patch`, `fuxi-dataprotect-create.patch`, `fuxi-dyld-pager-source-release.patch` | UFS 根卷、内置 App union 挂载、无硬件 SEP 数据保护兼容与 `dyld` pager |
 | `fuxi-8gib-bootstrap-tables.patch`, `fuxi-shared-region-size.patch`, `fuxi-jetsam-floor.patch`, `fuxi-jetsam-thread-wake-guard.patch`, `fuxi-ios27-bringup.patch`, `fuxi-qcom-usb-debug.patch`, `fuxi-watchdog-policy.patch`, `prelinked-corecrypto-start.patch` | 8 GiB 页表/Shared Region、Jetsam 保底、iOS 27 启动适配、USB 串口调试、Watchdog 策略与 CoreCrypto 启动 |
 
-### 7.5 构建与固件脚本 (`UniXNU-fuxi/scripts/`)
+### 7.6 构建与固件脚本 (`UniXNU-fuxi/scripts/`)
 
 | 脚本 / 文件 | 作用 |
 | --- | --- |
