@@ -6,6 +6,28 @@
 
 - **目标系统输入**：iPhone 17 标准版（`iPhone18,3` / `V57AP`），iOS 27.0.1（`24A446`，`arm64e`），XNU 编译基线 `12377.121.6`。
 - **当前状态（真机实测已运行 iOS 27.0.1 120Hz 面板直出 + Adreno 740 Metal + Wi-Fi/蓝牙 + 双扬声器/麦克风 + 线性马达 + 快充 + Apple ID / App Store 登录与第三方 App 运行 + 天气/股市 + APNs 消息推送）**：
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| 触摸 | ✅ | 触摸 |
+| 按键 | ✅ | 电源键、音量键 |
+| 声音 | ✅ | 播放、调节音量 |
+| 存储 | ✅ | 重启保留用户数据 |
+| 串口 | ✅ | 重启、截图、按键 |
+| 电池 | ✅ | 电量、充电状态 |
+| 迁移 | ✅ | 补全系统应用 |
+| 壁纸 | ✅ | 锁屏壁纸、主屏幕壁纸 |
+| 充电 | ✅ | 公版 PPS/PD 快充可用（单电荷泵）；小米私有快充未验证 |
+| 键盘 | ✅ | 打字不再卡顿(非完美修复，在部分场景下可能还会卡顿) |
+| Wi-Fi | ✅ | 上网、速率约 20 Mbit/s、连接速率较低 |
+| 蓝牙 | ✅ | 扫描正常 配对未测试 |
+| 基带 | ⚠️ | 可识别Sim卡 无法注册网络 |
+| Safari | ⚠️ | 可以打开网页（内核放行 containermanagerd 查找，根因待查） |
+| GPU | ⚠️ | 可工作，但效率较低 |
+| 相机 | ❌ | 不工作 |
+| 手电筒 | ❌ | 不工作 |
+
+✅ 可工作 · ⚠️ 不完全工作 · ❌ 不工作
   - ✅ **UEFI 与内存窗口**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存）+ `FuxiPayloadRamDiskDxe`，在高位连续 9 GiB DRAM（`0x8c0000000..0xb00000000`）划出 **8 GiB** 窗口（`0x8c0004000..0xac0004000`，距首个高位保留区留 926 MiB 余量）。
   - ✅ **内核、CPUFreq、调度与温控**：SM8550 3+4+1 Prime X3 8 核调度、GPU 渲染线程绑核 CPU 7、2-stage Gold WFI parking、EPSS 三域 CPU/L3/LPDDR5X 动态调频、TSENS v2 + LMh 温控、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID、`BOOTSTRAP_TABLE_SIZE=34` 页，以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定与 `CASecureIndicatorLayer` text-fixup。
   - ✅ **存储、持久化 Data 与全部内置 App**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 **140 GiB** `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验挂载 `Rave24A46.V57OS` 与 `Rave24A46.V57SystemCryptex`；`NativeRamBlock` 抢占 `disk0` 挂载 **119 GiB（设置中精确显示 `128 GB`）** 持久化写回 UFS `Data` 卷（`data-persist=2`），通过 `owner-staged-apps=1` 恢复全部系统内置 App。
