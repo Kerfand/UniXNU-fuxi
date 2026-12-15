@@ -17,3 +17,5 @@ __pycache__/
 *.fw
 *.mbn
 *.log
+# checked out by scripts/apply-upstream-patches.sh
+/drivers/QcomDwc3/
