@@ -2,10 +2,16 @@
 
 # 小米 13（`fuxi`）
 
-小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 UniXNU 格式 2（`schema_version = 2`）设备仓库。共享 SM8550 支持固定在 [feeds.toml](feeds.toml)，配套 UEFI 固件仓库为 `uefi-fuxi`。
+小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 [UniXNU](https://unixnu.com/zh/) 设备仓库（格式 2）：板级 DTS、外设、组件选择、分区和打包。在手机上运行 iPhone 17（`iPhone18,3` / `V57AP`）的 iOS 27.0.1（`24A446`，arm64e）。
 
-- **目标系统输入**：iPhone 17 标准版（`iPhone18,3` / `V57AP`），iOS 27.0.1（`24A446`，`arm64e`），XNU 编译基线 `12377.121.6`。
-- **当前状态（真机实测已运行 iOS 27.0.1 120Hz 面板直出 + Adreno 740 Metal + Wi-Fi/蓝牙 + 双扬声器/麦克风 + 线性马达 + 快充 + Apple ID / App Store 登录与第三方 App 运行 + 天气/股市 + APNs 消息推送）**：
+| 相关仓库 | 内容 |
+| --- | --- |
+| [Kerfand/UniXNU](https://github.com/Kerfand/UniXNU) | 构建工具和共享组件，本地改动见 [upstream-patches/](upstream-patches/) |
+| [Mrioosts/uefi-fuxi](https://github.com/Mrioosts/uefi-fuxi) | UEFI 固件 |
+| [Kerfand/NativeMetal（`fuxi-ios27` 分支）](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | GPU 驱动的 iOS 27 移植 |
+| [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | SM8550 共享支持，版本固定在 [feeds.toml](feeds.toml) |
+
+## 状态
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
@@ -34,138 +40,154 @@
 | 移动数据 | ❌ | 无法注册网络 |
 
 ✅ 可工作 · ⚠️ 不完全工作 · ❌ 不工作
-  - ✅ **UEFI 与内存窗口**：`SimpleFbDxe`（1080×2400×32）+ `UniXNU` + `DarwinBoot`（PoC 清缓存）+ `FuxiPayloadRamDiskDxe`，在高位连续 9 GiB DRAM（`0x8c0000000..0xb00000000`）划出 **8 GiB** 窗口（`0x8c0004000..0xac0004000`，距首个高位保留区留 926 MiB 余量）。
-  - ✅ **内核、CPUFreq、调度与温控**：SM8550 3+4+1 Prime X3 8 核调度、GPU 渲染线程绑核 CPU 7、2-stage Gold WFI parking、EPSS 三域 CPU/L3/LPDDR5X 动态调频、TSENS v2 + LMh 温控、原生 ARM64e PAC、47 位用户态 4 级页表（`T0SZ_USER=17`）、8 GiB Shared Region、4 KiB 内核上的 16 KiB `dyld` chained-fixup 拼页、16-bit ASID、`BOOTSTRAP_TABLE_SIZE=34` 页，以及 V57AP AMFI / Sandbox / APFS / IOGPU / CoreCrypto 符号绑定与 `CASecureIndicatorLayer` text-fixup。
-  - ✅ **存储、持久化 Data 与全部内置 App**：`ShengUfs`（`ufshc@1d84000` + `apps-smmu@15000000` stream `0x60` VA64 bypass）从独立 **140 GiB** `unixnu` GPT 分区（`sda33`，与安卓 `userdata` 隔离）完成 RSA-3072 + ARV 校验挂载 `Rave24A46.V57OS` 与 `Rave24A46.V57SystemCryptex`；`NativeRamBlock` 抢占 `disk0` 挂载 **119 GiB（设置中精确显示 `128 GB`）** 持久化写回 UFS `Data` 卷（`data-persist=2`），通过 `owner-staged-apps=1` 恢复全部系统内置 App。
-  - ✅ **120Hz 显示、背光、触摸与实体按键**：`GopFramebuffer`（默认 `1125×2436` 标准 375pt 逻辑画布 + SM8550 DPU 9.0 `VIG0`/`CTL0` 120Hz 硬件缩放直出至 `1080×2400`，消除第三方 App 上下黑边并保持原生系统 UI 与 `Split1125` 状态栏、`vsync=120`、`ca-triple-buffer=1`）+ `FuxiBacklight`（屏幕亮度调节 + 开机/亮屏发送面板 120Hz 切换 DCS `60 00`，实测真 120Hz）+ `Adreno740` + `NativeAdrenoMetal`（`stage5a` `m2v`）+ ST FTM5 触摸屏 + `FuxiHidButtons`（`IOHIDEventService` 电源/音量键）。
-  - ✅ **硬件视频解码（Iris VPU）**：`QcomIris` + VideoToolbox 半虚拟化主机（`VtParavirt` / `VtHost`）。`VideoProbe.cpp` 向写合并（WC）映射的 7 MiB 固件 carveout（`0x9bb00000`）装载 VPU 固件时改用 8 字节 volatile 写（`copyWc` / `zeroWc`），不再用 `memcpy` / `bzero`（其 `DC ZVA` 与非对齐成对写在 WC 内存上会卡死整机），并逐步打印 `[fuxi-vstep]` 上电步骤。已真机实测：20 段固件装载、PAS 认证、CP 配置与初始化全部成功，H.264 硬解 600 帧 0 错误，Safari（含哔哩哔哩网页版）视频正常播放；不再需要 `sheng-video=0`。
-  - ✅ **第三方 App 内 OpenGL ES 视频（哔哩哔哩）**：`AppleMetalGLRenderer` 送来的 GLES/GLCore 着色器（`newFunctionWithGLESIR:` 等 SPI）在驱动内经 `libGLVMPlugin` 转成 AIR 再交给 `metal2vulkan`；补齐 GL 语言版本与 `air.mad`（[upstream-patches/AdrenoMetal.patch](upstream-patches/AdrenoMetal.patch) 内 `0098-gl-language-version.patch`）、三角扇转三角形列表、`usageFlags`，并把 GL 裁剪空间深度 `z∈[-w,w]` 换算成 Metal 的 `[0,w]`（`nbGLRemapDepth`）。已真机实测哔哩哔哩 App 视频正常播放。
-  - ✅ **第三方 App 内 WKWebView**：bindfs 卷向 LaunchServices 报告卷 UUID（[patches/xnu/fuxi-bindfs-vol-uuid.patch](patches/xnu/fuxi-bindfs-vol-uuid.patch)），修复 `-10814`（找不到 `com.apple.WebKit.WebContent` 扩展记录）导致的第三方 App 网页白屏。
-  - ✅ **GPU 调频、帧率与稳定性**：GPU 原先固定在开机投票的最低档 220 MHz。现开启 ACD（`gVoteInputs.enable_acd=1`）与 GPU DCVS（默认开，空闲降至 348 MHz、动画时 680 MHz），出现画面时 CPU 频率下限提至 100%；关闭开发版内核的“关中断超过 500 µs 即 panic”调试检查（[patches/xnu/fuxi-interrupt-masked-off.patch](patches/xnu/fuxi-interrupt-masked-off.patch)，`board.toml` 中的 `interrupt-masked-debug-mode=0` 未进入实际启动参数）。无人值守实测（打开设置↔返回桌面、下拉控制中心↔返回各 10 轮）动画帧率约 97～107 fps，无 panic；`airplayd`（SIGSEGV 反复重启）加入 `lite` 禁用列表。
-  - ✅ **音频、麦克风与线性马达震动**：`AudioProbe`（`CS35L41` 双功放 + `WCD9385 AMIC1` 麦克风 + `bobb1` 偏置电源 + ADSP `audiopd`）+ 24 MHz 虚拟时间基准（[patches/xnu/fuxi-virtual-timebase-24m.patch](patches/xnu/fuxi-virtual-timebase-24m.patch)）+ 新版 `ShengAudio.driver`（[hal/ShengAudioPlugIn.c](hal/ShengAudioPlugIn.c)：`Speaker` / `DigitalMic` / `Actuator`）+ `VirtualAudio` text-fixup + `PM8550B` SPMI HV-Haptics（`3600 mV`）。外放与麦克风均已真机实测正常（官方系统同款调教）。
-  - ✅ **无线、电池与快充、USB 调试**：`Ath12kWifi`（Wi-Fi，正常联网）+ `QcaBluetooth` / `BluetoothProbe`（蓝牙）+ `ShengBattery` / `ShengChargeAuth`（电池电量与 PD/PPS/MiPPS `0x2717` 快充认证）+ `QcomXnuUsbDebug`（USB CDC-ACM 实时串口日志）与 Apple USB 模式。
-  - ✅ **Apple ID / App Store 登录与第三方 App 运行**：内核级多进程兼容注入补丁（`fuxi-appleid-compat-inject.patch`）+ `libFuxiAppleID.dylib`（[package/FuxiAppleID.mm](package/FuxiAppleID.mm)）+ 机内 `sapd` / `redwood_anisetted` 完成 Apple ID / App Store 登录与下载；配合机内 `redwood_fpdec` + `fuxi-ldid`（保留 XML + DER entitlement slot 7）自动脱壳重签、XNU AMFI 绕过与 `CS_SIGNED` / entitlements 回退补丁（[patches/xnu/fuxi-adhoc-appbundles.patch](patches/xnu/fuxi-adhoc-appbundles.patch)）及启动参数 `thid_should_crash=0`，**已真机实测正常运行 QQ、哔哩哔哩等 App Store 第三方应用**（Keychain 与网络均正常）。
-  - ✅ **`coreservicesd` 零崩溃**：[patches/xnu/fuxi-bindfs-vol-uuid.patch](patches/xnu/fuxi-bindfs-vol-uuid.patch) 中 `native_reported_fsid()` 针对 `coreservicesd` 返回各 bindfs 挂载点的真实唯一 `fsid`，彻底消除开机后 `FileIDTree: volume for device id ... already exists` 导致的 `SIGABRT` 反复崩溃，同时保留其余进程的统一 `fsid`（不影响 LaunchServices / WKWebView / App Store）。
-  - ✅ **天气与股市 App 正常加载**：合入 `mrioosts/main` 天气渲染修复（`-[NBFunctionConstant required]` 与 `XR10 -> MTLPixelFormatRGBA16Float`，[scripts/build-fuxi-gpu-addon.py](scripts/build-fuxi-gpu-addon.py)），并将 `Weather`、`Stocks`、`StocksWidget` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`，消除 `AMSMescal` 签名超时与 `HTTP 401`。已真机实测天气快速加载、股市行情正常刷新。
-  - ✅ **APNs 消息推送（`apsd`）**：参考 `GIT-LINCC/nx789j-hakios-ios26` Stage 3 方案，`fuxi-appleid-compat-inject.patch` 注入 `apsd`，`FuxiAppleID.mm` 新增 `kRoleApsd` hook `APSIdentityUtilities` 与 `APSKeychainClientIdentityProvider`，从 `/usr/lib/apns_identity.p12`（需用户自行在 Mac 签发 1 年期证书放入 `gpuaddon` 的 `bluetooth-lib/`，不入库）加载苹果签名客户端身份。已真机实测正常接收推送消息。
-  - ✅ **GPU 驱动换成 NativeMetal（r350 起默认）**：取代 `NativeAdrenoMetal` + `metal2vulkan`（`gpu-nm=0` 可切回）。移植脚本与说明见 [scripts/nativemetal/](scripts/nativemetal/)，对上游的改动见 [upstream-patches/NativeMetal.patch](upstream-patches/NativeMetal.patch)；着色器磁盘缓存由 [patches/xnu/fuxi-metal-cache-access.patch](patches/xnu/fuxi-metal-cache-access.patch) 放行。
-  - ✅ **抖音 App 视频**：画面只有纯色的根因是着色器把采样器写成内联常量（`inttoptr`），翻译器没有识别；现已正确解码，真机确认播放正常。
-  - ✅ **传感器（自动旋转 / 指南针）**：内核侧 `Sensors*.c` 通过 ADSP 取数，`fuxi-sensord` 在用户态发布指南针与光线传感器。校准文件需从自己的手机提取后用 [scripts/make-sensor-pack.py](scripts/make-sensor-pack.py) 打包，不入库。
-  - 🚧 **进行中 / 未修复**：
-    - 整机概率定住（运行数分钟后），看门狗随后重启回 fastboot，根因未查明；
-    - 天气 App：GPU 驱动换成 NativeMetal 后，`custom_mesh_vert` 等着色器翻译失败，App 会卡死或闪退；
-    - 自动亮度：光线传感器数据已送到系统，自动亮度是否生效未确认；
-    - Wi-Fi 随机 MAC（“专用无线局域网地址”）：当前未实现随机 MAC，设置页会显示“隐私警告”（不影响正常联网，概率出现该 bug）；
-    - 文件 App (`com.apple.DocumentsApp`) 在 `-apfs_shared_datavolume` 下的 `TNode::GetNodeFromPath` 闪退。
-  - 📖 **完整编译、打包、TrustCache、串口调试与交接指南见**：[HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md) 与 [porting.toml](porting.toml)。
 
----
+其他已知问题：未实现 Wi-Fi 随机 MAC，设置里会显示“隐私警告”；文件 App 会闪退。
 
-## 本机从零构建步骤
+## 构建
 
-### 1. 准备主机工具
+完整构建需要 **macOS + Xcode**。通用说明见 [构建环境](https://unixnu.com/zh/guide/requirements)、[构建与启动](https://unixnu.com/zh/building)。
 
-- **macOS（推荐，支持完整 arm64e 内核 + APFS Data seed 构建）**：
-  ```bash
-  brew install dtc llvm lld cmake mtools openssl@3 blacktop/tap/ipsw
-  ```
-- **Ubuntu 24.04 / WSL2（支持配置校验、UEFI 固件构建、Payload 与 `boot.img` 打包）**：
-  ```bash
-  sudo apt update
-  sudo apt install -y git python3 make build-essential uuid-dev \
-    clang-18 lld-18 llvm-18 device-tree-compiler mtools
-  ```
+> 下面的命令来自本机日常使用的构建流程；第 2 步的补丁脚本和第 3 步的检查单独跑通过。**还没有在一台全新的 Mac 上从头到尾完整走过一遍**，遇到问题请提 issue。
 
-### 2. 克隆三个仓库到同一目录
+### 1. 准备工具和输入
+
+```bash
+brew install python@3.12 git cmake ninja unifdef llvm lld mtools dtc openssl@3 meson bison blacktop/tap/ipsw
+brew install --cask android-platform-tools
+brew install rustup && rustup toolchain install 1.98.0 --profile minimal --component rust-src
+```
+
+还要准备（都不在本仓库里，也不要提交）：
+
+| 输入 | 来源 |
+| --- | --- |
+| `iPhone18,3_27.0.1_24A446_Restore.ipsw` | 苹果官方固件，用 `UNIXNU_IPSW` 指定本地文件 |
+| `a740_zap.mbn` | 小米 13 官方固件里由 TrustZone 签名的 GPU ZAP，用 `FUXI_A740_ZAP_MBN` 指定；构建时核对 SHA-256 `4d6dc27c…` |
+| 平台种子 | 自己选一个固定的十六进制数，用 `UNIXNU_UNIQUE_CHIP_ID` 指定，以后保持不变 |
+
+```bash
+export UNIXNU_IPSW=~/Downloads/iPhone18,3_27.0.1_24A446_Restore.ipsw
+export FUXI_A740_ZAP_MBN=~/firmware/a740_zap.mbn
+export UNIXNU_UNIQUE_CHIP_ID=12345678
+export OS=ios-27.0.1-24A446-v57ap
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+```
+
+### 2. 下载源码并打补丁
 
 ```bash
 mkdir -p ~/unixnu && cd ~/unixnu
-git clone --recurse-submodules https://github.com/Mrioosts/UniXNU.git
-git clone --recurse-submodules https://github.com/Kerfand/UniXNU-fuxi.git
+git clone https://github.com/Kerfand/UniXNU.git
+git clone https://github.com/Kerfand/UniXNU-fuxi.git
 git clone --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git
+UniXNU-fuxi/scripts/apply-upstream-patches.sh
+ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 ```
 
-本仓库的 [upstream-patches/](upstream-patches/) 保存了对 `UniXNU` 主仓库及其驱动子模块（`AdrenoMetal`、`GopFramebuffer`、`ArmCpu`、`SoftwareAES`、`XnuPrelink`）和 `drivers/QcomDwc3` 的本地改动。每个补丁第一行注明了它基于的上游提交，在对应仓库检出该提交后应用：
+脚本把 `UniXNU` 和各组件切到 [upstream-patches/](upstream-patches/) 每个补丁第一行写明的提交，再打上补丁；目录里有未提交的改动时会停下。
 
-```bash
-cd ~/unixnu/UniXNU
-git checkout <UniXNU.patch 第一行的提交> && git apply ../UniXNU-fuxi/upstream-patches/UniXNU.patch
-(cd drivers/AdrenoMetal && git checkout <提交> && git apply ../../../UniXNU-fuxi/upstream-patches/AdrenoMetal.patch)
-# GopFramebuffer、ArmCpu、SoftwareAES、kits/XnuPrelink 同理
-```
-
-如果 `UniXNU/profiles/os/ios-27.0.1-24A446-v57ap` 尚未存在，建立一次软链接：
-
-```bash
-cd ~/unixnu/UniXNU
-ln -s ../../../UniXNU-fuxi/os-profiles/ios-27.0.1-24A446-v57ap profiles/os/ios-27.0.1-24A446-v57ap
-```
-
-### 3. 解析配置与检查补丁序列
+### 3. 选择配置并检查
 
 ```bash
 cd ~/unixnu/UniXNU
 ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
 ./unixnu fetch -D ../UniXNU-fuxi
-../UniXNU-fuxi/scripts/package.sh --os ios-27.0.1-24A446-v57ap --check --no-deps
+../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps     # 只检查，不编译；最后一行应为 "check done: 112 patches"
 ```
 
-该检查会校验 `fuxi_defconfig` 与全部 94 个内核补丁的应用顺序（不触发编译）。
-
-### 4. 生成 Data Seed 与构建完整包（macOS）
+### 4. 准备信任缓存、Data 种子和系统镜像
 
 ```bash
-cd ~/unixnu/UniXNU-fuxi
+cd ~/unixnu/UniXNU-fuxi && mkdir -p ../work
+static=$(python3 ../UniXNU/unixnu ipsw fetch --os $OS -D . StaticTrustCache | tail -n 1)
+systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os $OS -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+python3 ../UniXNU/scripts/bundle-ipsw-trust.py ../work/apple-trust.bundle "$static" "$systemos"
 
-# 1. 拉取并打包 Apple StaticTrustCache + SystemTrustCache
-static=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . StaticTrustCache | tail -n 1)
-systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . "Cryptex1,SystemTrustCache" | tail -n 1)
-python3 ../UniXNU/scripts/bundle-ipsw-trust.py /tmp/apple-trust.bundle "$static" "$systemos"
+# 119 GiB 的 Data 种子；新种子有新的卷 UUID，会写进 defconfig
+python3 scripts/prepare-fuxi-data-seed.py --os $OS --gib 119 --reuse --skip-setup \
+  --output ../work/fuxi-data.dbr --update-defconfig configs/fuxi_defconfig
 
-# 2. 生成 119 GiB（127.78 GB，设置显示 128 GB）持久化稀疏 APFS Data seed 并绑定其卷 UUID 到 configs/fuxi_defconfig
-python3 scripts/prepare-fuxi-data-seed.py \
-  --os ios-27.0.1-24A446-v57ap \
-  --output /tmp/fuxi-data.dbr \
-  --gib 119 \
-  --reuse \
-  --skip-setup \
-  --update-defconfig configs/fuxi_defconfig
-
-# 3. 完整编译内核、预链接 kext、构建 UEFI、打包 payload.img 与 boot.img
-UNIXNU_UNIQUE_CHIP_ID=12345678 scripts/package.sh \
-  --os ios-27.0.1-24A446-v57ap \
-  --uefi ../uefi-fuxi \
-  --edk2 ../uefi-fuxi/Mu_Basecore \
-  --trust-cache /tmp/apple-trust.bundle \
-  --data-ramdisk /tmp/fuxi-data.dbr
+# 系统镜像（约 16 GB）和它的校验表
+python3 scripts/prepare-fuxi-root-policies.py --os $OS --build-tables --keep-dmg
+R=../UniXNU/out/fuxi/$OS/fuxi/fuxi-root
+python3 ../UniXNU/unixnu build userdata -D . --os $OS \
+  --object OS.vroot=$R/OS.vroot --object SystemOS.vroot=$R/SystemOS.vroot
 ```
 
-最终产物位于 `../UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/`：
-- `kernel/kernel.macho`
-- `payload/payload.img`
-- `boot/boot.img`（及校验清单 `package.manifest.json`）
-
-### 5. 临时上机启动（仅加载到 RAM）
-
-手机解锁 Bootloader 并进入 Fastboot 模式后执行（不刷写内核分区）：
+### 5. 构建 GPU 与用户态组件包，再生成启动镜像
 
 ```bash
-fastboot boot 镜像位置，如C:\0721\7921\6767\114514\CCB\boot.img
+python3 scripts/build-fuxi-gpu-addon.py --unixnu ../UniXNU --apple-trust ../work/apple-trust.bundle \
+  --output-addon ../work/gpuaddon.bin --output-trust ../work/owner-trust.bundle --target ios27 --wifi
+
+scripts/package.sh --os $OS --uefi ../uefi-fuxi --edk2 ../uefi-fuxi/Mu_Basecore \
+  --owner-trust-cache ../work/owner-trust.bundle --gpu-addon ../work/gpuaddon.bin \
+  --data-ramdisk ../work/fuxi-data.dbr
 ```
 
-若在 WSL2 / Windows 侧执行 Fastboot，可在 Windows PowerShell 中直接启动：
+产物在 `UniXNU/out/fuxi/$OS/fuxi/`：
 
-```powershell
-fastboot.exe boot "镜像位置，如C:\0721\7921\6767\114514\CCB\boot.img"
+- `userdata/userdata-root.img`：系统镜像，只在首次安装时用
+- `boot/boot.img`：启动镜像，每次启动都用
+
+这样得到的是基础镜像，GPU 用 `metal2vulkan` 驱动，需要在 `board.toml` 的 `kernel_args` 里加 `gpu-nm=0`。现在默认的 NativeMetal 驱动、传感器服务和 Apple ID 组件要再单独加进去： [scripts/nativemetal/](scripts/nativemetal/)、[scripts/pack-sensord.sh](scripts/pack-sensord.sh)、[HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md) 第 5、6 节。
+
+### 只改了内核时
+
+```bash
+cd ~/unixnu/UniXNU && python3 unixnu build kernel -D ../UniXNU-fuxi --os $OS -j 8     # 约 10～15 分钟
+O=out/fuxi/$OS/fuxi; cp $O/kernel/kernel.macho $O/payload/stage/EFI/UniXNU/Payloads/
+python3 ../UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py --boot 能正常启动的旧镜像.img \
+  --stage $O/payload/stage --output new-boot.img
 ```
 
----
+## 启动
 
-## 参考文档
+### 首次安装
 
-- [完整构建、打包与状态交接文档 (`HANDOFF-fuxi-ios27.md`)](HANDOFF-fuxi-ios27.md)
-- [UniXNU 官方设备仓库指南](https://unixnu.com/zh/porting/device-repository)
-- [UniXNU 构建与启动](https://unixnu.com/zh/building)
-- [UniXNU 移植步骤](https://unixnu.com/zh/porting/steps)
-- [UniXNU 移植记录规范](https://unixnu.com/zh/porting/records)
-- [OS 字段参考来源](https://github.com/akshaynexus/OneiOS/blob/143d4cdc7690b295a8edca07ea570e0071c0cbe1/kernel/unixnu/profiles/os/ios-27.0.1-24A446/profile.toml)
+> ⚠️ **当前配置把 iOS 系统和数据都放在安卓的 `userdata` 分区，首次安装会清空手机里的全部安卓数据，请先备份。**
+> 想保留安卓，要先按 [双系统分区指南](https://unixnu.com/zh/porting/dual-system-partition)（实验性）建独立的 `unixnu` 分区，把镜像写到那个分区，并加启动参数 `vermeer-root-partition=unixnu`。
+
+1. 解锁 bootloader（解锁本身也会清空数据）。
+2. 关机后按住 **音量下 + 电源** 进入 fastboot，连接电脑，确认能看到设备：
+   ```bash
+   fastboot devices
+   ```
+3. 写入系统镜像。这是唯一需要刷写的一步，只做一次：
+   ```bash
+   fastboot flash userdata ~/unixnu/UniXNU/out/fuxi/$OS/fuxi/userdata/userdata-root.img
+   fastboot reboot bootloader
+   ```
+4. 按下面的方法启动。
+
+### 每次启动
+
+```bash
+fastboot boot ~/unixnu/UniXNU/out/fuxi/$OS/fuxi/boot/boot.img
+```
+
+Windows 用 `fastboot.exe boot "C:\路径\boot.img"`。
+
+- 镜像只加载到内存，**不要 `fastboot flash boot`**；重启手机就回到原来的系统或 fastboot。
+- 启动菜单 3 秒后自动进入 iOS。带按键驱动的 UEFI 可以用 **音量键** 选择、**电源键** 确认。
+- 菜单里的 **Install and boot** 会清空 iOS 的用户数据并重新初始化，平时不要选。
+- 内核卡死时，看门狗约 20 秒后会让手机自动回到 fastboot，再执行一次上面的命令即可。
+
+### 看日志和控制手机
+
+```bash
+cd ~/unixnu/UniXNU-fuxi/scripts
+python3 fuxi-serial.py ~/fuxi.log &                             # 把 USB 串口日志写到文件
+python3 fuxi-ctl.py --log ~/fuxi.log status                     # 状态
+python3 fuxi-ctl.py --log ~/fuxi.log shot --out screen.png      # 截图
+python3 fuxi-ctl.py --log ~/fuxi.log reboot-fastboot            # 回到 fastboot
+```
+
+## 文档
+
+- [porting.toml](porting.toml)：按硬件部分整理的移植记录
+- [HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md)：实现细节、打包、调试与排查
+- [AGENTS.md](AGENTS.md)：参与开发前先读
+- UniXNU 指南：[设备仓库](https://unixnu.com/zh/porting/device-repository) · [移植步骤](https://unixnu.com/zh/porting/steps) · [启动镜像](https://unixnu.com/zh/guide/boot) · [仓库规范](https://unixnu.com/zh/contributing/repository)
+
+提交信息按规范使用 `feat(<area>)`、`fix(<area>)`、`docs`、`build(<area>)`、`chore` 前缀。不要提交镜像、固件、苹果二进制、证书或手机的校准文件。
