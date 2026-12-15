@@ -71,6 +71,7 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
+volatile uint32_t fuxi_cpu_tune;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -218,6 +219,8 @@ bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
+// fuxi r402 PROBE (fuxi-ctl.py cpu BITS): 1 no core parking, 2 no Gold cap, 4 CPU0-2 at 1344 MHz or more while frames are drawn.
+#define gTune fuxi_cpu_tune
 bool gD2ShedTurbo = false;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -732,6 +735,8 @@ void governorThread(void *, wait_result_t) {
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
     sheng_gold_shed_state goldShedSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
+    // fuxi r402 PROBE: what the CPU clocks do while frames are drawn; one line per 2 s of drawing.
+    struct {uint32_t win, boost, shed, clip, lmh, cap[3], dcap; uint64_t ns, vote[3], state[3], busy[3];} cf = {};
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
@@ -832,7 +837,7 @@ void governorThread(void *, wait_result_t) {
         const bool schedReady = ready[0] && ready[1] && ready[2] && kCpus == 8 &&
             &sched_perfcontrol_update_recommended_cores && armInitDone;
         const uint32_t wantRecMask = sheng_gold_shed_update(
-            &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
+            &goldShedSt, gThermalLegacy || (gTune & 1) ? 0u : gGoldShedMode, schedReady ? 1 : 0,
             framing ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns);
@@ -882,6 +887,8 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
+            if (d == 0 && framing && (gTune & 4))
+                while (want + 1 < l.count && l.khz[want] < 1344000u) ++want;
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
@@ -922,6 +929,7 @@ void governorThread(void *, wait_result_t) {
                         d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
                     if (capKHz < l.khz[nonTurboMax]) {
+                        if (framing) ++cf.cap[d];
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
                         if (d == 0 && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
@@ -944,11 +952,12 @@ void governorThread(void *, wait_result_t) {
                         thermalUrgent = true;
                 }
             }
-            if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
+            if (d == 1 && !gThermalLegacy && gD1LmhCapKHz && !(gTune & 2)) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
+                    if (framing) ++cf.dcap;
                     const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -973,6 +982,10 @@ void governorThread(void *, wait_result_t) {
             rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
+            if (framing) {cf.vote[d] += rec.vote_mhz[d]; cf.state[d] += rec.state_mhz[d]; cf.busy[d] += busy[d];}
+        }
+        if (framing) {
+            ++cf.win; cf.ns += ns; cf.boost += boost; cf.shed += curRecMask != SHENG_CPU_MASK_ALL; cf.clip += d2Clipped; cf.lmh += pLmhActive;
         }
         if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
@@ -982,6 +995,15 @@ void governorThread(void *, wait_result_t) {
             sched_perfcontrol_update_recommended_cores(wantRecMask);
             curRecMask = wantRecMask;
             __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);
+        }
+        if (cf.ns >= 2000000000ull && cf.win) {
+            const uint32_t n = cf.win;
+            printf("[fuxi-cf] tune %u win %u boost %u | vote %u %u %u | state %u %u %u | busy %u %u %u | cap %u %u %u d1cap %u clip %u lmh %u shed %u | hot %d\n",
+                   (unsigned)gTune, n, cf.boost, (unsigned)(cf.vote[0] / n), (unsigned)(cf.vote[1] / n), (unsigned)(cf.vote[2] / n),
+                   (unsigned)(cf.state[0] / n), (unsigned)(cf.state[1] / n), (unsigned)(cf.state[2] / n),
+                   (unsigned)(cf.busy[0] / n), (unsigned)(cf.busy[1] / n), (unsigned)(cf.busy[2] / n),
+                   cf.cap[0], cf.cap[1], cf.cap[2], cf.dcap, cf.clip, cf.lmh, cf.shed, (int)pHotMc);
+            cf = {};
         }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
         if (gMemBcm.ready) {

@@ -10,6 +10,10 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSKext.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <libkern/c++/OSSerialize.h>
+#include <IOKit/IOCatalogue.h>
+extern "C" uint32_t sns_hid_personalities(uint32_t mask, char *out, uint32_t capacity);
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -17,9 +21,11 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void fuxi_spu_client_static_init(void) __asm__("__GLOBAL__sub_I_FuxiSpuClient.cpp");
 extern "C" void fuxi_hid_buttons_static_init(void) __asm__("__GLOBAL__sub_I_FuxiHidButtons.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_sensor_allocate(int kind);   // NativeHidInput sensor mode (fuxi r353)
 extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
 extern "C" void fuxi_backlight_probe(void);
@@ -27,6 +33,7 @@ extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own
 extern "C" void sheng_bluetooth_probe(void) __attribute__((weak_import));   // BluetoothProbe.cpp, boot-arg bluetooth=1 (round 72)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
 extern "C" void fuxi_sensor_probe(void);  // FuxiSensorProbe.cpp
+extern "C" void fuxi_sensors_start(void);  // fuxi_sensors.c (fuxi r351: the reference SSC manager; starts FuxiSensorsRpc)
 extern "C" void sheng_battery_probe(void);
 extern "C" void sheng_audio_probe(void);     // AudioProbe.cpp (iOS 17 fuxi port), after the DSP; audio=0 turns it off
 
@@ -102,6 +109,30 @@ static IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth)
     it->release();
     return found;
 }
+
+// fuxi r398 PROBE: do the orientation (and accelerometer) reports become events, and do they reach a client's queue?
+static IOService *gOrientNode, *gAccelNode;
+static void sensorEventState(const char *name, IOService *node) {
+    IORegistryEntry *driver = node ? findEventDriver(node, 4) : nullptr;
+    if (!driver) {printf("[fuxi-orient] %s: no event driver\n", name); return;}
+    OSObject *o = driver->copyProperty("DeviceOrientation"), *v = driver->copyProperty("ChildVendorMessage");
+    printf("[fuxi-orient] %s %s orientation elements %d vendor child %d\n", name, driver->getMetaClass()->getClassName(), o != nullptr, v != nullptr);
+    OSSafeReleaseNULL(o); OSSafeReleaseNULL(v);
+    OSIterator *it = driver->getChildIterator(gIOServicePlane);
+    if (!it) return;
+    while (OSObject *c = it->getNextObject()) {
+        IORegistryEntry *e = OSDynamicCast(IORegistryEntry, c);
+        if (!e) continue;
+        OSObject *who = e->copyProperty("IOUserClientCreator"), *state = e->copyProperty("DebugState");
+        OSString *s = OSDynamicCast(OSString, who);
+        OSSerialize *text = OSSerialize::withCapacity(1024);
+        if (state && text) state->serialize(text);
+        printf("[fuxi-orient]   %s by %s: %.600s\n", e->getMetaClass()->getClassName(), s ? s->getCStringNoCopy() : "?", state && text ? text->text() : "no state");
+        OSSafeReleaseNULL(text); OSSafeReleaseNULL(who); OSSafeReleaseNULL(state);
+    }
+    it->release();
+}
+extern "C" void fuxi_orientation_probe(void) {sensorEventState("orient", gOrientNode); sensorEventState("accel", gAccelNode);}
 
 static bool hasDigitizerPair(IORegistryEntry *driver) {
     OSObject *pageValue = driver->copyProperty("PrimaryUsagePage");
@@ -183,6 +214,7 @@ void native_hid_input_probe(void) {
     sheng_wifi_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
     sheng_adsp_probe();
+    fuxi_sensors_start();   // fuxi r351: sensors (SSC over QRTR + the sensors PD file service)
     // fuxi_sensor_probe(); // round 214: off again (hangs on the first reverse-RPC reply, see round 212/213)
     sheng_battery_probe();
     sheng_audio_probe();
@@ -228,6 +260,7 @@ void native_hid_input_probe(void) {
             void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if (handle) {
                 native_hid_static_init();
+                fuxi_spu_client_static_init();   // fuxi r392: the orientation device's user client
                 native_hid_input_meta_status = OSMetaClass::postModLoad(handle);
                 if (!native_hid_input_meta_status) {
                     IOService *device = native_hid_input_allocate();
@@ -255,6 +288,30 @@ void native_hid_input_probe(void) {
                                             touch->attach(resource) && touch->start(resource);
                         if (!touchStarted && touch) {touch->detach(resource); OSSafeReleaseNULL(touch);}
                     }
+                    // fuxi r353: one virtual HID device per ADSP sensor (accel, gyro, mag, proximity); FuxiSensorsHidLog.c feeds them
+                    // fuxi r394: personalities matching IOHIDEventDriver to the sensor usages (the stock ones cover none of them)
+                    if (char *xml = (char *)IOMallocData(8192)) {
+                        OSString *err = nullptr;
+                        OSObject *o = sns_hid_personalities(0x57, xml, 8192) ? OSUnserializeXML(xml, &err) : nullptr;
+                        OSArray *a = OSDynamicCast(OSArray, o);
+                        const bool added = a && gIOCatalogue->addDrivers(a, true);
+                        printf("[fuxi-hid] sensor personalities %u added %d %s\n", a ? a->getCount() : 0, added, err ? err->getCStringNoCopy() : "");
+                        OSSafeReleaseNULL(o); OSSafeReleaseNULL(err);
+                        IOFreeData(xml, 8192);
+                    }
+                    IOService *sensorNodes[5] = {}; unsigned sensorIndex = 0;
+                    static const int kSensorKinds[] = {0, 1, 2, 4, 6};   // r392: 6 orientation
+                    unsigned sensorsUp = 0;
+                    for (int kind : kSensorKinds) {
+                        IOService *s = native_hid_sensor_allocate(kind);
+                        bool ok = s && s->metaCast("IOHIDDevice") && s->init() && s->attach(resource) && s->start(resource);
+                        if (ok) {sensorsUp |= 1u << kind; sensorNodes[sensorIndex++] = s; if (kind == 6) gOrientNode = s; if (!kind) gAccelNode = s;}
+                        else if (s) {s->detach(resource); OSSafeReleaseNULL(s);}
+                    }
+                    printf("[fuxi-hid] sensor devices %#x\n", sensorsUp);
+                    IOSleep(1000);
+                    for (unsigned i = 0; i < sensorIndex; ++i)
+                        printf("[fuxi-hid] sensor %u event driver %d\n", i, findEventDriver(sensorNodes[i], 4) != nullptr);
                 }
             }
         }

@@ -110,6 +110,8 @@ static double now(void)
     return (double)t.tv_sec + t.tv_nsec / 1e9;
 }
 
+extern void fxSensorsStart(void);   // fuxi-sensord.m
+
 int main(void)
 {
     @autoreleasepool {
@@ -118,6 +120,10 @@ int main(void)
         const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
         if (console >= 0) {dup2(console, 1); dup2(console, 2); if (console > 2) close(console);}
         setvbuf(stdout, NULL, _IOLBF, 0);
+        fxSensorsStart();
+        // r404: this job also feeds the compass and the light sensor, so it always runs; the log relay (it keeps diagnosticd and logd
+        // busy) only starts when the add-on carries etc/logdump/relay.
+        if (access("/private/var/ngpu/etc/logdump/relay", F_OK) != 0) dispatch_main();
         loadProcesses();
         gFile = fopen("/private/var/db/fuxi-logdump.log", "w");
         void *ls = dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);

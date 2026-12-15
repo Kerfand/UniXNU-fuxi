@@ -191,7 +191,7 @@ void publish(const Session &s, unsigned count, const fts_point *p) {
 }
 
 // fuxi: USB gestures (TAP/SWP control verbs, BootUsbDebugGlue.c mailbox). One synthetic finger (id 10)
-// is published through the same arrays and sink as the panel's contacts: down at (x0,y0), moved every 8 ms to (x1,y1) over ms, up.
+// is published through the same arrays and sink as the panel's contacts: down at (x0,y0), moved every 4 ms to (x1,y1) over ms, up.
 extern "C" volatile uint32_t fuxi_usb_gesture_seq;
 extern "C" volatile int32_t fuxi_usb_gesture_args[5];
 volatile uint32_t native_touch_injected;
@@ -209,6 +209,10 @@ static void injectContact(bool down, int px, int py) {
     native_touch_seq = native_touch_seq + 1;
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
 }
+extern "C" void fuxi_sensors_hid_orientation_test(int state);
+extern "C" void fuxi_orientation_probe(void);
+extern "C" volatile unsigned native_legacy_present_lead_us;
+extern "C" volatile uint32_t fuxi_cpu_tune;
 static void gestureThread(void *, wait_result_t) {
     uint32_t seen = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
     for (;;) {
@@ -218,13 +222,22 @@ static void gestureThread(void *, wait_result_t) {
         seen = now;
         const int x0 = fuxi_usb_gesture_args[0], y0 = fuxi_usb_gesture_args[1], x1 = fuxi_usb_gesture_args[2],
                   y1 = fuxi_usb_gesture_args[3];
+        if (x0 == 0x7ffd) {fuxi_cpu_tune = (uint32_t)y0; printf("[fuxi-cf] tune %d\n", y0); continue;}   // fuxi-ctl.py cpu BITS
+        if (x0 == 0x7ffe) {native_legacy_present_lead_us = (unsigned)y0; printf("[fuxi-frame-info] presentation times %d us early\n", y0); continue;}   // fuxi-ctl.py lead US
+        if (x0 == 0x7fff) {fuxi_sensors_hid_orientation_test(y0); IOSleep(300); fuxi_orientation_probe(); continue;}   // fuxi r392: fuxi-ctl.py orient N
         int ms = fuxi_usb_gesture_args[4];
         if (ms < 16) ms = 16; if (ms > 10000) ms = 10000;
         printf("[fuxi-gesture] (%d,%d)->(%d,%d) %d ms\n", x0, y0, x1, y1, ms);
-        const int steps = ms / 8;
+        // r387: every 4 ms on absolute deadlines (the panel's 240 Hz scan); IOSleep(8) gave under 120 reports a second, so a 120 Hz
+        // screen had frames without a move.
+        const int steps = ms / 4;
         injectContact(true, x0, y0);
+        uint64_t next = mach_absolute_time(), period = 0;
+        nanoseconds_to_absolutetime(4000000ull, &period);
         for (int i = 1; i <= steps; ++i) {
-            IOSleep(8);
+            next += period;
+            assert_wait_deadline((event_t)&fuxi_usb_gesture_args[4], THREAD_UNINT, next);
+            thread_block(THREAD_CONTINUE_NULL);
             injectContact(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
         }
         injectContact(false, x1, y1);

@@ -30,7 +30,11 @@ extern void proc_name(int pid, char *buf, int size);
 /* fuxi round 48: threads by context switches since the previous snapshot (who wakes up most often) */
 #define FUXI_CSW_SLOTS 1024
 static struct {uint64_t tid; uint32_t last; uint32_t gen;} gCsw[FUXI_CSW_SLOTS];
-static struct {uint32_t delta; int pid; uint64_t tid; char name[20]; char tn[24];} gCswTop[8];
+/* fuxi r407 PROBE: every thread of locationd, printed (3 times at most) while its main thread is blocked outside mach_msg */
+struct fuxi_loc_row {uint64_t tid, pc, fp, delta; int64_t trap; unsigned st;};
+static struct fuxi_loc_row *gLoc;   /* allocated at run time: the kernel __DATA segment is full */
+static unsigned gLocCount, gLocSlide; static int gLocPid;
+static struct {uint32_t delta; int pid; uint64_t tid; char name[20]; char tn[24]; uint64_t fp, pc; unsigned slide;} gCswTop[8];
 extern volatile uint64_t armcpu_sample[8][16] __attribute__((weak_import));
 /* fuxi round 46: per core, the thread seen most often in the last 16 timer interrupts */
 static uint64_t gSamp[8][16];
@@ -52,8 +56,8 @@ extern uint64_t recount_thread_time_mach(struct thread *thread);
 static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"SpringBoard",
 	"backboardd",
-	"InputUI",
-	"kbd",
+	"locationd",
+	"AppStore",
 	"Spotlight",
 	"Preferences",
 	"wifid",
@@ -75,6 +79,8 @@ struct fuxi_cpu_row {
 	int64_t trap;
 	unsigned state;
 	int pri;
+	unsigned slide;
+	uint64_t fp;         /* fuxi r392: user frame pointer */
 	char tname[24];     /* fuxi: kernel thread name (thread_set_thread_name) */
 	uint64_t cont;      /* fuxi: continuation, unslid */
 };
@@ -245,9 +251,9 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 	task_t task = proc_task(p);
 	vm_map_t map = task ? get_task_map_reference(task) : NULL;
 	if (map) {
-		char line[400];
+		char line[560];
 		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
-		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
+		for (int depth = 0; depth < 24 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
 			uint64_t frame[2] = {0, 0};
 			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
 				break;
@@ -382,7 +388,7 @@ scan_proc(proc_t p, void *arg)
 			unsigned low = 0;
 			for (unsigned k = 1; k < 8; ++k) if (gCswTop[k].delta < gCswTop[low].delta) low = k;
 			if (d > gCswTop[low].delta) {
-				gCswTop[low].delta = d; gCswTop[low].pid = pid; gCswTop[low].tid = tid;
+				gCswTop[low].delta = d; gCswTop[low].pid = pid; gCswTop[low].tid = tid; gCswTop[low].fp = fp; gCswTop[low].pc = pc; gCswTop[low].slide = slide;
 				strlcpy(gCswTop[low].name, name ? name : "?", sizeof(gCswTop[low].name)); gCswTop[low].tn[0] = 0;
 				void *uth = get_bsdthread_info(thread); if (uth) { char tn[64] = ""; bsd_getthreadname(uth, tn); strlcpy(gCswTop[low].tn, tn, sizeof(gCswTop[low].tn)); }
 			}
@@ -405,6 +411,8 @@ scan_proc(proc_t p, void *arg)
 			crow.tid = tid;
 			crow.delta_mach = delta;
 			crow.pc = pc;
+			crow.fp = fp;
+			crow.slide = slide;
 			crow.trap = trap;
 			crow.state = st;
 			crow.pri = pri;
@@ -415,6 +423,10 @@ scan_proc(proc_t p, void *arg)
 
 		if (wr) {
 			wr->proc_delta_mach += delta;
+			if (!strcmp(kWatchedProcs[widx], "locationd") && gLoc && gLocCount < 32) {
+				gLoc[gLocCount].tid = tid; gLoc[gLocCount].pc = pc; gLoc[gLocCount].fp = fp; gLoc[gLocCount].delta = delta;
+				gLoc[gLocCount].trap = trap; gLoc[gLocCount].st = (unsigned)st; ++gLocCount; gLocPid = pid; gLocSlide = slide;
+			}
 			if (st & TH_RUN) {
 				++wr->running;
 			}
@@ -487,6 +499,8 @@ fuxi_stall_diag_tick(unsigned sec)
 	memset(&gSnap, 0, sizeof(gSnap));
 	memset(gSampBest, 0, sizeof(gSampBest));
 	memset(gCswTop, 0, sizeof(gCswTop));
+	gLocCount = 0;
+	if (!gLoc) gLoc = kalloc_data(32 * sizeof(*gLoc), Z_WAITOK | Z_ZERO);
 	if (&armcpu_sample[0][0]) for (unsigned c = 0; c < 8; ++c) for (unsigned k = 0; k < 16; ++k) gSamp[c][k] = armcpu_sample[c][k];
 	gSnap.gen = ++gSnapGen;
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
@@ -501,6 +515,13 @@ fuxi_stall_diag_tick(unsigned sec)
 		if (gCswTop[k].delta)
 			printf("[fuxi-csw] %u %s[%d] tid=%llu tn=%s\n", gCswTop[k].delta, gCswTop[k].name, gCswTop[k].pid,
 			    (unsigned long long)gCswTop[k].tid, gCswTop[k].tn);
+	for (unsigned k = 0; k < 8; ++k) {   /* fuxi r406 PROBE: a thread that wakes thousands of times a second: its user stack */
+		static unsigned shown;
+		if (gCswTop[k].delta > 5000 && gCswTop[k].pid && gCswTop[k].fp && shown++ < 24) {
+			printf("[fuxi-ui]   slide=0x%x pc=0x%llx\n", gCswTop[k].slide, (unsigned long long)gCswTop[k].pc);
+			fuxi_print_user_stack(gCswTop[k].name, gCswTop[k].pid, gCswTop[k].fp);
+		}
+	}
 	/* Top 5 CPU threads over the last interval (skipped on baseline gen==1) */
 	if (gSnap.gen > 1) {
 		for (unsigned i = 0; i < FUXI_TOP_CPU; ++i) {
@@ -515,6 +536,10 @@ fuxi_stall_diag_tick(unsigned sec)
 			printf("[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx tn=%s cont=0x%llx\n",
 			    i + 1, r->name, r->pid, (unsigned long long)r->tid, (unsigned long long)ms,
 			    r->state, r->pri, (long long)r->trap, (unsigned long long)r->pc, r->tname, (unsigned long long)r->cont);
+			if (r->pid && r->fp && ms >= 3500) {   /* fuxi r392 PROBE: a thread that never stops: its user stack */
+				static unsigned shown;
+				if (shown++ < 24) {printf("[fuxi-ui]   slide=0x%x\n", r->slide); fuxi_print_user_stack(r->name, r->pid, r->fp);}
+			}
 		}
 	}
 
@@ -537,6 +562,19 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 	printf("\n");
 
+	{
+		static unsigned blocked, dumps;
+		blocked = gLocCount && gLoc[0].trap != -47 ? blocked + 1 : 0;
+		if (blocked >= 4 && dumps < 3) {
+			++dumps; blocked = 0;
+			printf("[fuxi-loc] locationd[%d] main blocked, %u threads, slide=0x%x\n", gLocPid, gLocCount, gLocSlide);
+			for (unsigned k = 0; k < gLocCount; ++k) {
+				printf("[fuxi-loc] #%u tid=%llu st=0x%x trap=%lld cpu=%llums pc=0x%llx\n", k, (unsigned long long)gLoc[k].tid, gLoc[k].st,
+				    (long long)gLoc[k].trap, (unsigned long long)mach_to_ms(gLoc[k].delta), (unsigned long long)gLoc[k].pc);
+				if (gLoc[k].fp) fuxi_print_user_stack("locationd", gLocPid, gLoc[k].fp);
+			}
+		}
+	}
 	/* Watched UI processes: main thread + any hot helper thread */
 	for (unsigned i = 0; i < FUXI_WATCHED; ++i) {
 		const struct fuxi_watch_row *w = &gSnap.watched[i];
@@ -567,7 +605,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		if (w->fx[0]) {
 			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
 		}
-		if (w->main_fp && w->main_trap == -47) {
+		if (w->main_fp && (w->main_trap == -47 || !strcmp(kWatchedProcs[i], "AppStore"))) {
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
 		}
 		if (gSnap.gen > 1 && w->has_hot) {

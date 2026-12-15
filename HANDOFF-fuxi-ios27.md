@@ -1,7 +1,7 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 完整交接文档
 
-> **更新时间**：2026-12-13（截至 **Round 323**）  
-> **最新里程碑**：`coreservicesd` 零崩溃 ✅ / 天气 App 快速加载 ✅ / 股市 App 行情正常加载 ✅ / APNs 消息推送正常接收 ✅ / 第三方 App 内 WKWebView 网页正常加载 ✅ / 哔哩哔哩 App 内（OpenGL ES）视频正常播放 ✅ / Iris VPU 硬件解码 ✅ / GPU 调频 + ACD + 关闭 500 µs 关中断 panic，动画帧率约 97～107 fps 且不再卡死 ✅ / 无人值守 USB 控制与帧率测试脚本 ✅  
+> **更新时间**：2026-12-15（截至 **Round 415**，当前最好的镜像为 **Round 415**；**Round 413 不要启动**，SpringBoard 会循环崩溃）  
+> **最新里程碑**：GPU 驱动换成 NativeMetal ✅ / 抖音视频正常播放 ✅ / 自动旋转、指南针 ✅ / 横屏与亮度 ✅ / UEFI 支持按键 ✅ / 手电筒底层硬件已点亮（UI 入口待接通）/ 相机 4 颗传感器已上电识别  
 > **工作目录**：`/Users/kerfand/UniXNU-Fuxi-iOS27`  
 > **设备仓库**：`/Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi`（推送用远程 `kerfand`: `https://github.com/Kerfand/UniXNU-fuxi.git`；`mrioosts`: `https://github.com/Mrioosts/UniXNU-fuxi.git`，Kerfand 账号无推送权限）  
 > **本文档有两份内容相同的副本**：`/Users/kerfand/UniXNU-Fuxi-iOS27/HANDOFF-fuxi-ios27.md` 与 `UniXNU-fuxi/HANDOFF-fuxi-ios27.md`，修改时两份一起改。
@@ -79,7 +79,7 @@
 | **GPU 调频、帧率与卡死** | 1. 根因一：GPU 一直停在开机投票的 220 MHz（`gpuOn()` 里 `perf=1`、DCVS 关）。现改为 `perf=8`（680 MHz），`gpu-dcvs` 默认 1；<br>2. 根因二：475 MHz 以上会死机，因为 `gVoteInputs.enable_acd` 为 0，现置 1；<br>3. 根因三：多次“卡死”其实是 DEVELOPMENT 内核的“关中断超过 500 µs 即 panic”检查（`board.toml` 里的 `interrupt-masked-debug-mode=0` 没进到实际启动参数），新增 `patches/xnu/fuxi-interrupt-masked-off.patch` 把默认值改为关闭；<br>4. `CpuFreqProbe.cpp` 有画面时 CPU 频率下限 60%→100%。<br>结果：开 DCVS 后不再卡死；空闲 GPU 降到 348 MHz，动画时 680 MHz；无人值守测试动画帧率约 97～107 fps |
 | **异常进程处理** | `com.apple.airplayd` 每次开机 SIGSEGV 反复重启十余次，已加入 `BootWatchdogPolicy.c` 的 `lite_jobs` 禁用（与 Apple ID / App Store / FairPlay 无关） |
 | **`coreservicesd` 零崩溃** | 根因：`fuxi-bindfs-vol-uuid.patch` 让所有 `/private/preboot/Cryptexes/*` 返回 `/private/preboot` 的 `fsid`，`coreservicesd` 用 `getfsstat()` 建 `FileIDTree` 时因重复 `fsid` 触发 `SIGABRT`。修复：在 `native_reported_fsid()` 中对 `proc_selfname() == "coreservicesd"` 返回真实唯一 `fsid`，其余进程保持统一 `fsid`（不影响 LaunchServices / WKWebView / App Store）。实测开机 0 崩溃 |
-| **天气 App 正常快速加载** | 合入 `mrioosts/main` `153a530`（`-[NBFunctionConstant required]`）与 `1816d43`（`XR10 -> MTLPixelFormatRGBA16Float`）到 `scripts/build-fuxi-gpu-addon.py`；将 `Weather` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`，消除 `AMSMescal` 硬件签名超时。实测天气数据正常且快速加载 |
+| **天气 App 正常快速加载** | 合入 `mrioosts/main` `153a530`（`-[NBFunctionConstant required]`）与 `1816d43`（`XR10 -> MTLPixelFormatRGBA16Float`）到 `scripts/build-fuxi-gpu-addon.py`；将 `Weather` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`，消除 `AMSMescal` 硬件签名超时。实测天气数据正常且快速加载 <br>**仅适用于 m2v 驱动；换 NativeMetal 后又有问题，见 4.2 的 1b** |
 | **股市 App 行情正常加载** | 根因：`Stocks` 报 `HTTP 401`（缺少 `AMSMescal` 签名）。将 `Stocks` / `StocksWidget` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`。实测股市行情已可正常加载 |
 | **APNs 消息推送（`apsd`）** | 参考 `GIT-LINCC/nx789j-hakios-ios26` Stage 3 方案：通过 `mint_macos_apns_identity.sh` 在 Mac 签发 1 年期可导出 Apple iPhone Device CA 客户端证书 `apns_identity.p12`（有效至 2027-12-13），放入 `gpuaddon` 的 `bluetooth-lib/`（挂载在 `/usr/lib/apns_identity.p12`，沙盒内可读）；`fuxi-appleid-compat-inject.patch` 注入 `apsd`，`FuxiAppleID.mm` 新增 `kRoleApsd` hook `APSIdentityUtilities` 与 `APSKeychainClientIdentityProvider`。实测可正常接收推送消息 |
 | **无人值守测试** | 内核 USB 控制通道支持截图、点按、滑动、状态、重启回 fastboot；`work/fuxi-boot.sh`、`work/fuxi-ctl.py`、`work/fuxi-fpsrun.sh`、`work/fuxi-fpsbench.py` 可自动启动、解锁、跑帧率测试（见 6.6） |
@@ -89,12 +89,14 @@
 
 | 编号 | 模块 | 现状与根因 | 下一步建议 |
 | --- | --- | --- | --- |
-| **1** | **抖音 App 内视频停在封面** | 哔哩哔哩已正常；抖音仍只显示封面。用户要求暂缓 | 用 `FuxiGLProbe` 注入抖音进程，看它走 OpenGL ES 还是 Metal / AVPlayer，再对照哔哩哔哩的修复逐层排查 |
+| **1** | **整机概率定住** | 运行约 4～12 分钟后画面定住、串口立即停止且没有 panic，随后 Gunyah 看门狗重启回 fastboot。根因未知；各次最后一行日志没有共同点，温度、内存与正常运行时相同 | 在 ramoops 区（`0xa7000000`）留一份重启后仍在的记录：每核最后一次中断、被打断的 PC、看门狗 bark 时的栈，下次启动时打印 |
+| **1b** | **天气 App 卡死 / 闪退** | 换成 NativeMetal 后，`custom_mesh_vert`（可能还有 `particle_quad_vert`）翻译失败：`Cmp missing SSA operand`（指针比较未处理） | 给 `host/nmt` 加函数常量输入，在 Mac 上复现后修 `air_to_nir.cpp` |
 | **2** | **帧率还差一点稳定 100+** | 约 25% 的帧晚一个 vsync（16.7 ms），与 GPU/CPU 频率无关（615 与 680 MHz 结果相同），也不是缓冲区槽位抖动（`evict 0`）。怀疑是显示缓冲区归还时机（shown + pending + staged 三级流水） | 在 `NativeLegacyDisplay.cpp` 给缓冲区归还加时间戳探针，确认后再改；r311 加的 2 ms vsync 提前量无效果，可撤掉 |
-| **3** | **传感器（自动旋转 / 自动亮度 / 指南针）** | `FuxiSensorProbe.cpp` 的 5 步 FastRPC 握手已成功，但收到第一个反向 RPC 回复后卡死；`HidInputProbe.cpp` 第 186 行 `fuxi_sensor_probe()` 已注释（round 214）。用户要求暂缓 | 取消注释后定位反向 RPC 冻结点 → 让 QRTR `0x190` 上线 → 写 `FuxiHidSensors` |
-| **4** | **相机** | 只做过评估（前后摄、各焦段、1080p/4K 30/60fps），未开始 | 从 `mrioosts/main` 的 Phase 1 HAL 起步 |
+| **3** | **自动亮度** | 自动旋转、指南针已可用；光线数据已到系统，但没有证据表明 CoreBrightness 在使用 | 看 `fx-als.inc` 是否生效、设置里是否出现开关 |
+| **4** | **手电筒（轻量路线）** | **底层硬件已实机点亮 ✅**：`FuxiHaptics.cpp` 已集成 PM8550 4CH 闪光灯驱动（SID `0x01`, `0xee00`, `apid=591`, `type=0x18`, `subtype=0x7`），`round329` 实机闪灯确认（`[fuxi-torch] on level=30 ma=76 itarg=14 ok=1`）；`ShengAudioService.cpp` 已新增 selector `9` 供用户态调用。<br>**未完成**：iOS 27 `SpringBoard` 锁屏/控制中心手电筒 UI 按钮未触发我们 hook 的 `AVFlashlight` / `SBUIFlashlightController` 方法（`FuxiAppleID.mm` 中 `kRoleTorch`） | 用 `nm`/`otool` 或日志确认 iOS 27 锁屏与控制中心手电筒实际调用的类/进程与方法，转发到 `ShengAudioService` selector `9`（`fuxi_torch_set(0..100)`） |
+| **5** | **相机（前后 4 颗传感器上电与初始化）** | **已确认真实小米 13 (`fuxi`) 硬件拓扑（来自 `work/dtbo/e4.dts`，注意 `e51.dts` 是 `socrates` 不是 `fuxi`！）**：<br>- 无外置 WL2866D，全部走 PMIC RPMh VRM（`bobb1/2`, `ldoc1/2`, `ldob11/14/16`, `ldom1..5/7`）+ 4 路固定 GPIO LDO（主摄 AVDD1=GPIO 69、AVDD2=GPIO 66；长焦 AVDD=GPIO 57；超广角 AVDD=GPIO 91）。<br>- 4 颗传感器映射：后置主摄 `cam-sensor0` (IMX800, `CCI0 M1` GPIO 112/113, `MCLK2` GPIO 102, RST 118)；前置 `cam-sensor1` (OV32C, `CCI1 M1` GPIO 0/1, `MCLK4` GPIO 104, RST 120)；后置超广角 `cam-sensor2` (OV13B10, `CCI0 M0` GPIO 110/111, `MCLK1` GPIO 101, RST 117)；后置长焦 `cam-sensor3` (S5K3K1, `CCI1 M0` GPIO 114/115, `MCLK3` GPIO 103, RST 119)。<br>- **已跑通**：SM8550 Titan Top GDSC + 全部 3 路 CCI（`cci0/1/2`, `v=0x10070000`）已上电复位成功（`FuxiCamSensorProbe.cpp`）；已临时从 `build-fuxi-touch-hid-27.py` 排除未启用的 `FuxiSensorProbe.cpp` 腾出 `__TEXT` 空间。<br>- **当前卡点**：`AudioProbe.cpp` 的 `fuxi_cam_vrm_enable()` 一次投票 12 路 VRM 时触发 18s 看门狗/PMIC 重启，已改为每路独立 `AppsSmmuLock` + 逐路日志（未编完即按用户要求停止）。<br>- **参考仓库**：`MiCode/Xiaomi_Kernel_OpenSource` (`fuxi-t-oss`)、`Mrioosts/UniXNU-fuxi`（Phase 1 虚拟相机 HAL）、`scyx2611/fuxi-ios` | 先逐路定位 `fuxi_cam_vrm_enable()` 中哪一路 VRM 触发重启，打通 4 颗传感器供电并在 `FuxiCamSensorProbe.cpp` 读出 4 颗 Chip ID 完成初始化 |
 | **5** | **基带** | 曾合并 `yigezhong011-ops` 的基带代码尝试，后按要求去除，`UniXNU/drivers/QcomBaseband` 未启用。**不要动** | 等用户指示 |
-| **6** | **m2v 全面换成 NativeMetal** | 尝试过（`work/NativeMetal`），进系统黑屏，已改回当前的 `NativeAdrenoMetal` + m2v 方案，并合并了上游可合并的优化 | 暂缓 |
+| **6** | **m2v 换成 NativeMetal** | **已完成（r350 起默认）**：基于 FoXLinne 的移植，补丁 `upstream-patches/NativeMetal.patch`，构建脚本 `scripts/nativemetal/` | — |
 | **7** | **Wi-Fi “隐私警告”** | 未实现随机 MAC，设置页提示，不影响上网 | 在 `Ath12kWifi` 实现 MAC 变更 |
 | **8** | **文件 App 闪退** | `TNode::GetNodeFromPath` 返回 NULL | 按需排查 |
 

@@ -1,9 +1,18 @@
 # XnuPrelink: changes against https://github.com/UniXNU/XnuPrelink.git @ 34c80648e10bb08c13c44502e165fab37342049f (merge-base with origin/main)
 # apply: git -C <checkout of 34c80648e10bb08c13c44502e165fab37342049f> apply XnuPrelink.patch
 diff --git a/fileset_layout.py b/fileset_layout.py
-index 384818e..a3cdbb8 100644
+index 384818e..ca14ba8 100644
 --- a/fileset_layout.py
 +++ b/fileset_layout.py
+@@ -112,7 +112,7 @@ class Layout:
+         # The old kernel boot segment and prelink XML are replaceable, provided
+         # no retained kext uses them. Move XML into its own mapping below.
+         if code_end > self.roots['__DATA']['va']:
+-            raise ValueError('Native code would collide with collection data')
++            raise ValueError(f'Native code would collide with collection data: code ends {code_end:#x}, data at {self.roots["__DATA"]["va"]:#x} (over by {code_end - self.roots["__DATA"]["va"]:#x})')
+         self.roots.pop('__TEXT_BOOT_EXEC', None)
+         code['size'] = code['filesize'] = code_end - code['va']
+         self.reserve('__DATA', self.roots['__DATA']['va'])
 @@ -231,7 +231,8 @@ class Layout:
              if begin % PAGE:
                  raise ValueError('Unaligned native segment')

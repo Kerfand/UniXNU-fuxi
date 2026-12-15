@@ -7,6 +7,8 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
+extern "C" int fuxi_torch_set(int level_pct);
+
 namespace {
 constexpr uint64_t kSpmiCore = 0x0c400000ULL;
 constexpr uint64_t kSpmiCnfg = 0x0c42d000ULL;
@@ -17,6 +19,17 @@ constexpr uint16_t kSidCfg  = 0x7f0u;  // PM8550B SID 7, HAPTICS_CFG (0xf000)
 constexpr uint16_t kSidPtn  = 0x7f1u;  // PM8550B SID 7, HAPTICS_PATTERN (0xf100)
 constexpr uint16_t kSidHbst = 0x7f2u;  // PM8550B SID 7, HAP_BOOST (0xf200)
 constexpr uint16_t kSidSdam = 0x09du;  // PMK8550 SID 0, hap_cfg_sdam (0x9d00, PBS hBoost control)
+constexpr uint16_t kSidFlash = 0x1eeu; // PM8550 SID 1, FLASH_LED (0xee00, 4-ch)
+
+// PM8550 4CH FLASH_LED registers (0xee00)
+constexpr uint8_t kFlashTypeReg       = 0x04;
+constexpr uint8_t kFlashSubtypeReg    = 0x05;
+constexpr uint8_t kFlashChanTimerBase = 0x3e;
+constexpr uint8_t kFlashItargetBase   = 0x42;
+constexpr uint8_t kFlashModuleEnReg   = 0x46;
+constexpr uint8_t kFlashIresReg       = 0x49;
+constexpr uint8_t kFlashChanStrobeBase = 0x4a;
+constexpr uint8_t kFlashChanEnReg     = 0x4e;
 
 // PMK8550 hap_cfg_sdam PBS registers (0x9d00)
 constexpr uint8_t kPbsArgReg     = 0x42;
@@ -80,8 +93,10 @@ bool spmiWait(volatile uint32_t *ch) {
 }
 
 Region gObs, gChn;
-int gApidCfg = -1, gApidPtn = -1, gApidHbst = -1, gApidSdam = -1;
+int gApidCfg = -1, gApidPtn = -1, gApidHbst = -1, gApidSdam = -1, gApidFlash = -1;
 bool gReady = false;
+bool gTorchReady = false;
+int gTorchLevel = 0;
 bool gPlaying = false;
 uint32_t gCurAmp = 0;
 uint64_t gStopDeadline = 0;
@@ -171,7 +186,8 @@ bool initHardware() {
         return false;
     }
     const uint32_t count = core.va[0x4 / 4] & 0x7ffu;
-    int cfgApid = -1, ptnApid = -1, hbstApid = -1, sdamApid = -1;
+    int cfgApid = -1, ptnApid = -1, hbstApid = -1, sdamApid = -1, flashApid = -1;
+    uint16_t flashPpid = 0;
     for (uint32_t i = 0; i < count && i < 1024; ++i) {
         const uint32_t map = core.va[(0x2000 + 4 * i) / 4];
         const uint16_t ppid = (uint16_t)((map >> 8) & 0xfffu);
@@ -180,17 +196,20 @@ bool initHardware() {
         if (ppid == kSidPtn && (ptnApid < 0 || owner == 0)) ptnApid = (int)i;
         if (ppid == kSidHbst && (hbstApid < 0 || owner == 0)) hbstApid = (int)i;
         if (ppid == kSidSdam && (sdamApid < 0 || owner == 0)) sdamApid = (int)i;
+        if (ppid == kSidFlash && (flashApid < 0 || owner == 0)) { flashApid = (int)i; flashPpid = ppid; }
+        else if (flashApid < 0 && (ppid & 0xffu) == 0xeeu) { flashApid = (int)i; flashPpid = ppid; }
     }
     core.map->release();
     cnfg.map->release();
 
     if (cfgApid < 0 || ptnApid < 0) {
-        IOLog("[fuxi-haptics] apid missing cfg=%d ptn=%d hbst=%d sdam=%d count=%u\n", cfgApid, ptnApid, hbstApid, sdamApid, count);
+        IOLog("[fuxi-haptics] apid missing cfg=%d ptn=%d hbst=%d sdam=%d flash=%d count=%u\n", cfgApid, ptnApid, hbstApid, sdamApid, flashApid, count);
         return false;
     }
     int hi = cfgApid > ptnApid ? cfgApid : ptnApid;
     if (hbstApid > hi) hi = hbstApid;
     if (sdamApid > hi) hi = sdamApid;
+    if (flashApid > hi) hi = flashApid;
     const uint32_t maxApid = (uint32_t)hi;
     if (!mapRegion(gObs, kSpmiObs, 0x20ull * (maxApid + 1)) ||
         !mapRegion(gChn, kSpmiChn, 0x1000ull * (maxApid + 1))) {
@@ -201,6 +220,15 @@ bool initHardware() {
     gApidPtn = ptnApid;
     gApidHbst = hbstApid;
     gApidSdam = sdamApid;
+    gApidFlash = flashApid;
+    if (gApidFlash >= 0) {
+        uint8_t fType = 0, fSub = 0;
+        (void)spmiRead(gApidFlash, kFlashTypeReg, &fType);
+        (void)spmiRead(gApidFlash, kFlashSubtypeReg, &fSub);
+        gTorchReady = (fType == 0x18u && fSub == 0x07u);
+        IOLog("[fuxi-torch] apid=%d ppid=0x%x type=0x%x subtype=0x%x ready=%d\n",
+              gApidFlash, flashPpid, fType, fSub, gTorchReady ? 1 : 0);
+    }
 
     uint8_t rev1 = 0, hwCfg = 0, fault = 0, hpwr = 0;
     uint8_t hRev = 0, hFol = 0, hEn = 0, hSt4 = 0;
@@ -279,6 +307,41 @@ extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
     IOLockWakeup(gLock, &gStopDeadline, false);
     IOLockUnlock(gLock);
     return 0;
+}
+
+extern "C" int fuxi_torch_get(void) {
+    return gTorchLevel;
+}
+
+extern "C" int fuxi_torch_set(int level_pct) {
+    if (!gTorchReady || !gLock || gApidFlash < 0) return -1;
+    if (level_pct < 0) level_pct = 0;
+    if (level_pct > 100) level_pct = 100;
+    IOLockLock(gLock);
+    bool ok = true;
+    if (level_pct == 0) {
+        ok = ok && spmiWrite(gApidFlash, kFlashChanEnReg, 0x00);
+        ok = ok && spmiWrite(gApidFlash, kFlashModuleEnReg, 0x00);
+        gTorchLevel = 0;
+        IOLog("[fuxi-torch] off ok=%d\n", ok ? 1 : 0);
+    } else {
+        // Safe continuous torch current: 25..200 mA per channel (ch0 + ch1)
+        const uint32_t ma = 25u + ((uint32_t)(level_pct - 1) * 175u) / 99u;
+        const uint8_t itarg = (ma > 5u) ? (uint8_t)(ma / 5u - 1u) : 0u;
+        ok = ok && spmiWrite(gApidFlash, kFlashChanEnReg, 0x00);
+        ok = ok && spmiWrite(gApidFlash, kFlashModuleEnReg, 0x80);
+        ok = ok && spmiWrite(gApidFlash, kFlashIresReg, 0x0f); // 5 mA/step for 4CH
+        for (uint8_t ch = 0; ch < 2; ++ch) {
+            ok = ok && spmiWrite(gApidFlash, (uint8_t)(kFlashItargetBase + ch), itarg);
+            ok = ok && spmiWrite(gApidFlash, (uint8_t)(kFlashChanTimerBase + ch), 0x00);
+            ok = ok && spmiWrite(gApidFlash, (uint8_t)(kFlashChanStrobeBase + ch), 0x01); // SW strobe, active-high
+        }
+        ok = ok && spmiWrite(gApidFlash, kFlashChanEnReg, 0x03); // enable ch0 + ch1
+        gTorchLevel = level_pct;
+        IOLog("[fuxi-torch] on level=%d ma=%u itarg=%u ok=%d\n", level_pct, ma, itarg, ok ? 1 : 0);
+    }
+    IOLockUnlock(gLock);
+    return ok ? 0 : -1;
 }
 
 extern "C" void fuxi_haptics_probe(void) {

@@ -180,3 +180,20 @@ void sheng_fw_close(void *handle)
     if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
     IOFreeType(fw, struct sheng_fw);
 }
+
+#include <sys/sysctl.h>
+
+extern int fuxi_torch_get(void);
+extern int fuxi_torch_set(int level_pct);
+
+static int sysctl_fuxi_torch SYSCTL_HANDLER_ARGS
+{
+    int val = fuxi_torch_get();
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    return fuxi_torch_set(val) == 0 ? 0 : EIO;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, fuxi_torch,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_fuxi_torch, "I", "Xiaomi 13 (fuxi) PM8550 flash LED torch level (0..100)");

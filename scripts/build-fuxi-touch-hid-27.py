@@ -151,7 +151,8 @@ def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
             cmd.append(value)
         i += 1
     # round 70: -Os for every board object; the iris VPU code (~100 KiB) no longer fit below the collection data at -O2
-    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
+    # fuxi r352: -Oz (the sensors stack did not fit at -Os)
+    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
     if is_cpp:
         cmd += ['-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
@@ -257,7 +258,77 @@ def main():
     new_edge = 'static const int32_t kEdgeX=72*65536/1080,kEdgeY=96*65536/2400;'  # Mrioosts e27f9ab: 24 pt back edge, 32 pt Home edge
     require(old_edge in nhi_src_text, 'NativeHidInput.cpp missing expected kEdgeX/kEdgeY line')
     staged_nhi = OUT / 'NativeHidInput.cpp'
-    staged_nhi.write_text(nhi_src_text.replace(old_edge, new_edge, 1))
+    nhi_src_text = nhi_src_text.replace(old_edge, new_edge, 1)
+    # fuxi r353: a sensor mode. Each ADSP sensor (FuxiSensorsHidLog.c) is one more virtual IOHIDDevice of this class, so it reuses the
+    # verified IOHIDDevice bindings; IOHIDEventDriver parses its Sensor-page descriptor into accelerometer/gyro/compass/proximity events.
+    def sensor_patch(text, old, new):
+        require(text.count(old) == 1, f'NativeHidInput.cpp sensor patch anchor: {old[:60]}')
+        return text.replace(old, new, 1)
+    nhi_src_text = sensor_patch(nhi_src_text, 'class NativeHidInput : public IOHIDDevice {',
+        'extern "C" const uint8_t *fuxi_sensor_descriptor(int kind,size_t *length);\n'
+        'extern "C" void fuxi_sensor_hid_feature(int kind,const uint8_t *report,uint32_t length);\n'
+        'extern "C" const char *fuxi_sensor_product(int kind);\n'
+        'extern "C" void fuxi_sensor_hid_set_sink(int kind,void (*sink)(void *,const uint8_t *,uint32_t),void *context);\n'
+        'extern "C" IOReturn fuxi_spu_client_open(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **);\n'
+        'class NativeHidInput : public IOHIDDevice {')
+    nhi_src_text = sensor_patch(nhi_src_text, '    void setTouchOnly() {touchOnly=true;}',
+        '    int sensorKind=-1;\n'
+        '    static IOReturn sensorAction(OSObject *owner,void *a0,void *a1,void *,void *) {\n'
+        '        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);\n'
+        '        IOBufferMemoryDescriptor *m=self?IOBufferMemoryDescriptor::withBytes(a0,(vm_size_t)(uintptr_t)a1,kIODirectionNone):nullptr;\n'
+        '        if(m){self->submitReport(m);m->release();}\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n'
+        '    static void sensorNotify(void *context,const uint8_t *report,uint32_t length) {\n'
+        '        NativeHidInput *self=static_cast<NativeHidInput *>(context);\n'
+        '        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::sensorAction,self,(void *)report,(void *)(uintptr_t)length);\n'
+        '    }\n'
+        '    void setSensor(int kind) {sensorKind=kind;}\n'
+        # fuxi r392: CoreMotion opens the AppleSPULib plug-in on the orientation device (FuxiSpuClient.cpp)
+        # r394: the event driver's feature report (iOS's report interval)
+        '    IOReturn setReport(IOMemoryDescriptor *report,IOHIDReportType type,IOOptionBits options) override {\n'
+        '        if(sensorKind<0)return IOHIDDevice::setReport(report,type,options);\n'
+        '        uint8_t r[16]={};const IOByteCount n=report?report->getLength():0;\n'
+        '        if(type!=kIOHIDReportTypeFeature || !n || n>sizeof r)return kIOReturnUnsupported;\n'
+        '        if(report->prepare()!=kIOReturnSuccess)return kIOReturnVMError;\n'
+        '        report->readBytes(0,r,n);report->complete();fuxi_sensor_hid_feature(sensorKind,r,(uint32_t)n);return kIOReturnSuccess;\n'
+        '    }\n'
+        '    IOReturn newUserClient(task_t task,void *security,UInt32 type,OSDictionary *properties,IOUserClient **handler) override {\n'
+        '        if(sensorKind==6 && type==0x61736864)return fuxi_spu_client_open(this,task,security,type,properties,handler);\n'
+        '        return IOHIDDevice::newUserClient(task,security,type,properties,handler);\n'
+        '    }\n'
+        '    void setTouchOnly() {touchOnly=true;}')
+    nhi_src_text = sensor_patch(nhi_src_text, 'OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}',
+        'OSString *newTransportString() const override {return OSString::withCString(sensorKind>=0?"ADSP":touchOnly?"SPI":"Virtual");}')
+    nhi_src_text = sensor_patch(nhi_src_text, 'OSString *newProductString() const override {return OSString::withCString(touchOnly?',
+        'OSString *newProductString() const override {return OSString::withCString(sensorKind>=0?fuxi_sensor_product(sensorKind):touchOnly?')
+    nhi_src_text = sensor_patch(nhi_src_text, '        if(!out)return kIOReturnBadArgument;\n',
+        '        if(!out)return kIOReturnBadArgument;\n'
+        '        if(sensorKind>=0) {\n'
+        '            size_t n=0;const uint8_t *d=fuxi_sensor_descriptor(sensorKind,&n);\n'
+        '            *out=d?IOBufferMemoryDescriptor::withBytes(d,n,kIODirectionNone):nullptr;\n'
+        '            return *out?kIOReturnSuccess:kIOReturnNoMemory;\n'
+        '        }\n')
+    nhi_src_text = sensor_patch(nhi_src_text, '        inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;\n',
+        '        inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;\n'
+        '        if(sensorKind>=0) {\n'
+        '            setProperty("Built-In",true);\n'
+        '            if(sensorKind==4)setProperty("Placement",1u,32);\n'
+        '            if(sensorKind==6) {\n'
+        '                OSDictionary *types=OSDictionary::withCapacity(1);OSString *path=OSString::withCString("AppleSPU.kext/PlugIns/AppleSPULib.plugin");\n'
+        '                if(types && path && types->setObject("7ACF5332-1A35-4893-87CB-BA64E1887FAE",path))setProperty("IOCFPlugInTypes",types);\n'
+        '                OSSafeReleaseNULL(types);OSSafeReleaseNULL(path);\n'
+        '                setProperty("NativeSandboxGrantProcess","backboardd,locationd");\n'
+        '            }\n'
+        '            if(!IOHIDDevice::start(provider))return false;\n'
+        '            fuxi_sensor_hid_set_sink(sensorKind,&NativeHidInput::sensorNotify,this);\n'
+        '            return true;\n'
+        '        }\n')
+    nhi_src_text = sensor_patch(nhi_src_text, '    void stop(IOService *provider) override {\n',
+        '    void stop(IOService *provider) override {\n'
+        '        if(sensorKind>=0){fuxi_sensor_hid_set_sink(sensorKind,nullptr,nullptr);IOHIDDevice::stop(provider);return;}\n')
+    nhi_src_text += '\nextern "C" IOService *native_hid_sensor_allocate(int kind) {NativeHidInput *device=new NativeHidInput;if(device)device->setSensor(kind);return device;}\n'
+    staged_nhi.write_text(nhi_src_text)
 
     # Compile NativeHidInput.cpp against public IOHIDFamily headers and verify exact V57AP PAC vtable.
     nhi_obj = OUT / 'NativeHidInput.o'
@@ -339,8 +410,8 @@ def main():
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     adsp_objects = []
-    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe', 'FuxiHaptics', 'FuxiCamSensorProbe'):
-        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=True)
+    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe', 'FuxiHaptics', 'FuxiCamSensorProbe', 'FuxiSensorsRpc'):
+        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem in ('FuxiCamSensorProbe', 'FuxiSensorsRpc', 'AdspProbe') else []), is_cpp=True)
         adsp_objects.append(OUT / (stem + '.o'))
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -352,13 +423,22 @@ def main():
          '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
     adsp_objects.append(OUT / 'ShengAudioService.late.o')
     for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth',
-                 'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
-        compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
+                 'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c', 'SensorsRpc', 'SensorsPack',
+                 'SensorsSsc', 'SensorsPb', 'SensorsCore', 'SensorsFixed', 'SensorsOrient', 'SensorsHid', 'FuxiSensorsHidLog', 'SensorsCompassStub'):
+        # fuxi r343: the sensors service at -Oz (the native code region is nearly full)
+        compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem.startswith('Sensors') or stem == 'FuxiSensorsHidLog' or stem in ('ShengAudioReach', 'QcomGlink', 'ShengGpr') else []), is_cpp=False)
         adsp_objects.append(OUT / (stem + '.o'))
     # the firmware reader goes through the VFS: BSD flags
     bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
     adsp_objects.append(OUT / 'AdspFirmware.o')
+    # fuxi r351: the SSC sensors manager (scyx2611/fuxi-ios fuxi_sensors.c) goes through the VFS and the BSD headers as well
+    compile_from_record(bsd_rec, pkg / 'fuxi_sensors.c', OUT / 'fuxi_sensors.o', extra=adsp_inc + ['-Oz'], is_cpp=False)
+    adsp_objects.append(OUT / 'fuxi_sensors.o')
+    compile_from_record(cxx_rec, pkg / 'FuxiSpuClient.cpp', OUT / 'FuxiSpuClient.o', extra=adsp_inc + ['-Oz'], is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiSpuClient.cpp', OUT / 'FuxiSpuClient.o', OUT / 'FuxiSpuClient.late.o'])
+    adsp_objects.append(OUT / 'FuxiSpuClient.late.o')
 
     # Video (round 70): sheng's QcomIris (the SM8550 iris VPU, the same block on fuxi), its decoder device and VideoToolbox's
     # paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.
@@ -367,10 +447,10 @@ def main():
         str(iris), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
     plat = ROOT / 'kits/Sm8550Platform'
     for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
-        compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'), extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os'], is_cpp=False)
+        compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'), extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz'], is_cpp=False)
         video_objects.append(OUT / (stem + '.o'))
     iris_inc = ['-I', pkg, '-I', iris / 'include', '-I', iris / 'kernel', '-I', iris / 'shim', '-I', iris / 'deps/linux/drivers/media/platform/qcom/iris',
-                '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os']
+                '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz']
     for src in (pkg / 'VideoProbe.cpp', pkg / 'VideoToolboxProbe.cpp', iris / 'kernel/IrisMedia.cpp', iris / 'kernel/VtHost.cpp', iris / 'kernel/VtParavirt.cpp'):
         compile_from_record(cxx_rec, src, OUT / (src.stem + '.o'), extra=iris_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -383,7 +463,7 @@ def main():
     require((qbt / 'include/qbt.h').is_file(), f'missing {qbt}/include/qbt.h (QcaBluetooth)')
     bt_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qca-bluetooth.py'),
         str(qbt), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
-    bt_inc = ['-I', pkg, '-I', qbt / 'include', '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
+    bt_inc = ['-I', pkg, '-I', qbt / 'include', '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-Wno-error', '-w']
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
     bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c: built by build-sheng-source-storage.py
 

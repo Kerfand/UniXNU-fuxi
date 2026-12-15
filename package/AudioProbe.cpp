@@ -1246,17 +1246,16 @@ void rpcReceive(void *ctx, const uint8_t *data, uint32_t length) {
         RpcRsp r;
         memcpy(&r, data, sizeof r);
         if (r.ctx == 0x3a3) __atomic_store_n(&gRpcRet, r.ret, __ATOMIC_RELEASE);
-        IOLog("fuxi audio rpc: rx len %u ctx %#llx ret %#x flags %#x\n",
-              length, (unsigned long long)r.ctx, (unsigned)r.ret, r.flags);
-    } else {
-        IOLog("fuxi audio rpc: rx len %u\n", length);
+        if (r.ctx == 0x3a3)   // fuxi r343: the channel also carries the sensors PD's traffic; log only the audio PD's answer
+            IOLog("fuxi audio rpc: rx len %u ctx %#llx ret %#x flags %#x\n",
+                  length, (unsigned long long)r.ctx, (unsigned)r.ret, r.flags);
     }
 }
 void startAudioPd() {
     static const ShengAdspClient client = {rpcState, rpcReceive};
     ShengAdspChannel *ch = nullptr;
     for (int i = 0; i < 900 && !ch; ++i) {
-        ch = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 4, 0, &client, nullptr);
+        ch = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 24, 0, &client, nullptr);   // fuxi r356: 24 intents (the sensors PD shares it; the reference sensors glue used 24)
         if (!ch) IOSleep(100);
     }
     if (!ch) {IOLog("fuxi audio rpc: no fastrpc channel\n"); return;}
@@ -1264,7 +1263,6 @@ void startAudioPd() {
     const int32_t up = __atomic_load_n(&gRpcUp, __ATOMIC_ACQUIRE);
     IOLog("fuxi audio rpc: channel up %d\n", (int)up);
     if (!up) return;
-    __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
     unsigned mask = 0;
     {
         AppsSmmuLock smmuLock;
@@ -1299,6 +1297,9 @@ void startAudioPd() {
     IOLog("fuxi audio rpc: create audiopd smmu %#x send %d rx %d ret %#x\n",
           mask, rc, (int)__atomic_load_n(&gRpcRx, __ATOMIC_ACQUIRE),
           (unsigned)__atomic_load_n(&gRpcRet, __ATOMIC_ACQUIRE));
+    // fuxi r351: the sensors service shares this channel; hand it over only once the audio PD is created (r346/r350: attaching
+    // the sensors PD while audiopd's create was in flight reset the phone)
+    __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
     map->release();
     md->release();
 }

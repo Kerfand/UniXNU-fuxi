@@ -1408,7 +1408,7 @@ void publishMetal() {
     // addon mount, and no Apple device identity (gpu,t8011 and the like) is claimed.
     // round 221: gpu-nm=1 publishes UniXNU NativeMetal (direct Metal -> PM4, no metal2vulkan/Turnip) instead of the m2v plugin.
     {
-        uint32_t nm = 0;
+        uint32_t nm = 1;   // fuxi r350: NativeMetal (FoXLinne iOS port) by default; gpu-nm=0 goes back to m2v
         PE_parse_boot_argn("gpu-nm", &nm, sizeof nm);
         accelerator->setProperty("MetalPluginName", nm == 1 ? "NativeAdrenoMetalNM" : "NativeAdrenoMetal");
         printf("[fuxi-gpu] metal plugin %s\n", nm == 1 ? "NativeAdrenoMetalNM (NativeMetal)" : "NativeAdrenoMetal (m2v)");
@@ -2067,6 +2067,16 @@ extern "C" void sheng_cpufreq_poll(void) __attribute__((weak));
 extern "C" volatile uint32_t native_legacy_direct[] __attribute__((weak));
 extern "C" volatile uint32_t native_legacy_swapstat[] __attribute__((weak));
 extern "C" volatile uint32_t native_legacy_anim[] __attribute__((weak));
+extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak));
+extern "C" volatile uint32_t native_thermal_over[3] __attribute__((weak));
+extern "C" volatile uint8_t native_legacy_cadence[2][1024] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_cadence_n[2] __attribute__((weak));
+extern "C" volatile uint64_t native_legacy_ev_t[128] __attribute__((weak));
+extern "C" volatile uint8_t native_legacy_ev_c[128] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_ev_n __attribute__((weak)), native_legacy_ev_stop __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_late[2][3] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_frame_info[8] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_present_lead_us __attribute__((weak));
 void fuxiStatThread(void *, wait_result_t) {
     host_cpu_load_info_data_t prev = {};
     mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
@@ -2089,6 +2099,30 @@ void fuxiStatThread(void *, wait_result_t) {
                 static uint32_t pa[4];
                 const uint32_t a0 = native_legacy_anim[0], a1 = native_legacy_anim[1], a2 = native_legacy_anim[2], a3 = native_legacy_anim[3];
                 if (a0 != pa[0]) printf("[fuxi-anim] %u fps over %u frames (late %u long %u)\n", a1 - pa[1] ? (uint32_t)((uint64_t)(a0 - pa[0]) * 1000000 / (a1 - pa[1])) : 0, a0 - pa[0], a2 - pa[2], a3 - pa[3]);
+                if (&native_legacy_cadence_n[0] && a0 - pa[0] > 60) for (int k = 0; k < 2; ++k) {   // fuxi r391 PROBE
+                    static uint32_t pc[2]; static char line[401];
+                    const uint32_t e = native_legacy_cadence_n[k]; uint32_t b = e - pc[k] > 400 ? e - 400 : pc[k], o = 0;
+                    for (; b != e; ++b) line[o++] = (char)native_legacy_cadence[k][b & 1023];
+                    line[o] = 0; pc[k] = e; printf("[fuxi-cad] %s %s\n", k ? "swap" : "flip", line);
+                }
+                if (&native_legacy_ev_n && native_legacy_ev_stop && native_legacy_ev_n >= native_legacy_ev_stop) {   // fuxi r394 PROBE: us since the previous event
+                    static char line[900]; int at = 0; const uint32_t e = native_legacy_ev_n;
+                    for (uint32_t i = e - 90; i != e && at < 880; ++i) {
+                        uint64_t ns = 0; absolutetime_to_nanoseconds(native_legacy_ev_t[i & 127] - native_legacy_ev_t[(i - 1) & 127], &ns);
+                        at += snprintf(line + at, sizeof line - at, "%llu%c ", ns / 1000, native_legacy_ev_c[i & 127]);
+                    }
+                    printf("[fuxi-ev] %s\n", line);
+                    native_legacy_ev_n = 0; native_legacy_ev_stop = 0;
+                }
+                if (&native_legacy_late[0] && a0 - pa[0] > 60) {   // fuxi r393 PROBE
+                    static uint32_t pl[2][3]; uint32_t v[2][3];
+                    for (int c = 0; c < 2; ++c) for (int k = 0; k < 3; ++k) {const uint32_t x = native_legacy_late[c][k]; v[c][k] = x - pl[c][k]; pl[c][k] = x;}
+                    for (int c = 0; c < 2; ++c) if (v[c][0]) for (int k = 1; k < 3; ++k) v[c][k] /= v[c][0];
+                    printf("[fuxi-late] on time %u: swap %u us after latch, fence %u us | late %u: swap %u us, fence %u us\n", v[0][0], v[0][1], v[0][2], v[1][0], v[1][1], v[1][2]);
+                    const volatile unsigned *fi = native_legacy_frame_info;
+                    printf("[fuxi-frame-info] clients %u mask %x swaps %u sent %u err %x period %u ns over %u us restarts %u lead %u us\n", fi[0], fi[1], fi[2], fi[3],
+                           fi[4], fi[5], fi[6], fi[7], native_legacy_present_lead_us);
+                }
                 pa[0] = a0; pa[1] = a1; pa[2] = a2; pa[3] = a3;
             }
             native_legacy_direct[4] = 0;
@@ -2118,6 +2152,9 @@ void fuxiStatThread(void *, wait_result_t) {
         printf("[fuxi-stat] cpu %llu%% (usr %llu%% sys %llu%%) | mem used %lluM / %lluM (free %llu act %llu inact %llu wired %llu compr %llu) | gpu busy %u%% %u MHz (lvl %u) | fps %u | cpufreq %s\n",
                (u + s) * 100 / all, u * 100 / all, s * 100 / all, totM - freeM, totM, freeM, actM, inactM, wireM, compM,
                native_gpu_dcvs[0] ? native_gpu_dcvs[4] : 0, kGpuMHz[lvl], lvl, fps, &native_cpufreq_row[0] ? native_cpufreq_row : "-");
+        if (&native_thermal_now[0]) printf("[fuxi-temp] %d %d %d %d %d %d %d %d mC | over %x %x %x\n", native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
+               native_thermal_now[3], native_thermal_now[4], native_thermal_now[5], native_thermal_now[6], native_thermal_now[7],
+               native_thermal_over[0], native_thermal_over[1], native_thermal_over[2]);   // r387
     }
 }
 void startFuxiStat() {

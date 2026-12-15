@@ -29,6 +29,7 @@ enum : unsigned {
     kRoleAnisette   = 1u << 5,
     kRoleMescal     = 1u << 6,
     kRoleApsd       = 1u << 7,
+    kRoleTorch      = 1u << 8,
 };
 
 static unsigned gRoles = kRoleNone;
@@ -73,6 +74,16 @@ static CFTypeRef fuxi_mg_copy_answer(CFStringRef key) {
             }
             if (val >= 0) {
                 return CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &val);
+            }
+        }
+    }
+    if ((gRoles & kRoleTorch) && key) {
+        char name[64];
+        if (CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8)) {
+            if (!strcmp(name, "FlashlightCapability") ||
+                !strcmp(name, "RearFacingCameraFlashCapability") ||
+                !strcmp(name, "camera-flash")) {
+                return CFRetain(kCFBooleanTrue);
             }
         }
     }
@@ -1055,6 +1066,7 @@ static void fuxi_swizzle(Class cls, const char *selName, IMP replacement, IMP *o
 static BOOL gHookedHactivate;
 
 static void fuxi_install_apsd_hooks(void);
+static void fuxi_install_torch_hooks(void);
 static void fuxi_install_hooks(void) {
     os_unfair_lock_lock(&gLock);
 
@@ -1122,6 +1134,9 @@ static void fuxi_install_hooks(void) {
 
     if (gRoles & kRoleApsd) {
         fuxi_install_apsd_hooks();
+    }
+    if (gRoles & kRoleTorch) {
+        fuxi_install_torch_hooks();
     }
     if (gRoles & kRoleMescal) {
         Class mescal = objc_getClass("AMSMescal");
@@ -1309,6 +1324,189 @@ static void fuxi_install_apsd_hooks(void) {
     }
 }
 
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+
+static float gFuxiTorchLevel = 0.0f;
+static bool gHookedAvfHas = false, gHookedAvfInit = false, gHookedAvfAvail = false, gHookedAvfOver = false;
+static bool gHookedAvfLevel = false, gHookedAvfOn = false, gHookedAvfOff = false, gHookedAvfSet = false;
+static bool gHookedAvfBeam = false, gHookedSbHas = false, gHookedSbAvail = false, gHookedSbOver = false;
+static bool gHookedSbSetLevel = false, gHookedSbOn = false, gHookedSbOff = false, gHookedSbPrivOn = false, gHookedSbPrivOff = false;
+static IMP gOrigAvfDummy = NULL;
+static void (*gOrigSbSetLevel)(id, SEL, NSUInteger) = NULL;
+static void (*gOrigSbOn)(id, SEL, id) = NULL;
+static void (*gOrigSbOff)(id, SEL, id) = NULL;
+static void (*gOrigSbPrivOn)(id, SEL) = NULL;
+static void (*gOrigSbPrivOff)(id, SEL) = NULL;
+static void fuxi_torch_write_sysctl(float level);
+
+static void fuxi_sb_privOn(id self, SEL _cmd) {
+    if (gOrigSbPrivOn) gOrigSbPrivOn(self, _cmd);
+    if (gFuxiTorchLevel <= 0.0f) gFuxiTorchLevel = 0.5f;
+    fuxi_torch_write_sysctl(gFuxiTorchLevel);
+}
+
+static void fuxi_sb_privOff(id self, SEL _cmd) {
+    if (gOrigSbPrivOff) gOrigSbPrivOff(self, _cmd);
+    gFuxiTorchLevel = 0.0f;
+    fuxi_torch_write_sysctl(0.0f);
+}
+
+static void fuxi_sb_setLevel(id self, SEL _cmd, NSUInteger level) {
+    if (gOrigSbSetLevel) gOrigSbSetLevel(self, _cmd, level);
+    float f = (level == 0) ? 0.0f : ((level >= 4) ? 1.0f : (float)level * 0.25f);
+    fuxi_torch_write_sysctl(f);
+}
+
+static void fuxi_sb_turnOn(id self, SEL _cmd, id reason) {
+    if (gOrigSbOn) gOrigSbOn(self, _cmd, reason);
+    if (gFuxiTorchLevel <= 0.0f) {
+        gFuxiTorchLevel = 0.5f;
+        fuxi_torch_write_sysctl(0.5f);
+    }
+}
+
+static void fuxi_sb_turnOff(id self, SEL _cmd, id reason) {
+    if (gOrigSbOff) gOrigSbOff(self, _cmd, reason);
+    gFuxiTorchLevel = 0.0f;
+    fuxi_torch_write_sysctl(0.0f);
+}
+
+static id fuxi_avf_init(id self, SEL _cmd) {
+    (void)_cmd;
+    // Bypass AVFlashlight's real -init (which calls _setupFlashlight and returns nil without a camera).
+    return self;
+}
+
+static BOOL fuxi_avf_beamWidthSupported(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static uint32_t gTorchConn = 0;
+
+static void fuxi_torch_write_sysctl(float level) {
+    if (level < 0.0f) level = 0.0f;
+    if (level > 1.0f) level = 1.0f;
+    int pct = (int)(level * 100.0f + 0.5f);
+    if (level > 0.0f && pct == 0) pct = 1;
+    // Try IOKit ShengAudioService selector 9 first (works inside SpringBoard sandbox)
+    static void *iokit = NULL;
+    typedef CFMutableDictionaryRef (*fn_match)(const char *);
+    typedef uint32_t (*fn_get)(uint32_t, CFDictionaryRef);
+    typedef int (*fn_open)(uint32_t, uint32_t, uint32_t, uint32_t *);
+    typedef int (*fn_call)(uint32_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+    typedef int (*fn_rel)(uint32_t);
+    static fn_match pMatch = NULL;
+    static fn_get pGet = NULL;
+    static fn_open pOpen = NULL;
+    static fn_call pCall = NULL;
+    static fn_rel pRel = NULL;
+    if (!iokit) {
+        iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (iokit) {
+            pMatch = (fn_match)dlsym(iokit, "IOServiceMatching");
+            pGet = (fn_get)dlsym(iokit, "IOServiceGetMatchingService");
+            pOpen = (fn_open)dlsym(iokit, "IOServiceOpen");
+            pCall = (fn_call)dlsym(iokit, "IOConnectCallScalarMethod");
+            pRel = (fn_rel)dlsym(iokit, "IOObjectRelease");
+        }
+    }
+    if (!gTorchConn && pMatch && pGet && pOpen) {
+        uint32_t svc = pGet(0, pMatch("ShengAudioService"));
+        if (svc) {
+            pOpen(svc, mach_task_self(), 0, &gTorchConn);
+            if (pRel) pRel(svc);
+        }
+    }
+    if (gTorchConn && pCall) {
+        uint64_t arg = (uint64_t)pct;
+        int kr = pCall(gTorchConn, 9, &arg, 1, NULL, NULL);
+        if (kr == 0) return;
+    }
+    (void)sysctlbyname("kern.fuxi_torch", NULL, NULL, &pct, sizeof(pct));
+}
+
+static BOOL fuxi_avf_hasFlashlight(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+
+static BOOL fuxi_avf_isAvailable(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+
+static BOOL fuxi_avf_isOverheated(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static float fuxi_avf_flashlightLevel(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return gFuxiTorchLevel;
+}
+
+static BOOL fuxi_avf_turnPowerOn(id self, SEL _cmd, NSError **outError) {
+    (void)_cmd;
+    if (outError) *outError = nil;
+    if (gFuxiTorchLevel <= 0.0f) {
+        [self willChangeValueForKey:@"flashlightLevel"];
+        gFuxiTorchLevel = 0.5f;
+        fuxi_torch_write_sysctl(gFuxiTorchLevel);
+        [self didChangeValueForKey:@"flashlightLevel"];
+    }
+    return YES;
+}
+
+static void fuxi_avf_turnPowerOff(id self, SEL _cmd) {
+    (void)_cmd;
+    [self willChangeValueForKey:@"flashlightLevel"];
+    gFuxiTorchLevel = 0.0f;
+    fuxi_torch_write_sysctl(0.0f);
+    [self didChangeValueForKey:@"flashlightLevel"];
+}
+
+static BOOL fuxi_avf_setFlashlightLevel(id self, SEL _cmd, float level, NSError **outError) {
+    (void)_cmd;
+    if (outError) *outError = nil;
+    if (level < 0.0f) level = 0.0f;
+    if (level > 1.0f) level = 1.0f;
+    [self willChangeValueForKey:@"flashlightLevel"];
+    gFuxiTorchLevel = level;
+    fuxi_torch_write_sysctl(level);
+    [self didChangeValueForKey:@"flashlightLevel"];
+    return YES;
+}
+
+static void fuxi_install_torch_hooks(void) {
+    Class avf = objc_getClass("AVFlashlight");
+    if (avf) {
+        Class avfMeta = object_getClass((id)avf);
+        if (avfMeta) fuxi_swizzle(avfMeta, "hasFlashlight", (IMP)fuxi_avf_hasFlashlight, &gOrigAvfDummy, &gHookedAvfHas, "+AVFlashlight.hasFlashlight");
+        fuxi_swizzle(avf, "init", (IMP)fuxi_avf_init, &gOrigAvfDummy, &gHookedAvfInit, "AVFlashlight.init");
+        fuxi_swizzle(avf, "isAvailable", (IMP)fuxi_avf_isAvailable, &gOrigAvfDummy, &gHookedAvfAvail, "AVFlashlight.isAvailable");
+        fuxi_swizzle(avf, "isOverheated", (IMP)fuxi_avf_isOverheated, &gOrigAvfDummy, &gHookedAvfOver, "AVFlashlight.isOverheated");
+        fuxi_swizzle(avf, "flashlightLevel", (IMP)fuxi_avf_flashlightLevel, &gOrigAvfDummy, &gHookedAvfLevel, "AVFlashlight.flashlightLevel");
+        fuxi_swizzle(avf, "turnPowerOnWithError:", (IMP)fuxi_avf_turnPowerOn, &gOrigAvfDummy, &gHookedAvfOn, "AVFlashlight.turnPowerOn");
+        fuxi_swizzle(avf, "turnPowerOff", (IMP)fuxi_avf_turnPowerOff, &gOrigAvfDummy, &gHookedAvfOff, "AVFlashlight.turnPowerOff");
+        fuxi_swizzle(avf, "setFlashlightLevel:withError:", (IMP)fuxi_avf_setFlashlightLevel, &gOrigAvfDummy, &gHookedAvfSet, "AVFlashlight.setFlashlightLevel");
+        fuxi_swizzle(avf, "beamWidthControlSupported", (IMP)fuxi_avf_beamWidthSupported, &gOrigAvfDummy, &gHookedAvfBeam, "AVFlashlight.beamWidth");
+    }
+    Class sb = objc_getClass("SBUIFlashlightController");
+    if (sb) {
+        Class sbMeta = object_getClass((id)sb);
+        if (sbMeta) fuxi_swizzle(sbMeta, "deviceSupportsFlashlight", (IMP)fuxi_avf_hasFlashlight, &gOrigAvfDummy, &gHookedSbHas, "+SBUIFlashlightController.supports");
+        fuxi_swizzle(sb, "isAvailable", (IMP)fuxi_avf_isAvailable, &gOrigAvfDummy, &gHookedSbAvail, "SBUIFlashlightController.isAvailable");
+        fuxi_swizzle(sb, "isOverheated", (IMP)fuxi_avf_isOverheated, &gOrigAvfDummy, &gHookedSbOver, "SBUIFlashlightController.isOverheated");
+        fuxi_swizzle(sb, "setLevel:", (IMP)fuxi_sb_setLevel, (IMP *)&gOrigSbSetLevel, &gHookedSbSetLevel, "SBUIFlashlightController.setLevel");
+        fuxi_swizzle(sb, "turnFlashlightOnForReason:", (IMP)fuxi_sb_turnOn, (IMP *)&gOrigSbOn, &gHookedSbOn, "SBUIFlashlightController.turnOn");
+        fuxi_swizzle(sb, "turnFlashlightOffForReason:", (IMP)fuxi_sb_turnOff, (IMP *)&gOrigSbOff, &gHookedSbOff, "SBUIFlashlightController.turnOff");
+        fuxi_swizzle(sb, "_turnPowerOn", (IMP)fuxi_sb_privOn, (IMP *)&gOrigSbPrivOn, &gHookedSbPrivOn, "SBUIFlashlightController._turnPowerOn");
+        fuxi_swizzle(sb, "_turnPowerOff", (IMP)fuxi_sb_privOff, (IMP *)&gOrigSbPrivOff, &gHookedSbPrivOff, "SBUIFlashlightController._turnPowerOff");
+    }
+}
+
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
     const char *prog = getprogname();
     gLog = os_log_create("org.unixnu.fuxi.appleid", "compat");
@@ -1335,6 +1533,9 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
     } else if (!strcmp(prog, "apsd")) {
         gRoles = kRoleApsd;
         fuxi_install_apsd_hooks();
+    } else if (!strcmp(prog, "SpringBoard")) {
+        gRoles = kRoleTorch;
+        fuxi_install_torch_hooks();
     }
     if (gRoles != kRoleNone) {
         os_log(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);

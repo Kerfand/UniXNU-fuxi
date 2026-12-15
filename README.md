@@ -22,6 +22,10 @@
 | Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳、消息推送 |
 | USB | ✅ | 工作正常、串口:重启、截图、触摸;Apple USB:连接爱思助手|
 | GPU | ✅ | 工作正常、最高频率、支持调频、最高120hz |
+| 传感器 | ⚠️ | 自动旋转、指南针可用；光线传感器有数据，自动亮度开关未确认 |
+| 第三方视频 | ⚠️ | 抖音正常；哔哩哔哩此前有概率黑屏，待复测 |
+| 天气 App | ⚠️ | 换用 NativeMetal 后会卡死或闪退，修复中 |
+| 稳定性 | ⚠️ | 概率整机定住，随后看门狗重启回 fastboot，排查中 |
 | Wi-Fi | ⚠️ | 正常上网、速率低、概率无法连接5G、概率连接上无法上网 |
 | 蓝牙 | ⚠️ | 扫描正常、但扫描慢、扫描到的设备数量少、配对等功能未测试 |
 | 亮度 | ⚠️ | 亮度调节正常、但息屏后亮度调节失效 |
@@ -44,9 +48,13 @@
   - ✅ **`coreservicesd` 零崩溃**：[patches/xnu/fuxi-bindfs-vol-uuid.patch](patches/xnu/fuxi-bindfs-vol-uuid.patch) 中 `native_reported_fsid()` 针对 `coreservicesd` 返回各 bindfs 挂载点的真实唯一 `fsid`，彻底消除开机后 `FileIDTree: volume for device id ... already exists` 导致的 `SIGABRT` 反复崩溃，同时保留其余进程的统一 `fsid`（不影响 LaunchServices / WKWebView / App Store）。
   - ✅ **天气与股市 App 正常加载**：合入 `mrioosts/main` 天气渲染修复（`-[NBFunctionConstant required]` 与 `XR10 -> MTLPixelFormatRGBA16Float`，[scripts/build-fuxi-gpu-addon.py](scripts/build-fuxi-gpu-addon.py)），并将 `Weather`、`Stocks`、`StocksWidget` 加入 `fuxi-appleid-compat-inject.patch` 与 `FuxiAppleID.mm` 的 `kRoleMescal`，消除 `AMSMescal` 签名超时与 `HTTP 401`。已真机实测天气快速加载、股市行情正常刷新。
   - ✅ **APNs 消息推送（`apsd`）**：参考 `GIT-LINCC/nx789j-hakios-ios26` Stage 3 方案，`fuxi-appleid-compat-inject.patch` 注入 `apsd`，`FuxiAppleID.mm` 新增 `kRoleApsd` hook `APSIdentityUtilities` 与 `APSKeychainClientIdentityProvider`，从 `/usr/lib/apns_identity.p12`（需用户自行在 Mac 签发 1 年期证书放入 `gpuaddon` 的 `bluetooth-lib/`，不入库）加载苹果签名客户端身份。已真机实测正常接收推送消息。
+  - ✅ **GPU 驱动换成 NativeMetal（r350 起默认）**：取代 `NativeAdrenoMetal` + `metal2vulkan`（`gpu-nm=0` 可切回）。移植脚本与说明见 [scripts/nativemetal/](scripts/nativemetal/)，对上游的改动见 [upstream-patches/NativeMetal.patch](upstream-patches/NativeMetal.patch)；着色器磁盘缓存由 [patches/xnu/fuxi-metal-cache-access.patch](patches/xnu/fuxi-metal-cache-access.patch) 放行。
+  - ✅ **抖音 App 视频**：画面只有纯色的根因是着色器把采样器写成内联常量（`inttoptr`），翻译器没有识别；现已正确解码，真机确认播放正常。
+  - ✅ **传感器（自动旋转 / 指南针）**：内核侧 `Sensors*.c` 通过 ADSP 取数，`fuxi-sensord` 在用户态发布指南针与光线传感器。校准文件需从自己的手机提取后用 [scripts/make-sensor-pack.py](scripts/make-sensor-pack.py) 打包，不入库。
   - 🚧 **进行中 / 未修复**：
-    - 传感器（自动旋转 / 自动亮度 / 指南针）：`FuxiSensorProbe` 共享 `AudioProbe` FastRPC 通道后 5 步握手已全部成功（`sensorspd` 已发回反向 RPC 请求），待完成反向 RPC 文件桥与 `FuxiHidSensors` 接入；
-    - 抖音 App 视频停在封面（哔哩哔哩已修复）；
+    - 整机概率定住（运行数分钟后），看门狗随后重启回 fastboot，根因未查明；
+    - 天气 App：GPU 驱动换成 NativeMetal 后，`custom_mesh_vert` 等着色器翻译失败，App 会卡死或闪退；
+    - 自动亮度：光线传感器数据已送到系统，自动亮度是否生效未确认；
     - Wi-Fi 随机 MAC（“专用无线局域网地址”）：当前未实现随机 MAC，设置页会显示“隐私警告”（不影响正常联网，概率出现该 bug）；
     - 文件 App (`com.apple.DocumentsApp`) 在 `-apfs_shared_datavolume` 下的 `TNode::GetNodeFromPath` 闪退。
   - 📖 **完整编译、打包、TrustCache、串口调试与交接指南见**：[HANDOFF-fuxi-ios27.md](HANDOFF-fuxi-ios27.md) 与 [porting.toml](porting.toml)。
