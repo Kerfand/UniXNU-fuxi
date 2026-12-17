@@ -21,7 +21,7 @@
 | Storage | ✅ | User data survives a restart |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS/MiPPS |
-| Baseband | ✅ | Reads IMEI 1/2 and the SIM card |
+| Baseband / SIM | ❌ | Experimental modem support has been removed from this branch |
 | Haptics | ✅ | Works, feels like stock |
 | Hardware video decoding | ✅ | Video playback |
 | Microphone | ✅ | Voice Memos recording |
@@ -35,13 +35,25 @@
 | Wi-Fi | ⚠️ | Works; slow, sometimes fails to join 5 GHz or has no internet after joining |
 | Bluetooth | ⚠️ | Scanning works but is slow and finds few devices; pairing is untested |
 | Brightness | ⚠️ | Adjustable; stops working after the screen has been off |
-| Camera | ⚠️ | Sensors power up and initialise |
+| Camera | ⚠️ | All four cameras have saved HEIC photos on device. See [camera status](#camera-status) |
 | Flashlight | ⚠️ | Hardware side done |
-| Mobile data | ❌ | Does not register on the network |
+| Mobile data | ❌ | Unavailable in this branch |
 
 ✅ works · ⚠️ works in part · ❌ does not work
 
 Other known issues: no randomized Wi-Fi MAC, so Settings shows a privacy warning; the Files app crashes.
+
+### Camera status
+
+On a Xiaomi 13 running iOS 27.0.1, the rear ultrawide (0.5×), main, telephoto and front cameras each saved HEIC photos. The ultrawide produced the most natural-looking images. Orientation and color still vary by camera, and autofocus is unfinished.
+
+In one 1080p recording test, the camera delivered about 7.7 fps. Neither 1080p nor 4K has been verified at 30 or 60 fps.
+
+The [camera HAL](camera/FuxiIspCapture.m) and [sensor driver](package/FuxiCamSensorProbe.cpp) are available as source. To build the HAL separately, run the following from the device repository with the iPhoneOS SDK installed. This command does not install the HAL on the phone.
+
+```sh
+python3 scripts/build-camera-hal.py ../out/fuxi-camera ios27
+```
 
 ## Build
 
