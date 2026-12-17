@@ -439,6 +439,12 @@ def main():
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_FuxiSpuClient.cpp', OUT / 'FuxiSpuClient.o', OUT / 'FuxiSpuClient.late.o'])
     adsp_objects.append(OUT / 'FuxiSpuClient.late.o')
+    compile_from_record(cxx_rec, pkg / 'FuxiCameraProbe.cpp', OUT / 'FuxiCameraProbe.o', extra=adsp_inc + ['-Oz'], is_cpp=True)
+    adsp_objects.append(OUT / 'FuxiCameraProbe.o')
+    compile_from_record(cxx_rec, pkg / 'FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', extra=adsp_inc + ['-Oz'], is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', OUT / 'FuxiCameraService.late.o'])
+    adsp_objects.append(OUT / 'FuxiCameraService.late.o')
 
     # Video (round 70): sheng's QcomIris (the SM8550 iris VPU, the same block on fuxi), its decoder device and VideoToolbox's
     # paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.

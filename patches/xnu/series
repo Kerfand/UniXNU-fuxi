@@ -30,3 +30,4 @@ fuxi-webprobe-r258.patch
 fuxi-bindfs-vol-uuid.patch
 fuxi-interrupt-masked-off.patch
 fuxi-metal-cache-access.patch
+fuxi-camera-hal-mount.patch
