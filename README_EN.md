@@ -41,23 +41,20 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 | Storage | ✅ | User data survives a restart |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS/MiPPS |
-| Baseband / SIM | ❌ | Experimental modem support has been removed from this branch |
-| Haptics | ✅ | Works, feels like stock |
-| Hardware video decoding | ✅ | Video playback |
-| Microphone | ✅ | Voice Memos recording |
-| Apple ID, App Store, APNs push | ✅ | Sign-in, app installation, push notifications |
-| USB | ⚠️ | Serial controls work. macOS detected an iPhone and attached usbmuxd. Xcode reported unavailable. Pairing remains unverified. |
-| GPU | ✅ | Top clock, frequency scaling, up to 120 Hz |
-| Sensors | ⚠️ | Auto-rotate and compass work; the light sensor delivers data, auto-brightness is not confirmed |
-| Third-party video | ⚠️ | Douyin works; Bilibili showed a black picture now and then, to be retested |
-| Weather app | ⚠️ | Hangs or crashes since the switch to NativeMetal; being fixed |
-| Stability | ⚠️ | The whole phone sometimes freezes, then the watchdog returns it to fastboot; under investigation |
-| Wi-Fi | ⚠️ | Works; slow, sometimes fails to join 5 GHz or has no internet after joining |
-| Bluetooth | ⚠️ | Scanning works but is slow and finds few devices; pairing is untested |
-| Brightness | ⚠️ | Updated wake handling. Repeated sleep and wake cycles need testing. |
-| Camera | ⚠️ | All four cameras have saved HEIC photos on device. See [camera status](#camera-status) |
-| Flashlight | ⚠️ | Hardware side done |
-| Mobile data | ❌ | Unavailable in this branch |
+| Brightness | ✅ | Manual brightness control works. |
+| Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
+| Hardware video decoding | ✅ | Hardware-accelerated video playback works. |
+| Microphone | ✅ | Voice Memos records audio. |
+| Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking and push notifications work. |
+| USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
+| GPU | ✅ | Supports frequency scaling up to the maximum GPU clock and display refresh rates up to 120 Hz. |
+| Sensors | ⚠️ | Auto-rotation and the compass work. The ambient light sensor reports readings, but the auto-brightness toggle is unverified. |
+| Weather app | ⚠️ | The app can freeze or crash with NativeMetal. A fix is in progress. |
+| Wi-Fi | ⚠️ | Throughput is low. The phone sometimes fails to join 5 GHz networks or connects without internet access. |
+| Bluetooth | ⚠️ | Scanning is slow and finds few devices. Pairing and other functions remain untested. |
+| Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
+| Flashlight | ⚠️ | Hardware support is complete. |
+| Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 
 ✅ works · ⚠️ works in part · ❌ does not work
 
