@@ -35,8 +35,67 @@ extern volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
 extern int cpu_number(void) __attribute__((weak_import));
 extern int proc_selfpid(void);
 extern void proc_selfname(char *, int);
+// fuxi r416 PROBE (whole-phone freeze, USB dead, then the Gunyah bite): a record that outlives the reset, in the stock ramoops zone
+// 0xa7000000, which neither our UEFI nor XNU's memory window uses. Words of 64 bits, uncached: [0] magic, [1] ticks, [2] counter at the last
+// tick, [3] stage, [4] thread beat, [5] beat age; 8 + 8*cpu: last interrupt id | phase << 32, counter, pc it interrupted, thread, interrupts
+// (ArmCpu.cpp writes these); 80..: bark or stall: kind, cpu, pid, counter, name (3 words), 16 return addresses.
+enum {FuxiBoxMagic = 0x46555849424f5831ull, FuxiBoxWords = 128};
+extern volatile uint64_t *volatile armcpu_blackbox __attribute__((weak_import));
+static volatile uint64_t *fuxi_box;
+static uint64_t fuxi_box_now(void) {uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v;}
+static void fuxi_box_stack(uint64_t kind) {
+  volatile uint64_t *b = fuxi_box;
+  if (!b) return;
+  uint64_t mpidr = 0, name[3] = {0};
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  b[81] = (mpidr >> 8) & 0xffu; b[83] = fuxi_box_now(); b[80] = kind;
+  uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+  for (unsigned i = 0; i < 16 && fp >= 0xffff000000000000ull && !(fp & 15u); ++i) {
+    const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+    b[87 + i] = frame[1];
+    if (frame[0] <= fp || frame[0] - fp > 0x10000ull) break;
+    fp = frame[0];
+  }
+  __asm__ volatile("dsb sy");
+  proc_selfname((char *)name, sizeof(name) - 1);
+  b[82] = (uint64_t)(int64_t)proc_selfpid();
+  for (unsigned i = 0; i < 3; ++i) b[84 + i] = name[i];
+  __asm__ volatile("dsb sy");
+}
+static void fuxi_box_open(void) {
+  volatile uint64_t *b = (volatile uint64_t *)ml_io_map(0xa7000000, 0x4000);
+  if (!b) {printf("fuxi box: no mapping\n"); return;}
+  uint64_t hz = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+  const uint64_t ms = hz / 1000 ? hz / 1000 : 1;
+  if (b[0] != FuxiBoxMagic) printf("fuxi box: nothing from an earlier boot (%#llx)\n", (unsigned long long)b[0]);
+  else {
+    const uint64_t last = b[2];
+    printf("fuxi box: last boot ticks %llu stage %#llx beat %llu age %llu\n", (unsigned long long)b[1], (unsigned long long)b[3],
+           (unsigned long long)b[4], (unsigned long long)b[5]);
+    for (unsigned c = 0; c < 8; ++c) {
+      const volatile uint64_t *r = b + 8 + 8 * c;
+      printf("fuxi box: cpu%u irq %u phase %u at %lld ms after the last tick, pc %#llx thread %#llx n %llu\n", c, (unsigned)r[0],
+             (unsigned)(r[0] >> 32), (long long)(r[1] - last) / (long long)ms, (unsigned long long)r[2], (unsigned long long)r[3],
+             (unsigned long long)r[4]);
+    }
+    if (b[80]) {
+      uint64_t name[4] = {b[84], b[85], b[86], 0};
+      printf("fuxi box: %s cpu %llu pid %lld %s at %lld ms, stack", b[80] == 1 ? "BARK" : "STALL", (unsigned long long)b[81], (long long)b[82],
+             (const char *)name, (long long)(b[83] - last) / (long long)ms);
+      for (unsigned i = 0; i < 16 && b[87 + i]; ++i) printf(" %llx", (unsigned long long)b[87 + i]);
+      printf("\n");
+    } else printf("fuxi box: no bark and no stall report: no core took the watchdog interrupt\n");
+  }
+  for (unsigned i = 0; i < FuxiBoxWords; ++i) b[i] = 0;
+  b[0] = FuxiBoxMagic;
+  __asm__ volatile("dsb sy");
+  fuxi_box = b;
+  if (&armcpu_blackbox) armcpu_blackbox = b + 8;
+}
 static void fuxi_hwdt_bark_irq(void *arg) {
   (void)arg;
+  fuxi_box_stack(1);
   uint64_t mpidr = 0;
   __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
   int cpu = (&cpu_number) ? cpu_number() : (int)((mpidr >> 8) & 0xffu);
@@ -100,6 +159,7 @@ static void fuxi_hwdt_beat_fn(thread_call_param_t a0, thread_call_param_t a1) {
 }
 extern volatile int32_t native_adsp_stats[] __attribute__((weak_import));
 static void fuxi_hwdt_stall_report(void) {
+  fuxi_box_stack(2);
   uint32_t t[8] = {0}, g[8] = {0};
   if (&armcpu_core_timer && &armcpu_core_sgi)
     for (unsigned i = 0; i < 8; ++i) {t[i] = armcpu_core_timer[i]; g[i] = armcpu_core_sgi[i];}
@@ -137,6 +197,10 @@ static void fuxi_hwdt_tick(timer_call_param_t p0, timer_call_param_t p1) {
     if (fuxi_hwdt_beat != fuxi_hwdt_beat_seen) {fuxi_hwdt_beat_seen = fuxi_hwdt_beat; fuxi_hwdt_beat_age = 0;}
     else if (++fuxi_hwdt_beat_age == fuxi_hwdt_stall) {fuxi_hwdt_state[0] = 0x57a1; fuxi_hwdt_stall_report();}
   }
+  if (fuxi_box) {
+    fuxi_box[1] = fuxi_hwdt_ticks; fuxi_box[2] = fuxi_box_now(); fuxi_box[4] = fuxi_hwdt_beat; fuxi_box[5] = fuxi_hwdt_beat_age;
+    fuxi_box[3] = panic_active() ? 0xdead : fuxi_hwdt_state[0];
+  }
   if (panic_active() || (&debug_mode_active && debug_mode_active())) {
     fuxi_hwdt_state[0] = 0xdead;   // stop pinging: Gunyah bites after fuxi-hwdt seconds -> fastboot
     return;
@@ -154,6 +218,7 @@ static void fuxi_hwdt_start(void) {
   unsigned secs = 0;
   if (started) return;
   started = 1;
+  fuxi_box_open();
   /* fuxi iOS 27 (Claude 2026-12-08): on by default at 20 s, because the command line has no room left (990 of 994 bytes)
    * and two stage 8 boots hung at ~52 s with nothing to bring the phone back. fuxi-hwdt=0 turns it off. */
   if (!PE_parse_boot_argn("fuxi-hwdt", &secs, sizeof(secs))) secs = 20;

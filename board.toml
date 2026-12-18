@@ -15,6 +15,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 [kernel]
 defconfig = "fuxi_defconfig"
 archives = [
+  "device:scripts/apply-fuxi-storage-source.py",
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",

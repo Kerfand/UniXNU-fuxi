@@ -2,6 +2,8 @@
 // Xiaomi 13 (fuxi) live stall/CPU/memory diagnostic snapshot over USB serial.
 // Compiled with Mach private headers (osfmk/DEVELOPMENT/startup.o.json) by build-sheng-source-storage.py.
 #include <kern/task.h>
+#include <mach/task_policy.h>
+extern uint32_t fuxi_latch_count;
 #include <mach/vm_param.h>
 #include <kern/thread.h>
 #include <kern/simple_lock.h>
@@ -458,7 +460,27 @@ scan_proc(proc_t p, void *arg)
 		}
 	}
 
+	const unsigned dyRole = task->effective_policy.tep_role;
 	task_unlock(task);
+
+	/* DPU rate is display-wide. Only count consecutive foreground observations. */
+	if (name && (!strcmp(name, "Aweme") || !strcmp(name, "Douyin") || !strcmp(name, "抖音"))) {
+		static unsigned lastGen, lastLatch;
+		static int lastPid;
+		static uint64_t lastTick;
+		const uint64_t tick = mach_absolute_time();
+		const unsigned latch = __atomic_load_n(&fuxi_latch_count, __ATOMIC_ACQUIRE);
+		const int fg = dyRole == TASK_FOREGROUND_APPLICATION;
+		const int valid = fg && lastPid == pid && lastGen + 1 == ctx->gen && lastTick;
+		const uint64_t ms = valid ? mach_to_ms(tick - lastTick) : 0;
+		const unsigned frames = valid ? latch - lastLatch : 0;
+		printf("[dy544] pid=%d role=%u fg=%d window_ms=%llu display_frames=%u display_fps_x10=%u cpu_ms=%llu mem_mb=%llu threads=%u\n",
+		    pid, dyRole, fg, (unsigned long long)ms, frames,
+		    ms ? (unsigned)(frames * 10000ULL / ms) : 0,
+		    (unsigned long long)mach_to_ms(ctx->cur_proc_delta),
+		    (unsigned long long)(fp_bytes >> 20), total_thr);
+		lastGen = ctx->gen; lastPid = pid; lastLatch = latch; lastTick = fg ? tick : 0;
+	}
 
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
 		ipc_port_t port = IP_NULL;
@@ -503,6 +525,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	if (!gLoc) gLoc = kalloc_data(32 * sizeof(*gLoc), Z_WAITOK | Z_ZERO);
 	if (&armcpu_sample[0][0]) for (unsigned c = 0; c < 8; ++c) for (unsigned k = 0; k < 16; ++k) gSamp[c][k] = armcpu_sample[c][k];
 	gSnap.gen = ++gSnapGen;
+	if (gSnap.gen == 1) printf("[dy544] ready\n");
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
 	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",

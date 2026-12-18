@@ -11,6 +11,26 @@
 | [Kerfand/NativeMetal（`fuxi-ios27` 分支）](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | GPU 驱动的 iOS 27 移植 |
 | [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | SM8550 共享支持，版本固定在 [feeds.toml](feeds.toml) |
 
+## 近期更新 · 第 556–559 轮
+
+第 556 轮已在小米 13 上进入锁屏。第 559 轮沿用同一份内核和 GPU 驱动，切换为 Apple USB。第 557–558 轮试用的新版 NativeMetal 已撤回，当前 [NativeMetal 补丁](upstream-patches/NativeMetal.patch) 基于 FoXLinne 的 `3ecd503b`。
+
+| 模块 | 变化 |
+| --- | --- |
+| 显示与功耗 | 调整亮屏时的亮度恢复逻辑，加入 PSCI 空闲支持、CPU 高温限频和 GPU 触摸升频时长限制。帧率探针统计屏幕实际提交显示的帧数，尚未验证各项桌面操作平均达到 105 FPS。 |
+| 无线 | 更新 Wi-Fi 与蓝牙共存策略，调整 2.4 GHz 网络下的低功耗蓝牙扫描节奏。发现设备数量和配对仍需实测。 |
+| 启动与存储 | 适配 DarwinBoot 缓存清理逻辑，通过 [ShengUfs 补丁](patches/components/ShengUfs-fuxi-root.patch) 保留启动时选择根分区的能力。 |
+
+串口调试默认使用 [board.toml](board.toml) 中的 `qcom-usb-debug=1`。要使用 Apple USB，请将该参数替换为 `usb=1`，再重新打包载荷和启动镜像。Apple USB 模式下无法通过串口截图、模拟触摸或远程重启。
+
+| 组件 | 提交 | 组件 | 提交 |
+| --- | --- | --- | --- |
+| ArmCpu | `1e2da726` | Ath12kWifi | `b5c542ab` |
+| QcaBluetooth | `f61266ce` | XnuPrelink | `6f4a567b` |
+| DarwinBoot | `f4fda813` | RamBlock | `847e7207` |
+| ShengUfs | `31f953f4` | ShengHidInput | `d2830921` |
+| UniXNU-sm8550-common | `507be685` | GopFramebuffer | `46de7847` |
+
 ## 状态
 
 | 功能 | 状态 | 说明 |
@@ -26,13 +46,13 @@
 | 视频硬解 | ✅ | 工作正常、播放视频 |
 | 麦克风 | ✅ | 工作正常、备忘录录音 |
 | Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳、消息推送 |
-| USB | ✅ | 工作正常、串口:重启、截图、触摸;Apple USB:连接爱思助手|
+| USB | ⚠️ | 串口可重启、截图和模拟触摸。Apple USB 模式下 macOS 已识别 iPhone，usbmuxd 已接入，Xcode 显示 unavailable，配对和爱思助手连接待验证。 |
 | GPU | ✅ | 工作正常、最高频率、支持调频、最高120hz |
 | 传感器 | ⚠️ | 自动旋转、指南针可用；光线传感器有数据，自动亮度开关未确认 |
 | 天气 App | ⚠️ | 换用 NativeMetal 后会卡死或闪退，修复中 |
 | Wi-Fi | ⚠️ | 正常上网、速率低、概率无法连接5G、概率连接上无法上网 |
 | 蓝牙 | ⚠️ | 扫描正常、但扫描慢、扫描到的设备数量少、配对等功能未测试 |
-| 亮度 | ⚠️ | 亮度调节正常、但息屏后亮度调节失效 |
+| 亮度 | ⚠️ | 已调整亮屏后的亮度恢复逻辑，需复测连续息屏和唤醒。 |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
 | 手电筒 | ⚠️ | 硬件侧完成 |
 | 移动数据 | ❌ | 当前分支不可用 |
@@ -94,7 +114,7 @@ UniXNU-fuxi/scripts/apply-upstream-patches.sh
 ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 ```
 
-脚本把 `UniXNU` 和各组件切到 [upstream-patches/](upstream-patches/) 每个补丁第一行写明的提交，再打上补丁；目录里有未提交的改动时会停下。
+脚本直接固定 DarwinBoot 和 RamBlock 版本，其余补丁按文件头标注的提交应用。NativeMetal 需按[驱动说明](scripts/nativemetal/)单独构建。
 
 ### 3. 选择配置并检查
 
@@ -102,7 +122,7 @@ ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 cd ~/unixnu/UniXNU
 ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
 ./unixnu fetch -D ../UniXNU-fuxi
-../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps     # 只检查，不编译；最后一行应为 "check done: 112 patches"
+../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps
 ```
 
 ### 4. 准备信任缓存、Data 种子和系统镜像

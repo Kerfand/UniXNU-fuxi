@@ -1857,6 +1857,7 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
+extern volatile uint32_t fuxi_touch_hold_ms;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 }
@@ -1998,7 +1999,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
             touches = native_hid_input_events[6];
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
+            uint64_t holdAbs=0;
+            nanoseconds_to_absolutetime((uint64_t)fuxi_touch_hold_ms*1000000,&holdAbs);
+            touchEnd = t + (holdAbs<boostAbs?holdAbs:boostAbs);
         }
         if (&sheng_thermal_boost_snapshot) {
             ShengThermalBoostSnapshot tsnap = {};

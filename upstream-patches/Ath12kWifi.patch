@@ -1,5 +1,5 @@
-# Ath12kWifi: changes against https://github.com/Kerfand/Ath12kWifi @ 61c3fac122ccfdc54c4adc70eae93c545918928c
-# apply: git -C <checkout of 61c3fac122ccfdc54c4adc70eae93c545918928c> apply Ath12kWifi.patch
+# Ath12kWifi: changes against https://github.com/UniXNU/Ath12kWifi.git @ b5c542ab11c9341020e7ce4a008fe51d8c6d308c
+# Local fuxi adaptations after the reviewed upstream integration.
 diff --git a/shim/include/lx_os.h b/shim/include/lx_os.h
 index 416ae3c..4d9ded7 100644
 --- a/shim/include/lx_os.h
@@ -17,13 +17,13 @@ index 416ae3c..4d9ded7 100644
  #define wait_event_timeout_once(w, cond, tmo_j) wait_event_timeout(w, cond, tmo_j)
  #define wait_event(w, cond) ({ (void)(w); while (!(cond)) { if (!lx_pump()) lx_idle(1); } })
 diff --git a/src/nw_wifi.c b/src/nw_wifi.c
-index 7ba8541..76d0ee8 100644
+index 10ba493..057eba5 100644
 --- a/src/nw_wifi.c
 +++ b/src/nw_wifi.c
-@@ -285,7 +285,9 @@ static void receive_report(void) {
- /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
-  * lx_pump's own result is no guide, every handler is offered a look on each call. */
+@@ -473,7 +473,9 @@ static int m3_run(int enter) {
  int nw_wifi_step(void) {
+   const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
+   if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
 -  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
 +  static unsigned last_frames;
 +  u64 t0 = lx_now_ms(); nw_wifi_control_poll(); u64 t1 = lx_now_ms(); lx_pump(); u64 t2 = lx_now_ms(); nw_mainline_run(); u64 t3 = lx_now_ms(); wmi_stuck();
@@ -32,19 +32,38 @@ index 7ba8541..76d0ee8 100644
    if (g_hw && lx_now_ms() >= next_signal) {
      next_signal = lx_now_ms() + 1000;
 diff --git a/tools/apply-ath12k-patches.py b/tools/apply-ath12k-patches.py
-index e5bacd9..527f7b3 100644
+index 67bb306..2b7ee23 100644
 --- a/tools/apply-ath12k-patches.py
 +++ b/tools/apply-ath12k-patches.py
-@@ -10,7 +10,8 @@ tree = root / "out/ath12k-src"
- subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
+@@ -11,6 +11,7 @@ subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], che
  records = []
  patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
--           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"])]
-+           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
-+           ("ath12k-no-11d-scan.patch", ["mac.c"])]
- for name, targets in patches:
-     patch = root / "tools/patches" / name
-     inputs = {}
+            ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
++           ("ath12k-no-11d-scan.patch", ["mac.c"]),
+            ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
+            ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"]),
+            ("ath12k-bdf-fallback.patch", ["qmi.c"]),
+diff --git a/tools/patches/ath12k-fast-scan-no-11d.patch b/tools/patches/ath12k-fast-scan-no-11d.patch
+index 80e2bce..be6df73 100644
+--- a/tools/patches/ath12k-fast-scan-no-11d.patch
++++ b/tools/patches/ath12k-fast-scan-no-11d.patch
+@@ -23,16 +23,6 @@ Subject: [PATCH] wifi: ath12k: disable per-scan 11d stall, tune scan dwell, and
+  	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+  	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)
+  		ath12k_mac_11d_scan_start(ar, arvif->vdev_id);
+-@@ -10317,6 +10317,9 @@
+- 
+- 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+- 
+-+	/* Disabled: world regdb is preloaded and per-scan 11D offload
+-+	 * added a 4.88 s all-band stall to every scan. */
+-+	goto fin;
+- 	if (ar->regdom_set_by_user)
+- 		goto fin;
+- 
+ @@ -10615,7 +10618,7 @@
+  			goto err_peer_del;
+  		}
 diff --git a/tools/patches/ath12k-no-11d-scan.patch b/tools/patches/ath12k-no-11d-scan.patch
 new file mode 100644
 index 0000000..9bdbf35
@@ -66,7 +85,7 @@ index 0000000..9bdbf35
 + 		goto fin;
 + 
 diff --git a/userspace/nw_supplicant_frontend.c b/userspace/nw_supplicant_frontend.c
-index 6cdcf63..1a6fc7c 100644
+index cfdea7f..3fb22f3 100644
 --- a/userspace/nw_supplicant_frontend.c
 +++ b/userspace/nw_supplicant_frontend.c
 @@ -4,6 +4,7 @@
@@ -77,7 +96,7 @@ index 6cdcf63..1a6fc7c 100644
  #ifdef CONFIG_SAE
  #include "common/sae.h"
  #endif
-@@ -70,6 +71,19 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+@@ -71,6 +72,19 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
      os_snprintf(text, sizeof(text), "SET_NETWORK %d bssid " MACSTR, id, MAC2STR(bssid));
      if (command(supplicant, text, 0)) goto fail;
    }
@@ -97,9 +116,9 @@ index 6cdcf63..1a6fc7c 100644
    const char *key_mgmt = "NONE";
    if (password_length == 64 && !hex_pmk) {
  #ifdef CONFIG_SAE
-@@ -139,6 +153,13 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
-   case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;
-   case NW_CONTROL_DISCONNECT_REQUEST: result = fixed_command(supplicant, "DISCONNECT"); break;
+@@ -145,6 +159,13 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+               fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+     break;
    case NW_CONTROL_SCAN_REQUEST: {
 +    /* fuxi: a scan on a settled link must not roam. Its results led the supplicant to leave the joined access point for a
 +     * stronger one of the same name; the new association never completed and the link stayed down. Pin the joined BSS. */

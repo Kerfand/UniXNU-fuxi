@@ -28,8 +28,11 @@
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
+extern "C" void fuxi_wifi_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
+static bool gBenchDark;
 static volatile bool gDisplayPowered = true;
+static volatile uint64_t gDisplayOnTs = 0;
 static volatile bool gSliderAuthoritative = false;
 static volatile bool gReqScheduled = false;
 static volatile bool gForceSend = false;
@@ -171,7 +174,7 @@ class FuxiBacklight : public IOService {
     void setLevel(uint32_t value) {
         // Allow DCS 0x51 00 00 (true OLED off) when the display is powered down; clamp awake requests to kMinLevel..kMaxLevel.
         const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t clamped = (!value && !powered) ? 0u : (value < kMinLevel ? kMinLevel : value > kMaxLevel ? kMaxLevel : value);
+        const uint32_t clamped = (__atomic_load_n(&gBenchDark, __ATOMIC_ACQUIRE) || (!value && !powered)) ? 0u : (value < kMinLevel ? kMinLevel : value > kMaxLevel ? kMaxLevel : value);
         const bool force = __atomic_exchange_n(&gForceSend, false, __ATOMIC_ACQ_REL);
         if (!force && clamped == gLastSentLevel) {
             retries = 0;
@@ -218,6 +221,7 @@ class FuxiBacklight : public IOService {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             fuxi_cpufreq_display_power(false);
             fuxi_gpu_display_power(false);
+            fuxi_wifi_display_power(false);
         }
     }
     void publish(uint32_t value) {
@@ -252,6 +256,11 @@ class FuxiBacklight : public IOService {
         calibration->release();
     }
 public:
+    void benchDark(bool dark) {
+        __atomic_store_n(&gBenchDark,dark,__ATOMIC_RELEASE);
+        __atomic_store_n(&gForceSend,true,__ATOMIC_RELEASE);
+        retry->setTimeoutMS(1);
+    }
     // See sheng's AppleARMBacklight.cpp: CoreBrightness takes the service for the built-in display only when it conforms to
     // AppleARMBacklight, and backboardd's sandbox allows the brightness keys on that class (plus the NativeSandboxGrantProcess grant).
     static inline const OSMetaClass *gAppleClass = nullptr;
@@ -289,7 +298,9 @@ public:
         }
         publishCalibration();
         publish(level);
-        setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+        const uint64_t bootTs = mach_continuous_time();
+        __atomic_store_n(&gDisplayOnTs, bootTs, __ATOMIC_RELEASE);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)bootTs, 64);
         __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
@@ -305,10 +316,15 @@ public:
             if (sleepPower) sleepPower->cancelTimeout();
             fuxi_cpufreq_display_power(true);
             fuxi_gpu_display_power(true);
-            gRateDirty = true;
+            fuxi_wifi_display_power(true);
+            if (!wasOn) gRateDirty = true;
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
-            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            if (!wasOn || !__atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE)) {
+                const uint64_t wakeTs = mach_continuous_time();
+                __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+            }
             publish(restore);
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)restore << 16, __ATOMIC_RELEASE);
@@ -333,7 +349,12 @@ public:
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             const_cast<FuxiBacklight *>(this)->onDisplayPower(true);
         }
-        return OSNumber::withNumber((unsigned long long)mach_continuous_time(), 64);
+        uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
+        if (!ts) {
+            ts = mach_continuous_time();
+            __atomic_store_n(&gDisplayOnTs, ts, __ATOMIC_RELEASE);
+        }
+        return OSNumber::withNumber((unsigned long long)ts, 64);
     }
     OSObject *copyProperty(const char *aKey) const override {
         if (aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
@@ -365,6 +386,23 @@ public:
             onDisplayPower(pwr->unsigned32BitValue() != 0);
             return kIOReturnSuccess;
         }
+        // Pre-lock auto-dim factor (0..65535) from SpringBoard/CoreBrightness DisplayBrightnessFactor:
+        // temporarily dims hardware OLED level without mutating gLastLit or Control Center's slider.
+        if (OSNumber *dim = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-dim-factor"))) {
+            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+            uint32_t factor = dim->unsigned32BitValue();
+            if (factor > 65535u) factor = 65535u;
+            uint32_t base = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (base < kMinLevel) base = 0x43e;
+            uint32_t target = factor >= 65535u ? base : (uint32_t)(((uint64_t)base * factor + 32767ull) / 65535ull);
+            if (target < kMinLevel) target = kMinLevel;
+            const uint32_t fadeMs = factor >= 65535u ? 120u : 300u;
+            __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)target << 16 | fadeMs, __ATOMIC_RELEASE);
+            if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
+                request->setTimeoutUS(1);
+            }
+            return kIOReturnSuccess;
+        }
         // Bounded CoreBrightness runtime diagnostics from backboardd (capped so serial never floods).
         if (OSString *diag = OSDynamicCast(OSString, dictionary->getObject("fuxi-bl-diag"))) {
             static uint32_t diagCount = 0;
@@ -387,7 +425,10 @@ public:
                 if (sleepPower) sleepPower->cancelTimeout();
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
-                setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+                fuxi_wifi_display_power(true);
+                const uint64_t wakeTs = mach_continuous_time();
+                __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
             return kIOReturnSuccess;
@@ -409,7 +450,6 @@ public:
         if (goal == 0 && powered) {
             uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (keep < kMinLevel) keep = 0x43e;
-            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             publish(keep);
             return kIOReturnSuccess;
         }
@@ -444,9 +484,10 @@ OSDefineMetaClassAndStructors(FuxiBacklight, IOService)
 #endif
 
 extern "C" void fuxi_backlight_display_power(bool on) {
-    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
     if (FuxiBacklight *instance = __atomic_load_n(&FuxiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
         instance->onDisplayPower(on);
+    } else {
+        __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
     }
 }
 
@@ -469,4 +510,8 @@ extern "C" void fuxi_backlight_start(void) {
         fail(7, -19); return;
     }
     backlight->release();
+}
+
+extern "C" void fuxi_bench_dark(bool dark) {
+    if(auto *p=__atomic_load_n(&FuxiBacklight::gInstance,__ATOMIC_ACQUIRE)) p->benchDark(dark);
 }

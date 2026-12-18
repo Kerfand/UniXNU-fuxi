@@ -71,7 +71,7 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-volatile uint32_t fuxi_cpu_tune;
+volatile uint32_t fuxi_cpu_tune = 1;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -736,7 +736,9 @@ void governorThread(void *, wait_result_t) {
     sheng_gold_shed_state goldShedSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     // fuxi r402 PROBE: what the CPU clocks do while frames are drawn; one line per 2 s of drawing.
-    struct {uint32_t win, boost, shed, clip, lmh, cap[3], dcap; uint64_t ns, vote[3], state[3], busy[3];} cf = {};
+    bool warmCluster = false;
+    const uint64_t governorStart = mach_absolute_time();
+    struct {uint32_t win, boost, shed, clip, lmh, cap[3], dcap, peak[3], primeVote; uint64_t core[8], ns, vote[3], state[3], busy[3];} cf = {};
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
@@ -754,7 +756,7 @@ void governorThread(void *, wait_result_t) {
                 uint64_t nowNs = 0;
                 absolutetime_to_nanoseconds(t, &nowNs);
                 submits = now;
-                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
+                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 32000000ull) {
                     if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                     frameEnd = t + frameAbs;
                 }
@@ -830,6 +832,8 @@ void governorThread(void *, wait_result_t) {
         if (framing && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
         else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
         const uint32_t d1EffD2Busy = (framing && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
+        if (pHotMc >= 80000) warmCluster = true;
+        else if (tsnapFresh && pHotMc != kThermalNone && pHotMc <= 74000) warmCluster = false;
         unsigned d1HotCores = 0;
         for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
         const bool armInitDone = (&armcpu_cpu_init_completed != nullptr &&
@@ -965,6 +969,22 @@ void governorThread(void *, wait_result_t) {
                     if (want < prevWant || (want < cur[d] && curKHz > d1Cap)) thermalUrgent = true;
                 }
             }
+            // Use the lower shared-rail budget while the CPU cluster is warm.
+            if (d > 0 && warmCluster) {
+                const uint32_t limit = d == 1 ? 2200000u : 2600000u;
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want && l.khz[want] > limit) --want;
+                if (want < cur[d]) thermalUrgent = true;
+            }
+            // Limit startup heat until first input or 180 seconds, whichever comes first.
+            if (!boostEnd && t >= governorStart && d > 0) {
+                uint64_t elapsedNs = 0;
+                absolutetime_to_nanoseconds(t - governorStart, &elapsedNs);
+                if (elapsedNs < 180000000000ull) {
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want && l.khz[want] > 1850000u) --want;
+                }
+            }
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
@@ -982,9 +1002,12 @@ void governorThread(void *, wait_result_t) {
             rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
+            if (framing && d == 2 && rec.vote_mhz[d] > cf.primeVote) cf.primeVote = rec.vote_mhz[d];
+            if (framing && rec.state_mhz[d] > cf.peak[d]) cf.peak[d] = rec.state_mhz[d];
             if (framing) {cf.vote[d] += rec.vote_mhz[d]; cf.state[d] += rec.state_mhz[d]; cf.busy[d] += busy[d];}
         }
         if (framing) {
+            for (unsigned c = 0; c < kCpus; ++c) cf.core[c] += cpuBusy[c];
             ++cf.win; cf.ns += ns; cf.boost += boost; cf.shed += curRecMask != SHENG_CPU_MASK_ALL; cf.clip += d2Clipped; cf.lmh += pLmhActive;
         }
         if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
@@ -1003,6 +1026,9 @@ void governorThread(void *, wait_result_t) {
                    (unsigned)(cf.state[0] / n), (unsigned)(cf.state[1] / n), (unsigned)(cf.state[2] / n),
                    (unsigned)(cf.busy[0] / n), (unsigned)(cf.busy[1] / n), (unsigned)(cf.busy[2] / n),
                    cf.cap[0], cf.cap[1], cf.cap[2], cf.dcap, cf.clip, cf.lmh, cf.shed, (int)pHotMc);
+            printf("[cores530] busy_pm %u %u %u %u %u %u %u %u mask %x peak_mhz %u %u %u turbo %u vote_max %u lut %u\n",
+                   (unsigned)(cf.core[0] / n), (unsigned)(cf.core[1] / n), (unsigned)(cf.core[2] / n), (unsigned)(cf.core[3] / n), (unsigned)(cf.core[4] / n), (unsigned)(cf.core[5] / n), (unsigned)(cf.core[6] / n), (unsigned)(cf.core[7] / n),
+                   (unsigned)curRecMask, cf.peak[0], cf.peak[1], cf.peak[2], (unsigned)gBoostEnabled, cf.primeVote, (unsigned)gLevels[2].boostKHz);
             cf = {};
         }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
@@ -1129,7 +1155,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 100, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 100, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

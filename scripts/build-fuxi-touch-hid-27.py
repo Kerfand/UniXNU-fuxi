@@ -298,10 +298,50 @@ def main():
         '        return IOHIDDevice::newUserClient(task,security,type,properties,handler);\n'
         '    }\n'
         '    void setTouchOnly() {touchOnly=true;}')
-    nhi_src_text = sensor_patch(nhi_src_text, 'OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}',
-        'OSString *newTransportString() const override {return OSString::withCString(sensorKind>=0?"ADSP":touchOnly?"SPI":"Virtual");}')
-    nhi_src_text = sensor_patch(nhi_src_text, 'OSString *newProductString() const override {return OSString::withCString(touchOnly?',
-        'OSString *newProductString() const override {return OSString::withCString(sensorKind>=0?fuxi_sensor_product(sensorKind):touchOnly?')
+    old_transport = 'OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}'
+    new_transport = 'OSString *newTransportString() const override {return OSString::withCString(sensorKind>=0?"ADSP":touchOnly?"SPI":"Virtual");}'
+    if old_transport in nhi_src_text:
+        nhi_src_text = sensor_patch(nhi_src_text, old_transport, new_transport)
+    else:
+        old_transport_multiline = '''OSString *newTransportString() const override {
+        if (powerKeyOnly) return OSString::withCString("SPMI");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly || penPointerOnly) return OSString::withCString("SPI");
+#endif
+        return OSString::withCString(touchOnly?"SPI":"Virtual");
+    }'''
+        new_transport_multiline = '''OSString *newTransportString() const override {
+        if (sensorKind>=0) return OSString::withCString("ADSP");
+        if (powerKeyOnly) return OSString::withCString("SPMI");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly || penPointerOnly) return OSString::withCString("SPI");
+#endif
+        return OSString::withCString(touchOnly?"SPI":"Virtual");
+    }'''
+        nhi_src_text = sensor_patch(nhi_src_text, old_transport_multiline, new_transport_multiline)
+    old_product = 'OSString *newProductString() const override {return OSString::withCString(touchOnly?'
+    new_product = 'OSString *newProductString() const override {return OSString::withCString(sensorKind>=0?fuxi_sensor_product(sensorKind):touchOnly?'
+    if old_product in nhi_src_text:
+        nhi_src_text = sensor_patch(nhi_src_text, old_product, new_product)
+    else:
+        old_product_multiline = '''OSString *newProductString() const override {
+        if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly) return OSString::withCString("Sheng Focus Pen Digitizer");
+        if (penPointerOnly) return OSString::withCString("Sheng Focus Pen Contact");
+#endif
+        return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
+    }'''
+        new_product_multiline = '''OSString *newProductString() const override {
+        if (sensorKind>=0) return OSString::withCString(fuxi_sensor_product(sensorKind));
+        if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly) return OSString::withCString("Sheng Focus Pen Digitizer");
+        if (penPointerOnly) return OSString::withCString("Sheng Focus Pen Contact");
+#endif
+        return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
+    }'''
+        nhi_src_text = sensor_patch(nhi_src_text, old_product_multiline, new_product_multiline)
     nhi_src_text = sensor_patch(nhi_src_text, '        if(!out)return kIOReturnBadArgument;\n',
         '        if(!out)return kIOReturnBadArgument;\n'
         '        if(sensorKind>=0) {\n'

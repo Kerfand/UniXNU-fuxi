@@ -54,6 +54,16 @@ extern "C" volatile uint32_t native_ufs_extra_uncached __attribute__((weak_impor
 extern "C" int native_ufs_extra_fault(uint32_t *) __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_extra_atos[8] __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_extra_iova __attribute__((weak_import)), native_ufs_extra_bytes __attribute__((weak_import));
+// Only the Bluetooth worker may change the controller's scan parameters.
+static unsigned fuxiAwdlCh6, fuxiSta24;
+static void fuxiAwdlCoex(int on) {
+    __atomic_store_n(&fuxiAwdlCh6, on != 0, __ATOMIC_RELAXED);
+}
+extern "C" bool fuxi_wifi_coex_active(void) {
+    return __atomic_load_n(&fuxiAwdlCh6, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&fuxiSta24, __ATOMIC_RELAXED);
+}
+
 extern "C" {volatile uint32_t native_wifi_stats[29]; volatile uint32_t native_wifi_dump[6 * 18];
 // PMIC state read through the SPMI arbiter, which does not depend on RPMh answering. [0] arbiter version, [1] APIDs, [2] regulators found before | after << 16,
 // [3] PMK8550 gpio3 (the sleep clock pin) APID | owner << 16 (0xffff: none), [4..6] its registers 04 05 40 41 | 42 43 44 45 | 46 4a before, [7..9] after,
@@ -1235,6 +1245,9 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     const int control = controlStart();
     if (control) native_wifi_logf(3, "wifi: control endpoint registration failed: %d", control);
     const int r = nw_wifi_start(&plat, &board);
+    const nw_wifi_awdl_events events = {nullptr, nullptr, fuxiAwdlCoex, nullptr};
+    if (!r) nw_wifi_awdl_set_events(&events);
+    uint64_t nextCoex = 0;
     st[0] = r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21;
     bool netDone = false;
     // The loop runs on interrupts once the MSI line is attached: it sleeps until the endpoint signals, a frame is queued to send or the
@@ -1250,6 +1263,13 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     for (uint64_t n = 0;; ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
+        if (!r && began >= nextCoex) {
+            nextCoex = began + 250000000ULL;
+            nw_wifi_status link{};
+            nw_wifi_status_get(&link);
+            const bool active = link.state == NW_STA_UP && link.freq_mhz >= 2412 && link.freq_mhz <= 2484;
+            __atomic_store_n(&fuxiSta24, active, __ATOMIC_RELAXED);
+        }
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;

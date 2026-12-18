@@ -1,5 +1,5 @@
 # NativeMetal: changes against https://github.com/FoXLinne/NativeMetal @ 3ecd503b7ec309c5a8fe9100212345f0791092fe
-# apply: git -C <checkout of 3ecd503b7ec309c5a8fe9100212345f0791092fe> apply NativeMetal.patch
+# selected small heap texture and bindless scratch optimizations from UniXNU/NativeMetal @ 9ab2d5afa41a32601cbdb9a6d870a22409c403e9
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 index d41c42f..b6124d1 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
@@ -224,9 +224,23 @@ index fbb4e34..c695893 100644
          out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
      }
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index eaabb70..3a2226b 100644
+index eaabb70..012b52c 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2283,11 +2283,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+-                        rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                        rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                         if (rs != NM_EMIT_OK) return rs;
+                         return dst_writer.emit_a740_fb_fetch_barrier();
+                     }
+-                    rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                    rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                     if (rs != NM_EMIT_OK) return rs;
+                     if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
+                         const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
 @@ -4294,6 +4294,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                   static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
                                  fb_fetch_pre_vsc_demote = true;
@@ -264,8 +278,23 @@ index eaabb70..3a2226b 100644
                                  pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
                                  pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
                                  pe.ts_start_slot = prof_gmem_start;
+@@ -7854,8 +7877,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+ 
+             case NM_CMD_BARRIER: {
+-                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
+                 if (t_prof.armed) t_prof.cur_barriers++;
++                if (writer.in_pass()) {
++                    st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
++                    if (st != NM_EMIT_OK) return st;
++                    break;
++                }
++                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
+                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 34fd7a1..aca8033 100644
+index 34fd7a1..6b55d52 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1439,7 +1439,7 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
@@ -285,7 +314,49 @@ index 34fd7a1..aca8033 100644
      uint16_t _nmPixelFormat;
      uint16_t _layout;
      uint32_t _hwSampleCount;
-@@ -13297,6 +13298,49 @@ @interface MTLSharedTextureHandle (NMV2SharedTextureHandleSPI)
+@@ -10810,8 +10811,33 @@ - (void)dealloc {
+     __unsafe_unretained NMV2VisibleFunctionTable *fragmentVFTs[kNMV2MaxComputeBufferSlots];
+ };
+ 
++struct NMV2BindlessRefStorage {
++    uint64_t stackIds[64];
++    uint32_t stackGens[64];
++    uint16_t stackKinds[64];
++    uint16_t stackFlags[64];
++    uint8_t stackWrites[64];
++    uint32_t stackCount = 0u;
++    std::vector<uint64_t> heapIds;
++    std::vector<uint32_t> heapGens;
++    std::vector<uint16_t> heapKinds;
++    std::vector<uint16_t> heapFlags;
++    std::vector<uint8_t> heapWrites;
++    inline void reset() noexcept {
++        stackCount = 0u;
++        if (__builtin_expect(!heapIds.empty(), 0)) {
++            heapIds.clear();
++            heapGens.clear();
++            heapKinds.clear();
++            heapFlags.clear();
++            heapWrites.clear();
++        }
++    }
++};
++
+ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
++    NMV2BindlessRefStorage _cbBlRefs[2];
+     NMV2Lock _lock;
+     __weak id<MTLDevice> _device;
+     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
+@@ -11074,6 +11100,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     BOOL _ownsSlots;
++    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
+     uint32_t _viewportCount;
+     uint32_t _scissorCount;
+     BOOL _viewportScissorDirty;
+@@ -13297,6 +13324,49 @@ @interface MTLSharedTextureHandle (NMV2SharedTextureHandleSPI)
  - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
  @end
  
@@ -335,7 +406,7 @@ index 34fd7a1..aca8033 100644
  @implementation NMV2Texture
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
  - (instancetype)init {
-@@ -14615,11 +14659,47 @@ - (void)getBytes:(void *)pixelBytes
+@@ -14615,11 +14685,47 @@ - (void)getBytes:(void *)pixelBytes
      [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0
          fromRegion:region mipmapLevel:level slice:0];
  }
@@ -383,7 +454,7 @@ index 34fd7a1..aca8033 100644
      NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
      if (!dev || !_desc) {
          nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
-@@ -14682,7 +14762,8 @@ - (void)getBytes:(void *)pixelBytes
+@@ -14682,7 +14788,8 @@ - (void)getBytes:(void *)pixelBytes
           ((uint64_t)pixelFormat == 500ULL || (uint64_t)pixelFormat == 505ULL ||
            (uint64_t)pixelFormat == 520ULL || (uint64_t)pixelFormat == 525ULL));
      const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
@@ -393,7 +464,7 @@ index 34fd7a1..aca8033 100644
          ? (uint16_t)NM_FMT_STENCIL8
          : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
                            : (isConvertedYCbCrView
-@@ -14744,7 +14825,7 @@ - (void)getBytes:(void *)pixelBytes
+@@ -14744,7 +14851,7 @@ - (void)getBytes:(void *)pixelBytes
              sliceRange.location != 0 || sliceRange.length != parentSlices) {
              return nil;
          }
@@ -402,7 +473,7 @@ index 34fd7a1..aca8033 100644
          // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
          const BOOL fullSurface =
              (levelRange.location == 0 && levelRange.length == parentMips &&
-@@ -14880,6 +14961,8 @@ - (void)getBytes:(void *)pixelBytes
+@@ -14880,6 +14987,8 @@ - (void)getBytes:(void *)pixelBytes
              viewLayerSize = (uint32_t)(_mipLayout.level_size[absBaseLevel] / (uint64_t)viewD);
          }
      }
@@ -411,7 +482,7 @@ index 34fd7a1..aca8033 100644
      view->_layerSizeBytes = viewLayerSize;
      view->_hwDescWidth = hwW;
      view->_hwDescHeight = hwH;
-@@ -14889,6 +14972,7 @@ - (void)getBytes:(void *)pixelBytes
+@@ -14889,6 +14998,7 @@ - (void)getBytes:(void *)pixelBytes
      view->_mipLayout = _mipLayout;
      view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
      view->_nmPixelFormat = viewFmt;
@@ -419,7 +490,20 @@ index 34fd7a1..aca8033 100644
      view->_layout = _layout;
      view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
      view->_gpuReadOnly = _gpuReadOnly;
-@@ -15528,17 +15612,25 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -15460,9 +15570,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
+     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1). On iOS/A725 (ubwc_unorm_snorm_int_compatible=false),
+     // allow UBWC for compositor linear<->sRGB/FP16 backdrop targets while skipping other view textures.
++    // UniXNU #75: small heap textures rarely amortize UBWC flag initialization.
++    const BOOL isSmallHeapRt = (uint64_t)desc.width * (uint64_t)desc.height < 32768ULL;
+     const BOOL wantUbwc =
+         (sampleCount == 1) &&
+-        !sDisableHeapUbwc &&
++        !sDisableHeapUbwc && !isSmallHeapRt &&
+ #if TARGET_OS_IPHONE
+         (((usage & MTLTextureUsagePixelFormatView) == 0) ||
+          nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat)) &&
+@@ -15528,17 +15640,25 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
          align = 4096ULL;
          hasMip = YES;
      } else if (isDepthStencil) {
@@ -454,7 +538,7 @@ index 34fd7a1..aca8033 100644
      } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
          NmA740Ubwc4Layout ubwc{};
          if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-@@ -15595,6 +15687,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -15595,6 +15715,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
          }
      }
  
@@ -462,7 +546,7 @@ index 34fd7a1..aca8033 100644
      uint64_t off = 0;
      if (![self _allocateOffset:&off size:totalBytes align:align
                  explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
-@@ -15609,7 +15702,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -15609,7 +15730,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
      NmV2ResourceInfo info{};
      if (nm_v2_resource_alloc_in_heap(
              dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
@@ -471,7 +555,7 @@ index 34fd7a1..aca8033 100644
              (uint32_t)desc.width, (uint32_t)desc.height, pitch, &info) != NM_V2_OK) {
          [self _reclaimAliasableRangeOffset:off size:totalBytes];
          if (nm_v2_diag_sky_enabled()) {
-@@ -15637,7 +15730,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -15637,7 +15758,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
      tex->_layerSizeBytes = layerSizeBytes;
      tex->_mipLayout = mipLayout;
      tex->_hasMipLayout = hasMip;
@@ -481,7 +565,7 @@ index 34fd7a1..aca8033 100644
      tex->_layout = layout;
      tex->_hwSampleCount = (uint32_t)sampleCount;
      nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-@@ -24142,8 +24236,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+@@ -24142,8 +24264,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
              return nil;
          }
          NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
@@ -492,7 +576,7 @@ index 34fd7a1..aca8033 100644
                                                            textureType:MTLTextureType2D
                                                                 levels:NSMakeRange(stencilAtt.level, 1)
                                                                 slices:NSMakeRange(stencilAtt.slice, 1)];
-@@ -25274,6 +25368,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -25274,6 +25396,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
      }
      NMV2Texture *s = (NMV2Texture *)sourceTexture;
      NMV2Texture *d = (NMV2Texture *)destinationTexture;
@@ -511,7 +595,7 @@ index 34fd7a1..aca8033 100644
      if (d->_isImmutableGpuRo) {
          NMV2_LOCK(_cmdBuf) {
              _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-@@ -25281,6 +25387,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -25281,6 +25415,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
          }
          return;
      }
@@ -530,7 +614,7 @@ index 34fd7a1..aca8033 100644
      if (s->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
          d->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
          [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
-@@ -25909,6 +26027,12 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+@@ -25909,6 +26055,12 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
      }
      NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
      NMV2Texture *d = (NMV2Texture *)destinationTexture;
@@ -543,7 +627,7 @@ index 34fd7a1..aca8033 100644
      if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
      if (d->_isImmutableGpuRo) {
          NMV2_LOCK(_cmdBuf) {
-@@ -26453,6 +26577,12 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -26453,6 +26605,12 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
          return;
      }
      NMV2Texture *s = (NMV2Texture *)sourceTexture;
@@ -556,7 +640,45 @@ index 34fd7a1..aca8033 100644
      NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
      if (d->_isGpuRo) {
          NMV2_LOCK(_cmdBuf) {
-@@ -32909,6 +33039,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -29573,20 +29731,15 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+     uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+-    struct NMV2BindlessRefStorage {
+-        uint64_t stackIds[64];
+-        uint32_t stackGens[64];
+-        uint16_t stackKinds[64];
+-        uint16_t stackFlags[64];
+-        uint8_t stackWrites[64];
+-        uint32_t stackCount = 0u;
+-        std::vector<uint64_t> heapIds;
+-        std::vector<uint32_t> heapGens;
+-        std::vector<uint16_t> heapKinds;
+-        std::vector<uint16_t> heapFlags;
+-        std::vector<uint8_t> heapWrites;
+-    };
+-    NMV2BindlessRefStorage blRefs[2];
++    NMV2BindlessRefStorage *blRefs = nullptr;
++    if (__builtin_expect(!_ownsSlots, 1)) {
++        blRefs = _cmdBuf->_cbBlRefs;
++    } else {
++        if (!_parallelBlRefs) {
++            _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
++        }
++        blRefs = _parallelBlRefs.get();
++    }
+     uint32_t blCount = 0u;
+ 
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+@@ -29786,6 +29939,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                         uint32_t fbFetchMask) -> BOOL {
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
++            rs.reset();
+             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+@@ -32909,6 +33063,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                NmV2Device *dev = nullptr) {
      char errBuf[384];
      const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
@@ -569,7 +691,7 @@ index 34fd7a1..aca8033 100644
      nm_v2_oslog_err("%s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx%s%s)",
                      method, reason, rc,
                      (unsigned long)(desc ? desc.pixelFormat : 0),
-@@ -33135,10 +33271,50 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -33135,10 +33295,50 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
  
      if (isDepthStencil) {
          // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
@@ -621,7 +743,7 @@ index 34fd7a1..aca8033 100644
          NmA740Tiled63Layout tiled{};
          const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                                                  (uint32_t)sampleCount, (uint32_t)layers, &tiled);
-@@ -34462,7 +34638,14 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+@@ -34462,7 +34662,14 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
      const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
      const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
      if (isDepthStencil) {

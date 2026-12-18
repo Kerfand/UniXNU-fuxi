@@ -50,6 +50,7 @@ static struct {
     bool power_pending;
     int power_result;
     char firmware[64];
+    uint32_t queued, published;
     uint64_t rx_dropped;
 } bt_sk={.boot=-1,.spec={2048,16,16}};
 
@@ -97,6 +98,13 @@ static errno_t bt_sk_io_status(void)
 
 /* UART owner side. rx_put returns the bytes taken: all of them while no
  * RX ring exists (discarded), else what fits in the FIFO. */
+void qbt_transport_rx_stats(uint32_t *counts)
+{
+    lck_mtx_lock(&bt_sk_lock);
+    counts[0]=bt_sk.queued; counts[1]=bt_sk.published;
+    counts[2]=bt_sk.rx_len; counts[3]=(uint32_t)bt_sk.rx_dropped;
+    lck_mtx_unlock(&bt_sk_lock);
+}
 uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
 {
     if(!n) return 0;
@@ -106,6 +114,7 @@ uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
     }
     if(n>BT_SK_FIFO-bt_sk.rx_len) n=BT_SK_FIFO-bt_sk.rx_len;
     if(!n) {lck_mtx_unlock(&bt_sk_lock);return 0;}
+    bt_sk.queued+=n;
     bt_sk_fifo_put(bt_sk.rx,bt_sk.rx_head,&bt_sk.rx_len,data,n);
     bt_sk_notify(bt_sk.rxring);
     return n;
@@ -226,6 +235,7 @@ static errno_t bt_sk_sync_rx(kern_nexus_provider_t prov __unused,kern_nexus_t ne
             kern_packet_finalize(ph) || kern_channel_slot_attach_packet(ring,slot,ph)) {
             kern_pbufpool_free(pool,ph);break;
         }
+        bt_sk.published+=n;
         bt_sk.rx_head=head;bt_sk.rx_len=length;
         prev=slot;
     }

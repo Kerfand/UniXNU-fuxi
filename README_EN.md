@@ -11,6 +11,26 @@
 | [Kerfand/NativeMetal (branch `fuxi-ios27`)](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | iOS 27 port of the GPU driver |
 | [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | Shared SM8550 support, pinned in [feeds.toml](feeds.toml) |
 
+## Current build · rounds 556–559
+
+Round 556 reached the lock screen on a Xiaomi 13. Round 559 uses the same kernel and GPU bundle with Apple USB enabled. The NativeMetal update tested in rounds 557–558 was reverted. The [NativeMetal patch](upstream-patches/NativeMetal.patch) targets FoXLinne commit `3ecd503b`.
+
+| Area | Changes |
+| --- | --- |
+| Display and power | Updated display wake and brightness handling, added PSCI idle support and temperature limits for CPU boost, and bounded GPU touch boost. The frame probe counts display latches. A 105 FPS average across UI gestures remains unverified. |
+| Wireless | Updated Wi-Fi and Bluetooth coexistence during BLE scans. Discovery counts and pairing still need device testing. |
+| Storage and boot | Rebased the DarwinBoot cache maintenance patch and retained runtime root partition selection with a [ShengUfs patch](patches/components/ShengUfs-fuxi-root.patch). |
+
+For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For Apple USB, replace that argument with `usb=1` and rebuild the payload and boot image. Apple USB disables serial screenshots, touch commands and remote reboot.
+
+| Component | Revision | Component | Revision |
+| --- | --- | --- | --- |
+| ArmCpu | `1e2da726` | Ath12kWifi | `b5c542ab` |
+| QcaBluetooth | `f61266ce` | XnuPrelink | `6f4a567b` |
+| DarwinBoot | `f4fda813` | RamBlock | `847e7207` |
+| ShengUfs | `31f953f4` | ShengHidInput | `d2830921` |
+| UniXNU-sm8550-common | `507be685` | GopFramebuffer | `46de7847` |
+
 ## Status
 
 | Feature | State | Notes |
@@ -26,7 +46,7 @@
 | Hardware video decoding | ✅ | Video playback |
 | Microphone | ✅ | Voice Memos recording |
 | Apple ID, App Store, APNs push | ✅ | Sign-in, app installation, push notifications |
-| USB | ✅ | Serial: restart, screenshot, touch; Apple USB mode |
+| USB | ⚠️ | Serial controls work. macOS detected an iPhone and attached usbmuxd. Xcode reported unavailable. Pairing remains unverified. |
 | GPU | ✅ | Top clock, frequency scaling, up to 120 Hz |
 | Sensors | ⚠️ | Auto-rotate and compass work; the light sensor delivers data, auto-brightness is not confirmed |
 | Third-party video | ⚠️ | Douyin works; Bilibili showed a black picture now and then, to be retested |
@@ -34,7 +54,7 @@
 | Stability | ⚠️ | The whole phone sometimes freezes, then the watchdog returns it to fastboot; under investigation |
 | Wi-Fi | ⚠️ | Works; slow, sometimes fails to join 5 GHz or has no internet after joining |
 | Bluetooth | ⚠️ | Scanning works but is slow and finds few devices; pairing is untested |
-| Brightness | ⚠️ | Adjustable; stops working after the screen has been off |
+| Brightness | ⚠️ | Updated wake handling. Repeated sleep and wake cycles need testing. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on device. See [camera status](#camera-status) |
 | Flashlight | ⚠️ | Hardware side done |
 | Mobile data | ❌ | Unavailable in this branch |
@@ -96,7 +116,7 @@ UniXNU-fuxi/scripts/apply-upstream-patches.sh
 ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 ```
 
-The script checks `UniXNU` and its components out at the commit named in the first line of each file in [upstream-patches/](upstream-patches/) and applies the patch; it stops if a checkout has local changes.
+The script pins DarwinBoot and RamBlock directly. Other patched components use the revision in each patch header. Build NativeMetal separately using the [driver instructions](scripts/nativemetal/).
 
 ### 3. Select the configuration and check it
 
@@ -104,7 +124,7 @@ The script checks `UniXNU` and its components out at the commit named in the fir
 cd ~/unixnu/UniXNU
 ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
 ./unixnu fetch -D ../UniXNU-fuxi
-../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps     # checks only, builds nothing; the last line should read "check done: 112 patches"
+../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps
 ```
 
 ### 4. Trust cache, Data seed and system image

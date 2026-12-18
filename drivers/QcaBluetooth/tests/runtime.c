@@ -225,6 +225,19 @@ static void discovery(void) {
     assert(stats.discovery.status[QBT_LE_EXT_SCAN_ENABLE] == 0x0c);
     assert(stats.discovery.replied[QBT_INQUIRY] == 1);
     assert(stats.discovery.inquiry_results == 1 && stats.discovery.le_extended_reports == 2);
+    uint8_t ext[35]={4,0x3e,32,13,1,1};
+    ext[28]=6; ext[29]=2;ext[30]=1;ext[31]=2;ext[32]=2;ext[33]=9;ext[34]='X';
+    uint8_t iq[18]={4,0x22,15,1,1,2,3,4,5,6};
+    uint8_t done[]={4,1,1,0};
+    for(unsigned i=0;i<2;i++) {
+        assert(qbt_receive(f->q,iq,sizeof(iq))==sizeof(iq));
+        assert(qbt_receive(f->q,ext,sizeof(ext))==sizeof(ext));
+    }
+    assert(qbt_receive(f->q,done,sizeof(done))==sizeof(done));
+    qbt_get_stats(f->q,&stats);
+    assert(stats.discovery.complete==1 && stats.discovery.distinct==1);
+    assert(stats.discovery.connectable==2 && stats.discovery.discoverable==2);
+    assert(stats.discovery.named==2 && stats.discovery.buckets==1);
     destroy(f);
     free(f);
 }

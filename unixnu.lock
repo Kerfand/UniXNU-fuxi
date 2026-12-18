@@ -16,10 +16,10 @@ commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"
 
 [source."ShengHidInput"]
-commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+commit = "d28309218dc11839d1478d384dcc5bdfc5d3563c"
 
 [source."ShengUfs"]
-commit = "3475e76e3342ad6a5197347cebfb1f80e821534c"
+commit = "31f953f472bc6c06a0483585583283a7fb3ff2ce"
 
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
@@ -37,7 +37,7 @@ commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
 commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
 
 [source."sm8550"]
-commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+commit = "507be685956d29a7e0f256f44547b732618c5375"
 
 [source."xnu"]
 commit = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"

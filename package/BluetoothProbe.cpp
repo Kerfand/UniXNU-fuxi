@@ -24,6 +24,7 @@
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
+extern "C" bool fuxi_wifi_coex_active(void);
 extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
 extern "C" {
@@ -467,6 +468,7 @@ void worker(void *,wait_result_t) {
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            qbt_set_wifi_coex(bt.core, fuxi_wifi_coex_active());
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
@@ -480,6 +482,22 @@ void worker(void *,wait_result_t) {
         uint64_t t=nowNs(nullptr);
         if(t>=health) {
             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
+            static uint64_t nextScanLog;
+            if(bt.powered && t>=nextScanLog){
+                nextScanLog=t+5000000000ULL;
+                const auto &d=stats.discovery;
+                uint32_t rx[4]; qbt_transport_rx_stats(rx);
+                printf("[bt-path] lap=%x len/max=%u/%u done/fail/cancel=%u/%u/%u unique32=%u eir=%u name/fail=%u/%u leConn/disc/name/rsp=%u/%u/%u/%u bytesIn/out/wait/drop=%u/%u/%u/%u\n",
+                    d.lap,d.duration,d.limit,d.complete,d.failed,d.cancel,d.distinct,d.eir_names,d.names,d.name_fail,
+                    d.connectable,d.discoverable,d.named,d.scan_rsp,rx[0],rx[1],rx[2],rx[3]);
+                printf("[bt-scan] coex=%u clamp=%u restore=%u replay/bad/rc=%u/%u/%u op=20%02x type=%u iv/w=%u/%u->%u/%u on=%u iq/le/ext=%u/%u/%u buckets=%u line/dma/mal/to=%u/%u/%u/%u\n",
+                    d.coex,(unsigned)stats.coex_clamps,(unsigned)stats.coex_restores,d.replay,d.rejected,d.last_rc,
+                    d.opcode,d.scan_type,d.interval,d.window,d.out_interval,d.out_window,d.enabled,
+                    d.inquiry_results,d.le_reports,d.le_extended_reports,d.buckets,(unsigned)bt.geni.stats.line_errors,
+                    (unsigned)bt.geni.stats.dma_errors,(unsigned)stats.malformed,(unsigned)stats.timeouts);
+                for(unsigned i=0;i<QBT_DISCOVERY_COMMANDS;i++)
+                    if(d.sent[i] || d.replied[i]) printf("[bt-cmd] %u tx/rx/rc=%u/%u/%u\n",i,d.sent[i],d.replied[i],d.status[i]);
+            }
             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
             native_bluetooth_stats[8]=bt.domain.slot;native_bluetooth_stats[9]=bt.domain.bank;

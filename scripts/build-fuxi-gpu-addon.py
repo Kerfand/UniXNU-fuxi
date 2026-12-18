@@ -612,10 +612,23 @@ static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
         }
         if (factor >= 0.0) {
             const BOOL on = factor > 0.001;
+            const BOOL wasOn = fuxiDisplayOn;
             fuxiDisplayOn = on;
-            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
-            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
-            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+            if (on) {
+                uint32_t dimScaled = factor >= 0.999 ? 65535u : (uint32_t)(factor * 65535.0 + 0.5);
+                if (!wasOn) {
+                    ++fuxiBlOns;
+                    fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+                    fuxiSendBacklightU32(@"fuxi-display-power", 1u);
+                }
+                if (dimScaled < 65535u || wasOn) {
+                    fuxiSendBacklightU32(@"fuxi-dim-factor", dimScaled);
+                }
+            } else {
+                ++fuxiBlOffs;
+                fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+                fuxiSendBacklightU32(@"fuxi-display-power", 0u);
+            }
         }
     } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
         if ([propObj isKindOfClass:[NSNumber class]]) {

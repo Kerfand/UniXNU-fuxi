@@ -227,7 +227,11 @@ __attribute__((noinline)) void native_legacy_gop_mapping_checkpoint(void) { __as
 __attribute__((noinline)) void native_legacy_client_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 
 extern "C" void fuxi_cpufreq_display_power(bool on);
+extern "C" volatile uint32_t native_legacy_panel_off;
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
+    // Block idle entry before restoring the display. Allow it only after a successful power-down.
+    if (stage == 3 && ordinal != 0) __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
+    // GopFramebuffer now publishes the final state, including blanked panels.
     native_legacy_pm_stage = stage;
     native_legacy_pm_status = status;
     native_legacy_pm_ordinal = (uint32_t)ordinal;

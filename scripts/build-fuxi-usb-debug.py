@@ -158,7 +158,7 @@ def main() -> None:
 
     # Stage a build-private copy so we can fit XNU's V57AP fileset __DATA budget
     # (<= 1.9 MiB total before com.apple.kec.Libm) without touching refer/QcomXnuUsbDebug:
-    #   1. Shrink static log ring from 4 MiB to 64 KiB.
+    #   1. Shrink static log ring from 4 MiB to 32 KiB.
     #   2. Move the 16 MiB static screenshot buffer out of __DATA BSS into an IOKit-allocated
     #      buffer supplied at runtime via qcom_usb_debug_set_screenshot_buffer().
     staged = OUT / 'src'
@@ -171,8 +171,8 @@ def main() -> None:
     old_log_def = '#define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)'
     if old_log_def not in buf_text:
         raise SystemExit(f'Expected {old_log_def!r} in {buf_hdr}')
-    # r260: back to 64 KiB (r242 shrank it to 32 KiB for the baseband bridge, now removed).
-    buf_hdr.write_text(buf_text.replace(old_log_def, '#define SOC_USB_LOG_BUFFER_BYTES (64u * 1024u)', 1))
+    # Reserve two 16 KiB pages for driver growth in the V57AP fileset.
+    buf_hdr.write_text(buf_text.replace(old_log_def, '#define SOC_USB_LOG_BUFFER_BYTES (32u * 1024u)', 1))
 
     shot_src = staged / 'kernel/QcomUsbScreenshot.c'
     shot_text = shot_src.read_text()

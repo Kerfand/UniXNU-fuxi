@@ -212,9 +212,11 @@ def adapt_fuxi_legacy_display(source):
             '            return "active pipe IOVA scans the page";',
         ),
         (
-            '    bool directOn=false,directBoot=true;\n'
+            '    bool directOn=false,directBoot=true;',
+            '    bool directOn=false,directBoot=true,directNeedStart=false,directScaleNeeded=false,directScaledActive=false;',
+        ),
+        (
             '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;',
-            '    bool directOn=false,directBoot=true,directNeedStart=false,directScaleNeeded=false,directScaledActive=false;\n'
             '    static constexpr unsigned kMaxDirectPipes=4;\n'
             '    uint32_t directPipes[kMaxDirectPipes]={0x4000,0x6000,0,0};\n'
             '    uint32_t directPipeOffsets[kMaxDirectPipes]={0,0,0,0};\n'
@@ -282,7 +284,11 @@ def adapt_fuxi_legacy_display(source):
             '        IOWorkLoop *loop=getWorkLoop();\n'
             '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
             '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+            '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
+            '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
+            '        if(!mdpMap || !directPages || !addedLatch) {\n'
+            '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
+            '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
             '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
             '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
             '            return;\n'
@@ -304,7 +310,11 @@ def adapt_fuxi_legacy_display(source):
             '        IOWorkLoop *loop=getWorkLoop();\n'
             '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
             '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+            '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
+            '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
+            '        if(!mdpMap || !directPages || !addedLatch) {\n'
+            '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
+            '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
             '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
             '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
             '            native_dpu_direct_info[0]=0xdead0002u;\n'
@@ -457,15 +467,10 @@ def adapt_fuxi_legacy_display(source):
             '              directScalerVer,directBootOpMode,directBootScalerOpMode);',
         ),
         (
-            '    void flip(uint32_t iova,uint32_t stride) {\n'
-            '        shownStride=stride;\n'
             '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
             '        mdp[kCtlFlush/4]=0x3;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '    }',
-            '    void flip(uint32_t iova,uint32_t stride) {\n'
-            '        shownStride=stride;\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");',
             '        programDirectScale(iova!=directBootIova);\n'
             '        for(unsigned i=0;i<directPipeCount;++i) {\n'
             '            mdp[(directPipes[i]+0x14u)/4]=iova+directPipeOffsets[i];\n'
@@ -477,16 +482,13 @@ def adapt_fuxi_legacy_display(source):
             '        if(directNeedStart) {\n'
             '            mdp[directCtlStart/4]=1u;\n'
             '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        }\n'
-            '    }',
+            '        }',
         ),
         (
             '        const uint32_t flush=mdp[kCtlFlush/4];\n'
-            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
-            '        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;',
+            '        bool pending=(flush&0x3)!=0;',
             '        const uint32_t flush=mdp[directCtlFlush/4];\n'
-            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
-            '        const bool pending=(flush&directFlushMask)!=0, late=ns>=50000000ull;',
+            '        bool pending=(flush&directFlushMask)!=0;',
         ),
         (
             '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
@@ -609,28 +611,10 @@ def adapt_fuxi_legacy_display(source):
             '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
             '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
         ),
-        (
-            '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
-            '           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||\n'
-            '           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||\n'
-            '           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
-            '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '        }',
-            '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
-            '           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||\n'
-            '           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||\n'
-            '           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '           !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||\n'
-            '           !native_legacy_surface_bounds((uint32_t)video.v_width,(uint32_t)video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '        }',
-        ),
-        (
-            '        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-            '        if(!gpuBypass && video.v_width==width && video.v_height==height && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-        ),
+        ('           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n        }',
+            '           !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||\n           !native_legacy_surface_bounds((uint32_t)video.v_width,(uint32_t)video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n        }'),
+        ('        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+            '        if(nativeFull && !gpuBypass && video.v_width==width && video.v_height==height && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {'),
         (
             '        if(half) {\n'
             '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
@@ -882,6 +866,15 @@ extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''
 
+# Older Adreno740 has only the legacy fence API. Report unavailable so
+# gpuWrote uses the existing fences_detail path, never a fabricated completion.
+if native_adreno and not (ROOT / 'drivers/Adreno740/NativeAdrenoScanoutSync.h').exists():
+    adreno_stubs += '''
+extern "C" bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
+extern "C" void native_adreno_scanout_released(void) {}
+'''
+
 support = OUT / 'LegacyDisplaySupport27.cpp'
 support.write_text(f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Generated by build-fuxi-legacy-display-27.py.
@@ -956,6 +949,14 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 // arm64e.kernel link resolves PAC auth pointers cleanly (equivalent to absent weak hooks).
 extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {{return -1;}}
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) {{return KERN_NOT_SUPPORTED;}}
+// Optional sheng board hooks have no fuxi provider. Reject hardware-vblank
+// registration so NativeLegacyDisplay retains its existing timer fallback.
+extern "C" int sheng_dpu_vblank_register(void (*)(void *),void *) {{return -1;}}
+extern "C" void sheng_dpu_vblank_arm(bool) {{}}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {{return 0;}}
+extern "C" void sheng_display_standby_notify(bool) {{}}
+extern "C" void sheng_display_standby_wait_awake(void) {{}}
+extern "C" void sheng_gpu_note_display_wait(void) {{}}
 {adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')

@@ -3,17 +3,17 @@ name = "sm8550"
 kind = "soc"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common"
 # Replace with a reviewed 40-character commit from the selected SoC repository.
-commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+commit = "507be685956d29a7e0f256f44547b732618c5375"
 
-# Fork of ShengUfs that selects the root GPT partition at runtime via the
+# Official ShengUfs plus the device source patch selects the root GPT partition via the
 # vermeer-root-partition boot argument (defaulting to "userdata") and exports
 # native_ufs_root_diagnostics(). Keeps Android's userdata partition untouched
 # by targeting a dedicated "unixnu" partition.
 [[source]]
 name = "ShengUfs"
 kind = "driver"
-git = "https://github.com/qusno1/ShengUfs.git"
-commit = "3475e76e3342ad6a5197347cebfb1f80e821534c"
+git = "https://github.com/UniXNU/ShengUfs.git"
+commit = "31f953f472bc6c06a0483585583283a7fb3ff2ce"
 
 # Freestanding SM8550 DWC3 USB CDC-ACM kernel log, control, and screenshot module.
 [[source]]
@@ -34,4 +34,4 @@ commit = "a923703792a94196cefaf49293c162a4919e202a"
 name = "ShengHidInput"
 kind = "refer"
 git = "https://github.com/UniXNU/ShengHidInput.git"
-commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+commit = "d28309218dc11839d1478d384dcc5bdfc5d3563c"

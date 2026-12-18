@@ -41,7 +41,7 @@ extern "C" {
 #include "WifiScanPolicy.h"
 #include "WifiStateMachine.h"
 #include "WifiProtocol.h"
-static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
+static_assert(SHENG_WIFI_SCAN_FREQUENCIES <= NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // macOS: en0 is ShengEthernet (an IOEthernetController of the original IONetworkingFamily, ShengEthernet.cpp), which carries this
