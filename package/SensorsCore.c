@@ -388,6 +388,7 @@ static void lookup_step(SnsCore *c, uint64_t t)
     }
     if (c->cfg.list == 2 && !c->conn[SNS_CONN_LIST].pending) {
         unsigned state = c->loc_requested;
+        if (state == 2 && t - c->discovery_started < 45000u) state = 0;
         if ((state == 3 || state == 5) && t >= c->loc_stop_ms) state = 6;
         if (state == 2 || state == 4 || state == 6) {
             SpbOut out;
@@ -404,7 +405,7 @@ static void lookup_step(SnsCore *c, uint64_t t)
             }
             int rc = request(c, SNS_CONN_LIST, &c->loc_id, msg, req, spb_done(&out), PaganiSensorKinds);
             c->loc_requested = rc ? (state == 4 ? 6 : 7) : state + 1;
-            c->loc_stop_ms = t + (state == 4 ? 30000 : 15000);
+            c->loc_stop_ms = t + (state == 4 ? 180000 : 15000);
             SntText line;
             begin(c, &line, "gnss579 request");
             snt_kd(&line, "ms", t);

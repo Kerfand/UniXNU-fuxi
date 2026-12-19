@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,75 @@ grade:
+@@ -2044,6 +2044,76 @@ grade:
  	}
  #endif
  
@@ -38,6 +38,7 @@ index 2467b24..a7f393b 100644
 +						"/Applications/Stocks.app/Stocks",
 +						"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
 +						"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
++						"/usr/libexec/locationd",
 +					};
 +					for (size_t i = 0; i < sizeof(fuxi_appleid_targets) / sizeof(fuxi_appleid_targets[0]); ++i) {
 +						if (strcmp(fpath, fuxi_appleid_targets[i]) == 0) {

@@ -1512,10 +1512,52 @@ static void fuxi_install_torch_hooks(void) {
     }
 }
 
+static NSDictionary *fuxi_loc_compute_cohort_map(id self, SEL _cmd, id graph) {
+    (void)self; (void)_cmd; (void)graph;
+    return @{};
+}
+
+static void fuxi_loc_enable_auto_cohort(id self, SEL _cmd, id path) {
+    (void)self; (void)_cmd; (void)path;
+}
+
+static void fuxi_install_locationd_hooks(void) {
+    dlopen("/System/Library/PrivateFrameworks/LocationSupport.framework/LocationSupport", RTLD_NOW);
+    Class cls = objc_getClass("CLAutoCohortUtilities");
+    int hooked = 0;
+    if (cls) {
+        Class meta = object_getClass((id)cls);
+        Method m1 = class_getClassMethod(cls, sel_registerName("computeAutoCohortMapWithStarterGraph:"));
+        if (m1) {
+            method_setImplementation(m1, (IMP)fuxi_loc_compute_cohort_map);
+            hooked++;
+        } else if (meta) {
+            class_addMethod(meta, sel_registerName("computeAutoCohortMapWithStarterGraph:"), (IMP)fuxi_loc_compute_cohort_map, "@@:@");
+            hooked++;
+        }
+        Method m2 = class_getClassMethod(cls, sel_registerName("enableAutoCohortingForProcessAtPath:"));
+        if (m2) {
+            method_setImplementation(m2, (IMP)fuxi_loc_enable_auto_cohort);
+            hooked++;
+        }
+    }
+    int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (fd >= 0) {
+        char buf[96];
+        int n = snprintf(buf, sizeof buf, "[fuxi-loc] CLAutoCohortUtilities disabled (cls=%d hooked=%d)\n", cls != Nil, hooked);
+        if (n > 0) (void)write(fd, buf, (size_t)n);
+        close(fd);
+    }
+}
+
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
     const char *prog = getprogname();
     gLog = os_log_create("org.unixnu.fuxi.appleid", "compat");
     if (!prog) return;
+    if (!strcmp(prog, "locationd")) {
+        fuxi_install_locationd_hooks();
+        return;
+    }
     if (!strcmp(prog, "mobileactivationd")) {
         gRoles = kRoleActivation;
     } else if (!strcmp(prog, "akd")) {

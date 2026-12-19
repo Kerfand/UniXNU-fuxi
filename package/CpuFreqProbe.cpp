@@ -741,7 +741,6 @@ void governorThread(void *, wait_result_t) {
     // fuxi r402 PROBE: what the CPU clocks do while frames are drawn; one line per 2 s of drawing.
     bool warmCluster = false;
     const uint64_t governorStart = mach_absolute_time();
-    struct {uint32_t win, boost, shed, clip, lmh, cap[3], dcap, peak[3], primeVote; uint64_t core[8], ns, vote[3], state[3], busy[3];} cf = {};
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
@@ -943,7 +942,6 @@ void governorThread(void *, wait_result_t) {
                         d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
                     if (capKHz < l.khz[nonTurboMax]) {
-                        if (framing) ++cf.cap[d];
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
                         if (d == 0 && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
@@ -971,7 +969,6 @@ void governorThread(void *, wait_result_t) {
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
-                    if (framing) ++cf.dcap;
                     const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -1012,13 +1009,6 @@ void governorThread(void *, wait_result_t) {
             rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
-            if (framing && d == 2 && rec.vote_mhz[d] > cf.primeVote) cf.primeVote = rec.vote_mhz[d];
-            if (framing && rec.state_mhz[d] > cf.peak[d]) cf.peak[d] = rec.state_mhz[d];
-            if (framing) {cf.vote[d] += rec.vote_mhz[d]; cf.state[d] += rec.state_mhz[d]; cf.busy[d] += busy[d];}
-        }
-        if (framing) {
-            for (unsigned c = 0; c < kCpus; ++c) cf.core[c] += cpuBusy[c];
-            ++cf.win; cf.ns += ns; cf.boost += boost; cf.shed += curRecMask != SHENG_CPU_MASK_ALL; cf.clip += d2Clipped; cf.lmh += pLmhActive;
         }
         if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
@@ -1028,18 +1018,6 @@ void governorThread(void *, wait_result_t) {
             sched_perfcontrol_update_recommended_cores(wantRecMask);
             curRecMask = wantRecMask;
             __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);
-        }
-        if (cf.ns >= 2000000000ull && cf.win) {
-            const uint32_t n = cf.win;
-            printf("[fuxi-cf] tune %u win %u boost %u | vote %u %u %u | state %u %u %u | busy %u %u %u | cap %u %u %u d1cap %u clip %u lmh %u shed %u | hot %d\n",
-                   (unsigned)gTune, n, cf.boost, (unsigned)(cf.vote[0] / n), (unsigned)(cf.vote[1] / n), (unsigned)(cf.vote[2] / n),
-                   (unsigned)(cf.state[0] / n), (unsigned)(cf.state[1] / n), (unsigned)(cf.state[2] / n),
-                   (unsigned)(cf.busy[0] / n), (unsigned)(cf.busy[1] / n), (unsigned)(cf.busy[2] / n),
-                   cf.cap[0], cf.cap[1], cf.cap[2], cf.dcap, cf.clip, cf.lmh, cf.shed, (int)pHotMc);
-            printf("[cores530] busy_pm %u %u %u %u %u %u %u %u mask %x peak_mhz %u %u %u turbo %u vote_max %u lut %u\n",
-                   (unsigned)(cf.core[0] / n), (unsigned)(cf.core[1] / n), (unsigned)(cf.core[2] / n), (unsigned)(cf.core[3] / n), (unsigned)(cf.core[4] / n), (unsigned)(cf.core[5] / n), (unsigned)(cf.core[6] / n), (unsigned)(cf.core[7] / n),
-                   (unsigned)curRecMask, cf.peak[0], cf.peak[1], cf.peak[2], (unsigned)gBoostEnabled, cf.primeVote, (unsigned)gLevels[2].boostKHz);
-            cf = {};
         }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
         if (gMemBcm.ready) {

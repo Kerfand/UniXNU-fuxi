@@ -714,7 +714,7 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
 void native_legacy_display_late_probe(void) {
     {
         thread_t thread = nullptr;
-        if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+        if (false && kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
     sheng_software_aes_probe();
     sheng_usb_probe();
@@ -838,11 +838,11 @@ void native_legacy_display_late_probe(void) {
                             PE_parse_boot_argn("dpu-scanout", &dpuScanout, sizeof(dpuScanout));
                             if (dpuMode || dpuScanout) {
                                 thread_t dpuDiag = nullptr;
-                                if (kernel_thread_start(fuxiDpuDiagThread, nullptr, &dpuDiag) == KERN_SUCCESS)
+                                if (false && kernel_thread_start(fuxiDpuDiagThread, nullptr, &dpuDiag) == KERN_SUCCESS)
                                     thread_deallocate(dpuDiag);
                             }
                             thread_t stallDiag = nullptr;
-                            if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)
+                            if (false && kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)
                                 thread_deallocate(stallDiag);
                         }
                         sheng_thermal_probe();

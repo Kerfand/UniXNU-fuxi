@@ -8,7 +8,8 @@ python3 - <<'PY'
 import plistlib
 keys=['com.apple.private.security.no-container','com.apple.private.logging.admin','com.apple.private.logging.diagnostic','com.apple.private.logging.stream',
  'com.apple.logging.local-store','com.apple.private.hid.client.event-dispatch','com.apple.private.hid.client.event-monitor',
- 'com.apple.private.hid.client.service-protected','com.apple.private.hid.client.admin']
+ 'com.apple.private.hid.client.service-protected','com.apple.private.hid.client.admin',
+ 'com.apple.locationd.simulation']
 open('work/sensord/ent.plist','wb').write(plistlib.dumps(dict({k:True for k in keys},**{'com.apple.security.iokit-user-client-class':['FuxiSpuClient']})))
 PY
 codesign --force --sign - --pagesize 4096 --identifier org.unixnu.fuxi.logdump --entitlements $W/ent.plist $W/bin/fuxi-logdump

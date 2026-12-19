@@ -1,6 +1,6 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 完整交接文档
 
-> **当前交接见文末「Round 595–598 自动亮度与传感器修复」。蓝牙扫描修复（586/587）、手电筒修复（589）、文件应用闪退修复（593/594）及自动亮度修复（596–598，干净镜像 `images/boot-ios27-round598.img`）均已真机验证，无探针与 `logdump`，GPS 暂停。** 设备已返回 `fastboot`。
+> **当前交接见文末「Round 605–620 GPS（GNSS + QMI LOC + `locationd` + CoreLocation）修复」。蓝牙扫描修复（586/587）、手电筒修复（589）、文件应用闪退修复（593/594）、自动亮度修复（596–598）及 GPS + `locationd` 修复（605–620，干净镜像 `images/boot-ios27-round620.img`）均已完成，无探针与 `logdump`，背光开启。**
 > **历史相机记录见 Round 468–502。** Round 477 正式 HAL 可在相机内切换主摄与前摄，主摄仍暗，录像未验收。仅用 fastboot boot 临时启动。
 > **早期里程碑**：GPU 驱动换成 NativeMetal ✅ / 抖音视频正常播放 ✅ / 自动旋转、指南针 ✅ / 横屏与亮度 ✅ / UEFI 支持按键 ✅ / 手电筒底层硬件已点亮（UI 入口待接通）/ 相机 4 颗传感器已上电识别
 > **工作目录**：`/Users/kerfand/UniXNU-Fuxi-iOS27`  
@@ -882,3 +882,30 @@ fastboot devices
   - Round 598 干净终版（`images/boot-ios27-round598.img`，舞台目录 `work/sns598/stage598`）：
     - 正常启动并解锁，`CBD.init disableSync=1`、`CBD.start disableSync=1`、`DisplayBrightnessAuto=1.000`、`AppleARMBacklight` 120Hz 与背光正常点亮，`TCS3720ALSPRX` 实时上报真实 lux（`light 86`）；
     - 探针与 `FXLOG` 行数严格为 **0**，设备已安全返回 `fastboot`（`92442d3d`）。
+
+## Round 605–620 GPS（GNSS + QMI LOC + `locationd` + CoreLocation）修复（当前交接）
+
+**已修复并完成干净终版构建与日志验收（干净镜像 `images/boot-ios27-round620.img`，SHA-256 `bbdc2e11d218d94ddedf43905462d0c71b9eca80dc25483704d43075b7198478`，舞台目录 `work/gps620/stage`），无探针与 `logdump`（`FXLOG=0`），`unixnu.toml` 保持 2694 字节未改（保留 `thid_should_crash=0` 与 Round 572–598 全部优化和修复），背光正常开启，保持 `com.apple.CommCenter` 禁用（无蜂窝/SIM）。**
+
+- **MPSS / GNSS 硬件子系统拉起修复（Round 605–611，备份在 `backup/gps605/`–`backup/gps611/`）**：
+  1. **RPMh 代理供电轨与 SPI 5 冲突**：`FuxiModemProbe.cpp` 的 `voteRails()` 改用 `AppsSmmuLock` + 轮询共享 TCS 2 完成（`rscTcsComplete`），不再开启 `RSC_DRV_IRQ_ENABLE` bit 2（消除 CPU 0 SPI 5 电平中断风暴），跳过破坏 `MC0` DDR 带宽的 `voteIpaClock()`，并移除重复的 SPI 5 注册。
+  2. **AOP QMP 邮箱复用**：由 `AdspProbe.cpp` 导出 `fuxi_adsp_qmp_send()`，供 `FuxiModemProbe.cpp` 复用已握手的 AOP QMP 邮箱（移除空指针 `gOwner.qmp` 路径与无条件首次 `QCOM_SCM_PAS_SHUTDOWN`）。
+  3. **PAS 元数据低 4 GiB 物理地址与 WC 拷贝**：`modem_dtb`（PAS 38）要求 `< 4 GiB` 物理地址且 `0x81480000`（TZ `RSRV0`）会触发 EL2/XPU 复位；改用 `cdsp_region` 未使用尾部（`0x9cc00000` / `0x9cc04000`），并在 `loadSegments()` 使用 8 字节 `volatile` 的 `copyWc`/`zeroWc` 避免 WC `DC ZVA` 卡死。
+  4. **默认启用与启动加速**：`fuxi_gnss_start()` 默认 `mode=1`（无需额外 boot-arg），并将 `ownerThread` 启动延时从 `15s` 缩至 `2s`；静默 `fuxi_modem.c` 中每包 TFTP 刷屏日志。
+- **QMI LOC `0x10` 客户端 + `FuxiGnss` IOKit 发布 + `locationd` / CoreLocation 桥接（Round 612–614，备份在 `backup/gps612/`–`backup/gps614/`）**：
+  1. `UniXNU-fuxi/package/gnss/fuxi_modem.c`：
+     - 新增专用 QRTR 客户端端口 `0x4008` 对接 SM8550 QMI LOC 服务（`service 0x10`, `node=0 port=125 instance=2`）；
+     - 定位并修复 SM8550 `QMI_LOC_REG_EVENTS`（`0x0021`）`err=48`（`QMI_ERR_INVALID_ARG`）：补齐高通新平台必需的 `AFW` 客户端识别 TLV（`0x10` Client String ID = `"AFW"`、`0x11` Client Type = `1` `QMI_LOC_CLIENT_TYPE_AFW`）；
+     - 注册 `POSITION_REPORT | GNSS_SV_INFO`（`0x0021`），下发 `QMI_LOC_SET_OPERATION_MODE`（`0x004A`, `STANDALONE=4` 纯独立星历搜星，不依赖蜂窝/SUPL）、`QMI_LOC_INJECT_UTC_TIME`（`0x0038` 注入 AP 日历时间加速冷启动 TTFF）与 `QMI_LOC_START`（`0x0022`, 1Hz 周期定位）；
+     - 无浮点指令（全整数 + IEEE-754 位模式存储，兼容 `-mgeneral-regs-only`）解析 `0x0024`（位置报告）与 `0x0025`（卫星列表，修复 SNR 有效位 `1 << 7 = 0x80`），串口严格不打印原始经纬度。
+  2. `UniXNU-fuxi/package/gnss/FuxiModemProbe.cpp`：发布带 `NativeSandboxGrantAll=true` 的 `IOService` `"FuxiGnss"`，实时更新 88 字节 `"fuxi-gnss-fix"` `OSData` 属性。
+  3. `UniXNU-fuxi/package/BootWatchdogPolicy.c`：从 `lite_jobs[]` 移除 `com.apple.locationd`（保留 `com.apple.CommCenter` 禁用）。
+  4. `UniXNU-fuxi/package/fuxi-sensord.m` & `UniXNU-fuxi/scripts/pack-sensord.sh`：为 `fuxi-logdump` 增加 `com.apple.locationd.simulation` 权限，独立后台队列 1Hz 读取 `FuxiGnss` `"fuxi-gnss-fix"` 并通过 `CoreLocation` `CLSimulationManager` 将有效实时 GNSS 定位喂入 `locationd` 供所有 iOS 27 应用使用（TrustCache 7 模块 `ver=2`，`mod 6` `179 -> 180` 排序）。
+- **Round 408 `locationd` 崩溃致 App Store 白屏根因定位与修复（Round 615–620，备份在 `backup/gps616/`、`backup/gps620/`）**：
+  1. **根因定位（`FXLOG` + `sheng-exc` + `.ips` 崩溃报告 + `libdispatch` 反汇编）**：启用 `locationd` 后，App Store 打开白屏并触发 `0x8BADF00D` watchdog 超时；实测发现 `locationd` 并非单纯死锁，而是每次启动约 5.8 秒后在 `LocationSupport` 的 `Cohort:0` 共享队列（`_dispatch_lane_serial_drain`，`libdispatch.dylib + 0xa6b8`）对 `__ptrauth_objc_isa_pointer`（`0x6ae1`）校验失败触发 FPAC 崩溃（`OS_REASON_PAC_EXCEPTION` `ns=28` `code=0x105` `subcode=0xdac11a30`），反复崩溃重启导致等待定位响应的 App 卡死白屏。
+  2. **修复**：在 `UniXNU-fuxi/patches/xnu/fuxi-appleid-compat-inject.patch` 将 `/usr/libexec/locationd` 加入注入名单，并在 `UniXNU-fuxi/package/FuxiAppleID.mm` 中新增仅针对 `locationd` 的轻量钩子（不加载任何 Apple ID / Store 钩子），挂钩 `+[CLAutoCohortUtilities computeAutoCohortMapWithStarterGraph:]` 返回 `@{}` 与 `+[CLAutoCohortUtilities enableAutoCohortingForProcessAtPath:]` 空实现，禁用自动 Cohort 合并。
+- **真机实测（Round 620 干净终版 `images/boot-ios27-round620.img`）**：
+  - `FUXI_STAGE 1/4 modem`、`FUXI_STAGE 2/4 qrtr` 一次通过，无任何重启/异常；
+  - `[gnss] LOC available node=0 port=125 instance=2`、`QMI_LOC resp 0x0021 / 0x004a / 0x0038 / 0x0022` 全部返回 **`result=0 err=0`**，`[gnss] QMI_LOC session active`，1Hz `0x0024` POS 与 `0x0025` SV 报告持续上报；
+  - `[gnss] published IOService FuxiGnss` → `[fuxi-sensord] gnss: connected to FuxiGnss IOService` → `[fuxi-sensord] gnss: CLSimulationManager ready`；
+  - `[fuxi-appleid-inject] pid=72 locationd -> /usr/lib/libFuxiAppleID.dylib` 生效，`locationd[72]` 持续运行 100+ 秒 **0 次 FPAC 崩溃 / 0 次退出**，0 `FXLOG`（待回连后复验 App Store 界面）。

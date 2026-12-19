@@ -375,80 +375,13 @@ op_compass(void *context, uint64_t timestamp, const uint8_t report[SNS_COMPASS_R
 }
 
 static void
-log_summary(void)
-{
-    uint32_t dispatched = 0, unbound = 0, restamped = 0;
-    fuxi_sensors_hid_counts(&dispatched, &unbound, &restamped);
-    if (gCore) {
-        PaganiSensorsStatus st;
-        sns_core_status(gCore, &st);
-        uint32_t total_ev = 0;
-        for (unsigned k = 0; k < PaganiSensorKinds; ++k) total_ev += st.events[k];
-        const int using_rotv = (gCore->compass.compass_mode == SNS_COMPASS_MODE_ROTV && gCore->compass.rotv_valid);
-        const int32_t *qsrc = using_rotv ? gCore->compass.rotv_q : gCore->compass.fallback_q;
-        int32_t nq[4] = {0, 0, 0, 0};
-        if (gCore->compass.rotv_valid || gCore->compass.fallback_valid) {
-            for (unsigned i = 0; i < 4u; ++i) {
-                nq[i] = (int32_t)(((int64_t)qsrc[i] * 1000ll) >> 30);
-            }
-        }
-        const char *bsrc = (gCore->compass.active_bias_src == SNS_COMPASS_BIAS_MAGCAL) ? "mcal"
-            : (gCore->compass.active_bias_src == SNS_COMPASS_BIAS_DEFAULT) ? "pcb" : "none";
-        const int32_t mhdg = (gCore->compass.last_mag_heading_mdeg >= 0) ? (gCore->compass.last_mag_heading_mdeg / 1000) : -1;
-        const int32_t rhdg = (gCore->compass.last_rotv_heading_mdeg >= 0) ? (gCore->compass.last_rotv_heading_mdeg / 1000) : -1;
-        printf("[sensors] status st=%d err=%d found=%#x desc=%#x stream=%#x rep=%u ev=%u(%u,%u,%u,%u,%u,%u,%u) orient=%d hw=%d/%d hid=%u/%u/%u drop=%u/%u\n",
-            st.stage, st.error, st.found, st.described, st.streaming, st.reports, total_ev,
-            st.events[0], st.events[1], st.events[2], st.events[3], st.events[4],
-            st.events[PaganiSensorRotv], st.events[PaganiSensorMagCal],
-            gCore->orient.state,
-            sfx_milli(gCore->sensor[PaganiSensorAccel].hw_rate) / 1000,
-            sfx_milli(gCore->sensor[PaganiSensorGyro].hw_rate) / 1000,
-            dispatched, unbound, restamped, gDropped, gTooLong);
-        printf("[sensors] compass=%u(%d.%03d) src=%s bsrc=%s mb=%d,%d,%d mhdg=%d rhdg=%d racc=%d mcal=%d dist=%u/%u(r=%#x) mrej=%u yrej=%u verr=%u ref=%u,%u,%d\n",
-            gCore->compass_events,
-            gCore->compass.last_heading_mdeg / 1000,
-            (gCore->compass.last_heading_mdeg >= 0 ? gCore->compass.last_heading_mdeg : -gCore->compass.last_heading_mdeg) % 1000,
-            using_rotv ? "rotv" : "fus", bsrc,
-            gCore->compass.active_bias[0] >> 16, gCore->compass.active_bias[1] >> 16, gCore->compass.active_bias[2] >> 16,
-            mhdg, rhdg,
-            gCore->compass.rotv_acc, gCore->compass.mag_cal_acc,
-            (unsigned)gCore->compass.mag_disturbed, gCore->compass.mag_disturb_events,
-            gCore->compass.mag_disturb_reason, gCore->compass.mag_cal_rejected,
-            gCore->compass.mag_innov_reject_cnt, gCore->compass.last_vec_err_mut,
-            gCore->compass.earth_ref_norm_mut, gCore->compass.earth_ref_horiz_mut,
-            gCore->compass.earth_ref_up_mut);
-        printf("[sensors] pose rq=%d,%d,%d,%d nq=%d,%d,%d,%d mag=%d,%d,%d zb=%d,%d,%d tcal=%d stuck=%u/%u/%u\n",
-            gCore->compass.rotv_raw_enu_milli[0], gCore->compass.rotv_raw_enu_milli[1],
-            gCore->compass.rotv_raw_enu_milli[2], gCore->compass.rotv_raw_enu_milli[3],
-            nq[0], nq[1], nq[2], nq[3],
-            gCore->compass.mag_raw[0] >> 16, gCore->compass.mag_raw[1] >> 16, gCore->compass.mag_raw[2] >> 16,
-            (int)(((int64_t)gCore->compass.gyro_bias[0] * 1000ll) >> 16),
-            (int)(((int64_t)gCore->compass.gyro_bias[1] * 1000ll) >> 16),
-            (int)(((int64_t)gCore->compass.gyro_bias[2] * 1000ll) >> 16),
-            gCore->compass.has_trusted_mag_cal ? gCore->compass.trusted_mag_cal_acc : -1,
-            (unsigned)gCore->compass.rotv_stuck, gCore->compass.rotv_stuck_events, gCore->rotv_bounces);
-    }
-    if (gRpcEnabled) {
-        SsrStatus rst;
-        if (fuxi_sensors_rpc_status(&rst) == 0) {
-            printf("[sensors] rpc status st=%d err=%d att=%u calls=%u open=%u miss=%u rd=%u wr=%u ref=%u bytes=%llu heap=%u note=%s\n",
-                rst.stage, rst.error, rst.attaches, rst.calls, rst.opens, rst.missing,
-                rst.reads, rst.writes, rst.refused, rst.bytes, rst.heap_used, rst.note);
-        }
-    }
-}
-
-static void
 sensors_thread(void *arg, wait_result_t wr)
 {
     (void)arg;
     (void)wr;
-    uint64_t next_status = fs_now_ms(NULL) + 15000ull;
     uint64_t next_persist = fs_now_ms(NULL) + 2000ull;
-    unsigned status_count = 0;
     uint32_t last_gen = 0xffffffffu;
     int last_up = -1;
-    int smmu_checked = 0;
 
     for (;;) {
         if (gCore) {
@@ -503,16 +436,6 @@ sensors_thread(void *arg, wait_result_t wr)
             }
         }
         test_rot_tick(now);
-        if (now >= next_status) {
-            log_summary();
-            if (gRpcEnabled && !smmu_checked && status_count >= 1) {
-                fuxi_sensors_rpc_log_smmu("30s");
-                smmu_checked = 1;
-            }
-            status_count++;
-            next_status = now + (status_count < 6 ? 15000ull : 60000ull);
-        }
-
         const uint32_t sleep_ms = gCore ? sns_core_idle_ms(gCore) : 5000u;
         const uint32_t bounded = sleep_ms > 2000u ? 2000u : (sleep_ms ? sleep_ms : 1u);
         (void)fs_wait(bounded);

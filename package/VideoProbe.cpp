@@ -705,55 +705,9 @@ bool start()
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
-// fuxi round 203: the [fuxi-video] / [fuxi-vtpv] rows (dropped from CpuFreqProbe.cpp after round 108), printed when they change.
-extern "C" {
-extern volatile int native_vtpv_stats[4] __attribute__((weak_import));
-extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
-    vt_host_frames_out __attribute__((weak_import)), vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
-extern volatile int32_t vt_host_error_value __attribute__((weak_import));
-extern char vt_host_trace[64][112] __attribute__((weak_import));
-extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
-extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens __attribute__((weak_import)),
-    vt_paravirt_messages __attribute__((weak_import)), vt_paravirt_refused __attribute__((weak_import)),
-    vt_paravirt_closes __attribute__((weak_import));
-}
-namespace {
-uint32_t weakU(const volatile uint32_t *p) {return p ? *p : 0;}
-void statusThread(void *, wait_result_t)
-{
-    char last[256] = {}, row[256];
-    uint32_t shownTrace = 0, shownFw = 0, shownErr = 0;
-    for (;;) {
-        IOSleep(3000);
-        snprintf(row, sizeof row, "[fuxi-video] st=%d err=%d fw=%d scm=%x/%x rpmh=%x cc=%x irq=%d sys=%d core=%d alloc=%d/%d/%d | vt=%d s=%u in=%u out=%u e=%u es=%u ev=%d"
-                 " | vtpv stage=%u opens=%u msgs=%u refused=%u closes=%u %s\n",
-                 native_video_stats[0], native_video_stats[1], native_video_stats[10], native_video_stats[12], native_video_stats[13],
-                 native_video_stats[14], native_video_stats[11], native_video_stats[3], native_video_stats[6], native_video_stats[5],
-                 native_video_alloc[0], native_video_alloc[2], native_video_alloc[3],
-                 &native_vtpv_stats ? native_vtpv_stats[0] : 9, weakU(&vt_host_sessions), weakU(&vt_host_frames_in),
-                 weakU(&vt_host_frames_out), weakU(&vt_host_errors), weakU(&vt_host_error_stage), &vt_host_error_value ? vt_host_error_value : 0,
-                 weakU(&vt_paravirt_stage), weakU(&vt_paravirt_opens), weakU(&vt_paravirt_messages), weakU(&vt_paravirt_refused),
-                 weakU(&vt_paravirt_closes), native_video_text);
-        if (strcmp(row, last)) {printf("%s", row); strlcpy(last, row, sizeof last);}
-        if (&vt_host_trace_count && &vt_host_trace)
-            for (const uint32_t n = vt_host_trace_count; shownTrace < n; ++shownTrace)
-                if (n - shownTrace <= 64) printf("[fuxi-vt] %s\n", vt_host_trace[shownTrace % 64]);
-        for (const uint32_t n = native_video_fw_lines; shownFw < n; ++shownFw)
-            if (n - shownFw <= 4) printf("[fuxi-vfw] %s\n", native_video_fw_text[shownFw % 4]);
-        if (native_video_fw_errors != shownErr) {
-            shownErr = native_video_fw_errors;
-            printf("[fuxi-vfw-err] %u %s | %s\n", shownErr, native_video_fw_error[0], native_video_fw_error[1]);
-        }
-    }
-}
-}  // namespace
 
 extern "C" void sheng_video_probe(void)
 {
-    {
-        thread_t status = nullptr;
-        if (kernel_thread_start(statusThread, nullptr, &status) == KERN_SUCCESS) thread_deallocate(status);
-    }
     unsigned enabled = 1;   /* sheng-video=0 leaves the VPU off and VideoToolbox its own codecs */
     PE_parse_boot_argn("sheng-video", &enabled, sizeof enabled);
     if (!enabled) return;

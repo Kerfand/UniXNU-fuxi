@@ -20,7 +20,7 @@ static const char policy_head[] =
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 static const char lite_jobs[] =
- "com.apple.locationd,com.apple.CommCenter,"   /* fuxi r408: off again: its dispatch queues deadlock and every app that asks for location waits forever (App Store white); no compass meanwhile */
+ "com.apple.CommCenter,"   /* fuxi: CommCenter stays disabled (no cellular); locationd enabled for GNSS */
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"

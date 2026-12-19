@@ -1518,7 +1518,7 @@ extern "C" void sheng_audio_probe(void) {
     thread_t thread;
     if (kernel_thread_start(audioThread, nullptr, &thread) != KERN_SUCCESS) {fail(3); return;}
     thread_deallocate(thread);
-    if (kernel_thread_start(audioLogThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (false && kernel_thread_start(audioLogThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
 extern "C" ShengAdspChannel *fuxi_fastrpc_channel(void) {

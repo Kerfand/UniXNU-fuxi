@@ -1601,7 +1601,7 @@ void ipiSelfTest() {
 }
 void startHeartbeatThread();
 void startGpuDcvs();
-void startFuxiStat();
+
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
 void gpuHwInit() {
@@ -1815,7 +1815,7 @@ void gpuStart() {
         publishAndWrapperTest(selftest);
         if (bootArg("gpu-metal", 0) == 1) publishMetal();
         if (bootArg("gpu-dcvs", 1)) startGpuDcvs();   // fuxi r316: retry with ACD on and the interrupt-masked panic off
-        startFuxiStat();
+
     }
 }
 // GPU frequency governor (`gpu-dcvs=1`, after the Metal service is published): the GMU's XO power counter 0 counts 19.2 MHz
@@ -2061,113 +2061,6 @@ void startGpuDcvs() {
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 volatile bool gGpuDisplayPowered = true;   // fuxi: display power hook (fuxi_gpu_display_power)
-// fuxi stat probe (`fuxi-stat=0` turns it off): every 5 s one serial line with the CPU load over those 5 s (host_statistics
-// HOST_CPU_LOAD_INFO deltas: user / system / idle of all cores), the memory split (HOST_VM_INFO64, MiB) and the GPU busy share
-// and clock the frequency governor measures (native_gpu_dcvs[4] is its busy % over the last 10 s, [1] its level).
-extern "C" kern_return_t host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *);
-extern "C" kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t, mach_msg_type_number_t *);
-extern "C" host_t host_self(void);
-extern "C" volatile uint32_t native_gpu_dcvs[15];
-extern "C" char native_cpufreq_row[120] __attribute__((weak));
-extern "C" void sheng_cpufreq_poll(void) __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_direct[] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_swapstat[] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_anim[] __attribute__((weak));
-extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak));
-extern "C" volatile uint32_t native_thermal_over[3] __attribute__((weak));
-extern "C" volatile uint8_t native_legacy_cadence[2][1024] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_cadence_n[2] __attribute__((weak));
-extern "C" volatile uint64_t native_legacy_ev_t[128] __attribute__((weak));
-extern "C" volatile uint8_t native_legacy_ev_c[128] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_ev_n __attribute__((weak)), native_legacy_ev_stop __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_late[2][3] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_frame_info[8] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_present_lead_us __attribute__((weak));
-void fuxiStatThread(void *, wait_result_t) {
-    host_cpu_load_info_data_t prev = {};
-    mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
-    host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&prev, &n);
-    uint32_t prevFlips = 0, pd[14] = {}, ps[16] = {};
-    for (;;) {
-        IOSleep(5000);
-        // fuxi r237: display pipeline per 5 s: swaps validated / flips / latches, mean+max latch, GPU-fence waits (mean, >=8 ms),
-        // flips refused for a latch in flight, kicks refused for a swap in flight, copy-path swaps.
-        if (&native_legacy_direct[0] && &native_legacy_swapstat[0]) {
-            uint32_t d[14], s[16];
-            for (int k = 0; k < 14; ++k) d[k] = native_legacy_direct[k];
-            for (int k = 0; k < 16; ++k) s[k] = native_legacy_swapstat[k];
-            const uint32_t fl = d[0] - pd[0] ? d[0] - pd[0] : 1, fw = d[9] - pd[9] ? d[9] - pd[9] : 1;
-            printf("[fuxi-disp] swaps %u flips %u latches %u | latch avg %u us max %u | fence waits %u avg %u us >=8ms %u | "
-                   "refused latch %u inflight %u notready %u nohead %u | copy %u evict %u map %u\n",
-                   s[0] - ps[0], d[0] - pd[0], s[10] - ps[10], (d[5] - pd[5]) / fl, d[4], d[9] - pd[9], (d[10] - pd[10]) / fw,
-                   d[13] - pd[13], s[5] - ps[5], s[2] - ps[2], s[3] - ps[3], s[4] - ps[4], d[7] - pd[7], d[6] - pd[6], d[1] - pd[1]);
-            if (&native_legacy_anim[0]) {   // fuxi r307: frame rate inside animations (flips within 50 ms of the previous one)
-                static uint32_t pa[4];
-                const uint32_t a0 = native_legacy_anim[0], a1 = native_legacy_anim[1], a2 = native_legacy_anim[2], a3 = native_legacy_anim[3];
-                if (a0 != pa[0]) printf("[fuxi-anim] %u fps over %u frames (late %u long %u)\n", a1 - pa[1] ? (uint32_t)((uint64_t)(a0 - pa[0]) * 1000000 / (a1 - pa[1])) : 0, a0 - pa[0], a2 - pa[2], a3 - pa[3]);
-                if (&native_legacy_cadence_n[0] && a0 - pa[0] > 60) for (int k = 0; k < 2; ++k) {   // fuxi r391 PROBE
-                    static uint32_t pc[2]; static char line[401];
-                    const uint32_t e = native_legacy_cadence_n[k]; uint32_t b = e - pc[k] > 400 ? e - 400 : pc[k], o = 0;
-                    for (; b != e; ++b) line[o++] = (char)native_legacy_cadence[k][b & 1023];
-                    line[o] = 0; pc[k] = e; printf("[fuxi-cad] %s %s\n", k ? "swap" : "flip", line);
-                }
-                if (&native_legacy_ev_n && native_legacy_ev_stop && native_legacy_ev_n >= native_legacy_ev_stop) {   // fuxi r394 PROBE: us since the previous event
-                    static char line[900]; int at = 0; const uint32_t e = native_legacy_ev_n;
-                    for (uint32_t i = e - 90; i != e && at < 880; ++i) {
-                        uint64_t ns = 0; absolutetime_to_nanoseconds(native_legacy_ev_t[i & 127] - native_legacy_ev_t[(i - 1) & 127], &ns);
-                        at += snprintf(line + at, sizeof line - at, "%llu%c ", ns / 1000, native_legacy_ev_c[i & 127]);
-                    }
-                    printf("[fuxi-ev] %s\n", line);
-                    native_legacy_ev_n = 0; native_legacy_ev_stop = 0;
-                }
-                if (&native_legacy_late[0] && a0 - pa[0] > 60) {   // fuxi r393 PROBE
-                    static uint32_t pl[2][3]; uint32_t v[2][3];
-                    for (int c = 0; c < 2; ++c) for (int k = 0; k < 3; ++k) {const uint32_t x = native_legacy_late[c][k]; v[c][k] = x - pl[c][k]; pl[c][k] = x;}
-                    for (int c = 0; c < 2; ++c) if (v[c][0]) for (int k = 1; k < 3; ++k) v[c][k] /= v[c][0];
-                    printf("[fuxi-late] on time %u: swap %u us after latch, fence %u us | late %u: swap %u us, fence %u us\n", v[0][0], v[0][1], v[0][2], v[1][0], v[1][1], v[1][2]);
-                    const volatile unsigned *fi = native_legacy_frame_info;
-                    printf("[fuxi-frame-info] clients %u mask %x swaps %u sent %u err %x period %u ns over %u us restarts %u lead %u us\n", fi[0], fi[1], fi[2], fi[3],
-                           fi[4], fi[5], fi[6], fi[7], native_legacy_present_lead_us);
-                }
-                pa[0] = a0; pa[1] = a1; pa[2] = a2; pa[3] = a3;
-            }
-            native_legacy_direct[4] = 0;
-            for (int k = 0; k < 14; ++k) pd[k] = d[k];
-            for (int k = 0; k < 16; ++k) ps[k] = s[k];
-            pd[4] = 0;
-        }
-        if (sheng_cpufreq_poll) sheng_cpufreq_poll();   // refresh native_cpufreq_row (nothing else calls it on fuxi)
-        const uint32_t flips = &native_legacy_direct[0] ? native_legacy_direct[0] : 0;
-        const uint32_t fps = (flips - prevFlips) / 5; prevFlips = flips;
-        host_cpu_load_info_data_t cur = {};
-        n = HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cur, &n) != KERN_SUCCESS) continue;
-        const uint64_t u = cur.cpu_ticks[CPU_STATE_USER] - prev.cpu_ticks[CPU_STATE_USER] + cur.cpu_ticks[CPU_STATE_NICE] - prev.cpu_ticks[CPU_STATE_NICE];
-        const uint64_t s = cur.cpu_ticks[CPU_STATE_SYSTEM] - prev.cpu_ticks[CPU_STATE_SYSTEM];
-        const uint64_t i = cur.cpu_ticks[CPU_STATE_IDLE] - prev.cpu_ticks[CPU_STATE_IDLE];
-        prev = cur;
-        const uint64_t all = u + s + i ? u + s + i : 1;
-        vm_statistics64_data_t vm = {};
-        mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
-        host_statistics64(host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vn);
-        const uint64_t pg = PAGE_SIZE, mib = 1024 * 1024;
-        const uint64_t freeM = (uint64_t)vm.free_count * pg / mib, actM = (uint64_t)vm.active_count * pg / mib,
-                       inactM = (uint64_t)vm.inactive_count * pg / mib, wireM = (uint64_t)vm.wire_count * pg / mib,
-                       compM = (uint64_t)vm.compressor_page_count * pg / mib, totM = max_mem / mib;
-        const unsigned lvl = native_gpu_dcvs[1] < 9 ? native_gpu_dcvs[1] : 0;
-        printf("[fuxi-stat] cpu %llu%% (usr %llu%% sys %llu%%) | mem used %lluM / %lluM (free %llu act %llu inact %llu wired %llu compr %llu) | gpu busy %u%% %u MHz (lvl %u) | fps %u | cpufreq %s\n",
-               (u + s) * 100 / all, u * 100 / all, s * 100 / all, totM - freeM, totM, freeM, actM, inactM, wireM, compM,
-               native_gpu_dcvs[0] ? native_gpu_dcvs[4] : 0, kGpuMHz[lvl], lvl, fps, &native_cpufreq_row[0] ? native_cpufreq_row : "-");
-        if (&native_thermal_now[0]) printf("[fuxi-temp] %d %d %d %d %d %d %d %d mC | over %x %x %x\n", native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
-               native_thermal_now[3], native_thermal_now[4], native_thermal_now[5], native_thermal_now[6], native_thermal_now[7],
-               native_thermal_over[0], native_thermal_over[1], native_thermal_over[2]);   // r387
-    }
-}
-void startFuxiStat() {
-    if (!bootArg("fuxi-stat", 1)) return;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(fuxiStatThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-}
 void heartbeat();
 volatile bool gHeartbeatThread;
 void heartbeatThread(void *, wait_result_t) {heartbeat();}

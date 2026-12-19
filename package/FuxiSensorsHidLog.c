@@ -69,7 +69,7 @@ void fuxi_sensor_hid_set_sink(int kind, fuxi_sensor_sink sink, void *context)
 static fuxi_sensors_demand_fn gDemand;
 static uint32_t gCount[FUXI_SENSOR_HID_KINDS], gDispatched, gUnbound;
 static int32_t gLast[FUXI_SENSOR_HID_KINDS][3];
-static uint64_t gNextSummary;
+
 static const char *const kNames[FUXI_SENSOR_HID_KINDS] = {"accel", "gyro", "mag", "light", "prox", "pressure", "orient", "devmotion"};
 
 int fuxi_sensors_hid_setup(fuxi_sensors_demand_fn demand)
@@ -118,12 +118,7 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
     } else {
         gUnbound++;
     }
-    const uint64_t now = mach_absolute_time();
-    if (now >= gNextSummary) {
-        gNextSummary = now + 19200000ull * 30;   /* 19.2 MHz timebase: 30 s */
-        printf("[sensors] samples accel %u (%d %d %d) gyro %u mag %u light %u (%d) prox %u (%d) unbound %u\n", gCount[0], gLast[0][0],
-               gLast[0][1], gLast[0][2], gCount[1], gCount[2], gCount[3], gLast[3][0], gCount[4], gLast[4][0], gUnbound);
-    }
+
 }
 static void orient_stamp(uint8_t out[8])
 {

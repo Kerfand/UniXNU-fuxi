@@ -8,6 +8,7 @@
 // iOS 27's report is 108 bytes; its first 88 bytes are the layout of iOS 16 that SensorsCompass.c builds, the rest stays zero.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#include <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -243,8 +244,118 @@ static void askBrightness(void)
         printf("[fuxi-sensord] %s = %.60s\n", key.UTF8String, [v description].UTF8String ?: "none");
     }
 }
+
+typedef struct {
+    uint32_t version, seq, valid, status, tech_mask;
+    uint32_t sv_reported, sv_tracked, sv_used, max_snr_x10, has_alt;
+    uint64_t utc_ms, lat_bits, lon_bits;
+    uint32_t hacc_bits, alt_bits, vacc_bits, speed_bits, heading_bits, reserved;
+} FuxiGnssFix;
+
+typedef struct { double latitude; double longitude; } FuxiCoord2D;
+static dispatch_source_t gGnssTimer;
+
+static void gnssBridgeStart(void)
+{
+    dispatch_queue_t q = dispatch_queue_create("org.unixnu.fuxi.gnss", DISPATCH_QUEUE_SERIAL);
+    gGnssTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    __block io_service_t gnssSvc = 0;
+    __block uint32_t lastSeq = 0;
+    __block uint32_t fedCount = 0;
+    __block bool svLogged = false;
+    __block id simMgr = nil;
+    __block bool simStarted = false;
+    dispatch_source_set_timer(gGnssTimer, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gGnssTimer, ^{@autoreleasepool {
+        if (!gnssSvc) {
+            gnssSvc = IOServiceGetMatchingService(0, IOServiceNameMatching("FuxiGnss"));
+            if (!gnssSvc) return;
+            printf("[fuxi-sensord] gnss: connected to FuxiGnss IOService\n");
+            dlopen("/System/Library/Frameworks/CoreLocation.framework/CoreLocation", RTLD_NOW);
+            Class simCls = NSClassFromString(@"CLSimulationManager");
+            if (simCls) simMgr = [simCls new];
+            if (simMgr) {
+                SEL setDeliv = NSSelectorFromString(@"setLocationDeliveryBehavior:");
+                if ([simMgr respondsToSelector:setDeliv]) ((void (*)(id, SEL, uint8_t))objc_msgSend)(simMgr, setDeliv, 2);
+                SEL setRep = NSSelectorFromString(@"setLocationRepeatBehavior:");
+                if ([simMgr respondsToSelector:setRep]) ((void (*)(id, SEL, uint8_t))objc_msgSend)(simMgr, setRep, 0);
+                printf("[fuxi-sensord] gnss: CLSimulationManager ready\n");
+            }
+        }
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(gnssSvc, CFSTR("fuxi-gnss-fix"), kCFAllocatorDefault, 0);
+        if (!prop) return;
+        if (CFGetTypeID(prop) != CFDataGetTypeID() || CFDataGetLength((CFDataRef)prop) != (CFIndex)sizeof(FuxiGnssFix)) {
+            CFRelease(prop);
+            return;
+        }
+        FuxiGnssFix fix;
+        CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, sizeof fix), (UInt8 *)&fix);
+        CFRelease(prop);
+        if (fix.seq == lastSeq) return;
+        lastSeq = fix.seq;
+        if (!svLogged && fix.sv_reported > 0) {
+            svLogged = true;
+            printf("[fuxi-sensord] gnss: SV stream active (trk=%u/%u max_snr=%u.%u)\n",
+                   fix.sv_tracked, fix.sv_reported, fix.max_snr_x10 / 10u, fix.max_snr_x10 % 10u);
+        }
+        if (!fix.valid) return;
+        if (!simMgr) {
+            dlopen("/System/Library/Frameworks/CoreLocation.framework/CoreLocation", RTLD_NOW);
+            Class simCls = NSClassFromString(@"CLSimulationManager");
+            if (simCls) simMgr = [simCls new];
+            if (!simMgr) {
+                static bool warned = false;
+                if (!warned) { warned = true; printf("[fuxi-sensord] gnss: CLSimulationManager unavailable\n"); }
+                return;
+            }
+            SEL setDeliv = NSSelectorFromString(@"setLocationDeliveryBehavior:");
+            if ([simMgr respondsToSelector:setDeliv]) ((void (*)(id, SEL, uint8_t))objc_msgSend)(simMgr, setDeliv, 2);
+            SEL setRep = NSSelectorFromString(@"setLocationRepeatBehavior:");
+            if ([simMgr respondsToSelector:setRep]) ((void (*)(id, SEL, uint8_t))objc_msgSend)(simMgr, setRep, 0);
+        }
+        Class locCls = NSClassFromString(@"CLLocation");
+        if (!locCls) return;
+        double lat = 0, lon = 0;
+        float hacc = 10.0f, alt = 0.0f, vacc = -1.0f, speed = -1.0f, heading = -1.0f;
+        memcpy(&lat, &fix.lat_bits, sizeof lat);
+        memcpy(&lon, &fix.lon_bits, sizeof lon);
+        if (fix.hacc_bits) memcpy(&hacc, &fix.hacc_bits, sizeof hacc);
+        if (fix.has_alt) {
+            memcpy(&alt, &fix.alt_bits, sizeof alt);
+            if (fix.vacc_bits) memcpy(&vacc, &fix.vacc_bits, sizeof vacc);
+            else vacc = 10.0f;
+        }
+        if (fix.speed_bits) memcpy(&speed, &fix.speed_bits, sizeof speed);
+        if (fix.heading_bits) memcpy(&heading, &fix.heading_bits, sizeof heading);
+        FuxiCoord2D coord = {lat, lon};
+        NSDate *ts = fix.utc_ms ? [NSDate dateWithTimeIntervalSince1970:(double)fix.utc_ms / 1000.0] : [NSDate date];
+        SEL initSel = NSSelectorFromString(@"initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:");
+        id loc = ((id (*)(id, SEL, FuxiCoord2D, double, double, double, double, double, id))objc_msgSend)(
+            [locCls alloc], initSel, coord, (double)alt, (double)hacc, (double)vacc, (double)heading, (double)speed, ts);
+        if (!loc) return;
+        SEL clrSel = NSSelectorFromString(@"clearSimulatedLocations");
+        SEL appSel = NSSelectorFromString(@"appendSimulatedLocation:");
+        SEL startSel = NSSelectorFromString(@"startLocationSimulation");
+        SEL flushSel = NSSelectorFromString(@"flush");
+        if ([simMgr respondsToSelector:clrSel]) ((void (*)(id, SEL))objc_msgSend)(simMgr, clrSel);
+        if ([simMgr respondsToSelector:appSel]) ((void (*)(id, SEL, id))objc_msgSend)(simMgr, appSel, loc);
+        if (!simStarted && [simMgr respondsToSelector:startSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(simMgr, startSel);
+            simStarted = true;
+        }
+        if ([simMgr respondsToSelector:flushSel]) ((void (*)(id, SEL))objc_msgSend)(simMgr, flushSel);
+        if (++fedCount <= 5 || fedCount % 30 == 0) {
+            /* NEVER print raw lat/lon coordinates! */
+            printf("[fuxi-sensord] gnss->CoreLocation fix #%u seq=%u sv_used=%u hacc=%.1fm\n",
+                   fedCount, fix.seq, fix.sv_used, (double)hacc);
+        }
+    }});
+    dispatch_activate(gGnssTimer);
+}
+
 void fxSensorsStart(void)
 {
+    gnssBridgeStart();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{@autoreleasepool {askBrightness();}});
     void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
 #define SYM(v, n) *(void **)&v = h ? dlsym(h, n) : NULL
