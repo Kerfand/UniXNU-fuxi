@@ -236,8 +236,26 @@ static void discovery(void) {
     assert(qbt_receive(f->q,done,sizeof(done))==sizeof(done));
     qbt_get_stats(f->q,&stats);
     assert(stats.discovery.complete==1 && stats.discovery.distinct==1);
+    assert(stats.discovery.iq_kind[0]==1 && stats.discovery.iq_kind[1]==2);
+    uint8_t phone[258]={4,0x2f,255,1,1,2,3,4,5,6};
+    phone[13]=2;
+    phone[17]=(uint8_t)-60;
+    assert(qbt_receive(f->q,phone,sizeof(phone))==sizeof(phone));
+    qbt_get_stats(f->q,&stats);
+    assert(stats.discovery.iq_kind[2]==1 && stats.discovery.iq_phone==1);
+    assert(stats.discovery.iq_near==1 && stats.discovery.distinct==1);
     assert(stats.discovery.connectable==2 && stats.discovery.discoverable==2);
     assert(stats.discovery.named==2 && stats.discovery.buckets==1);
+    assert(stats.discovery.le_count==1 && stats.discovery.le_ready==1);
+    assert(stats.discovery.le_names==1 && stats.discovery.le_visible==1);
+    assert(stats.discovery.le_connect==1);
+    ext[5]=8; ext[28]=6; ext[29]=5; ext[30]=3; ext[31]=0x12; ext[32]=0x18;
+    ext[33]=0x4e; ext[34]=0x18;
+    for (unsigned i=0;i<2;i++)
+        assert(qbt_receive(f->q,ext,sizeof(ext))==sizeof(ext));
+    qbt_get_stats(f->q,&stats);
+    assert(stats.discovery.hid==1 && stats.discovery.audio==1);
+    assert(stats.discovery.le_ready==1 && stats.discovery.le_count==1);
     destroy(f);
     free(f);
 }
@@ -261,6 +279,15 @@ static void discovery_trace(void) {
     f->uart_stopped = false; f->write_limit = 1;
     drive(f, 100);
     assert(f->trace_tx == 1);
+    assert(f->trace_bytes[6]==10);
+    uint8_t giac[]={1,1,4,5,0x33,0x8b,0x9e,4,64};
+    for(unsigned j=0;j<sizeof(giac);j++) assert(!qbt_transmit(f->q,giac+j,1));
+    drive(f,100);
+    assert(f->trace_bytes[6]==4 && f->trace_bytes[7]==64);
+    giac[4]=0;
+    assert(!qbt_transmit(f->q,giac,sizeof(giac)));
+    drive(f,100);
+    assert(f->trace_bytes[6]==4);
     const uint8_t status[] = {4, 0x0f, 4, 0, 1, 1, 4};
     assert(qbt_receive(f->q, status, sizeof(status)) == sizeof(status));
     assert(f->trace_type == 4 && f->trace_length == sizeof(status) - 1);
@@ -281,7 +308,7 @@ static void discovery_trace(void) {
     assert(qbt_receive(f->q, acl, sizeof(acl)) == sizeof(acl));
     assert(f->trace_rx == rx);
     assert(!qbt_transmit(f->q, acl, sizeof(acl))); drive(f, 100);
-    assert(f->trace_tx == 1);
+    assert(f->trace_tx == 3);
     f->q->ops.trace_hci = NULL;
     assert(qbt_receive(f->q, status, sizeof(status)) == sizeof(status));
     assert(f->trace_rx == rx);

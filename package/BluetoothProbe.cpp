@@ -486,6 +486,12 @@ void worker(void *,wait_result_t) {
             if(bt.powered && t>=nextScanLog){
                 nextScanLog=t+5000000000ULL;
                 const auto &d=stats.discovery;
+                printf("[bt582] plain/rssi/ext=%u/%u/%u extPhone/audio/hid/near=%u/%u/%u/%u ms/leOn/nameReq=%u/%u/%u\n",
+                    d.iq_kind[0],d.iq_kind[1],d.iq_kind[2],d.iq_phone,d.iq_audio,d.iq_hid,d.iq_near,d.iq_ms,d.iq_le,d.iq_req);
+                printf("[bt581] mask/mode+1/filter=%u/%u/%u hid/audio/mfr/leonly/near=%u/%u/%u/%u/%u\n",
+                    d.inquiry_mask,d.mode_plus_one,d.inquiry_filter,d.hid,d.audio,d.vendor,d.le_only,d.nearby);
+                printf("[bt580] LE distinct/connect/discover/name/all=%u/%u/%u/%u/%u\n",
+                       d.le_count,d.le_connect,d.le_visible,d.le_names,d.le_ready);
                 uint32_t rx[4]; qbt_transport_rx_stats(rx);
                 printf("[bt-path] lap=%x len/max=%u/%u done/fail/cancel=%u/%u/%u unique32=%u eir=%u name/fail=%u/%u leConn/disc/name/rsp=%u/%u/%u/%u bytesIn/out/wait/drop=%u/%u/%u/%u\n",
                     d.lap,d.duration,d.limit,d.complete,d.failed,d.cancel,d.distinct,d.eir_names,d.names,d.name_fail,

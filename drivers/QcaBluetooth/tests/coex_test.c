@@ -177,10 +177,76 @@ static void test_streaming_reassembly_and_restore(void) {
   qbt_destroy(q);
 }
 
+static void test_inquiry_clamp_and_dup_filter(void) {
+  struct MockUart u;
+  memset(&u, 0, sizeof(u));
+  struct qbt_platform ops = {
+    &u, m_alloc, m_free, m_now, m_uart_write, m_uart_drained,
+    m_uart_speed, m_uart_flow, m_clock, m_pump, m_wait, m_receive,
+    m_fw_get, m_fw_put, NULL, NULL
+  };
+  struct qbt *q = qbt_create(&ops);
+  CHECK(q != NULL);
+  q->info.state = 2;
+  qbt_set_service(q, true);
+
+  /* 1. Host sends 0x2041 (96/48 active) then 0x2042 (enable=1, dup=1, dur=0, per=0). */
+  const uint8_t p41[12] = { 0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x60, 0x00, 0x30, 0x00 };
+  const uint8_t p42[10] = { 0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00 };
+  CHECK(qbt_transmit(q, p41, sizeof(p41)) == 0);
+  qbt_step(q);
+  CHECK(u.tx_len == 12u && rd16(u.tx_buf + 8) == 96u && rd16(u.tx_buf + 10) == 48u);
+  u.tx_len = 0;
+  CHECK(qbt_transmit(q, p42, sizeof(p42)) == 0);
+  qbt_step(q);
+  /* Continuous dup=1 must be rewritten to dup=0. */
+  CHECK(u.tx_len == 10u && u.tx_buf[4] == 1u && u.tx_buf[5] == 0u);
+
+  /* 2. Host sends HCI_Inquiry (0x0401): triggers 3-step 0x2042(0) -> 0x2041(clamped) -> 0x2042(1). */
+  const uint8_t inq[9] = { 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, 0x04, 0x40 };
+  const uint8_t cc42[7] = { 0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00 };
+  const uint8_t cc41[7] = { 0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00 };
+  u.tx_len = 0;
+  CHECK(qbt_transmit(q, inq, sizeof(inq)) == 0);
+  qbt_step(q); /* Step 1: 0x2042(enable=0) */
+  CHECK(u.tx_len == 10u && u.tx_buf[1] == 0x42 && u.tx_buf[4] == 0u);
+  CHECK(qbt_receive(q, cc42, sizeof(cc42)) == sizeof(cc42) && u.rx_len == 0u);
+  u.tx_len = 0;
+  qbt_step(q); /* Step 2: 0x2041(clamped: iv=96, w=16) */
+  CHECK(u.tx_len == 12u && u.tx_buf[1] == 0x41 && rd16(u.tx_buf + 8) == 96u && rd16(u.tx_buf + 10) == 16u);
+  CHECK(qbt_receive(q, cc41, sizeof(cc41)) == sizeof(cc41) && u.rx_len == 0u);
+  u.tx_len = 0;
+  qbt_step(q); /* Step 3: 0x2042(enable=1, dup=0) */
+  CHECK(u.tx_len == 10u && u.tx_buf[1] == 0x42 && u.tx_buf[4] == 1u && u.tx_buf[5] == 0u);
+  CHECK(qbt_receive(q, cc42, sizeof(cc42)) == sizeof(cc42) && u.rx_len == 0u);
+  u.tx_len = 0;
+  qbt_step(q); /* Host's 0x0401 Inquiry now goes out cleanly */
+  CHECK(u.tx_len == 9u && u.tx_buf[1] == 0x01 && u.tx_buf[2] == 0x04);
+
+  /* 3. Inquiry Complete (0x01) restores 0x2041 (96/48) via 3-step sequence. */
+  const uint8_t iq_done[4] = { 0x04, 0x01, 0x01, 0x00 };
+  CHECK(qbt_receive(q, iq_done, sizeof(iq_done)) == sizeof(iq_done) && u.rx_len == sizeof(iq_done));
+  u.tx_len = 0; u.rx_len = 0;
+  qbt_step(q); /* Step 1: 0x2042(0) */
+  CHECK(u.tx_len == 10u && u.tx_buf[1] == 0x42 && u.tx_buf[4] == 0u);
+  CHECK(qbt_receive(q, cc42, sizeof(cc42)) == sizeof(cc42) && u.rx_len == 0u);
+  u.tx_len = 0;
+  qbt_step(q); /* Step 2: 0x2041(96/48 restored) */
+  CHECK(u.tx_len == 12u && u.tx_buf[1] == 0x41 && rd16(u.tx_buf + 8) == 96u && rd16(u.tx_buf + 10) == 48u);
+  CHECK(qbt_receive(q, cc41, sizeof(cc41)) == sizeof(cc41) && u.rx_len == 0u);
+  u.tx_len = 0;
+  qbt_step(q); /* Step 3: 0x2042(1) */
+  CHECK(u.tx_len == 10u && u.tx_buf[1] == 0x42 && u.tx_buf[4] == 1u);
+  CHECK(qbt_receive(q, cc42, sizeof(cc42)) == sizeof(cc42) && u.rx_len == 0u);
+
+  qbt_destroy(q);
+}
+
 int main(void) {
   test_pure_clamp_legacy_200b();
   test_pure_clamp_ext_2041();
   test_streaming_reassembly_and_restore();
+  test_inquiry_clamp_and_dup_filter();
   printf("PASS: qbt coex_test (%d checks)\n", g_checks);
   return 0;
 }

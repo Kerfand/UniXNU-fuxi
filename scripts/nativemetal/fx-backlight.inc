@@ -2,7 +2,9 @@
 // CoreBrightness in backboardd picks VMBLControl, which drops every brightness request: the panel stayed at the boot loader's level.
 // initBLControl: takes the physical mode (1 instead of 3). Inactive unless the method has the expected ABI.
 #include <objc/runtime.h>
+#include <objc/message.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <os/log.h>
 #include <string.h>
 // Round 15+ brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD/DisplayOff state when
@@ -12,6 +14,7 @@
 static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
 static int fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns;
 static double fuxiLastBrightness = 0.5;
+static double fuxiLastSentLevel = -1.0;
 static BOOL fuxiHasBrightness = NO;
 static BOOL fuxiDisplayOn = YES;
 static unsigned fuxiBlService;
@@ -117,22 +120,82 @@ static id fuxiPatchBrightnessResult(id keyObj, id result, const char *tag) {
     }
     return result;
 }
+static double fuxiNitsToSliderLevel(double nits) {
+    if (nits <= 2.0) return 0.0;
+    if (nits >= 500.0) return 1.0;
+    return cbrt((nits - 2.0) / 498.0);
+}
+static double fuxiExtractBrightnessLevel(id keyObj, id val) {
+    if (!val) return -1.0;
+    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
+    if ([val isKindOfClass:[NSNumber class]]) {
+        double d = [(NSNumber *)val doubleValue];
+        if (!isfinite(d) || d < 0.0) return -1.0;
+        if (key && [key containsString:@"Nits"]) return fuxiNitsToSliderLevel(d);
+        if (d <= 1.0) return d;
+        if (d <= 2000.0) return fuxiNitsToSliderLevel(d);
+        return -1.0;
+    }
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)val;
+        id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"] ?: dict[@"DisplayBrightnessSliderPosition"] ?: dict[@"BrightnessLevel"];
+        if ([b isKindOfClass:[NSNumber class]]) {
+            double d = [(NSNumber *)b doubleValue];
+            if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
+        }
+        id n = dict[@"NitsPhysical"] ?: dict[@"Nits"] ?: dict[@"DisplayBrightnessNits"] ?: dict[@"SDRBrightness"];
+        if ([n isKindOfClass:[NSNumber class]]) {
+            double d = [(NSNumber *)n doubleValue];
+            if (isfinite(d) && d > 0.0 && d <= 2000.0) return fuxiNitsToSliderLevel(d);
+        }
+    }
+    return -1.0;
+}
+static double fuxiExtractSliderFraction(id keyObj, id val) {
+    if (!val) return -1.0;
+    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
+    if (key && [key containsString:@"Nits"]) return -1.0;
+    if ([val isKindOfClass:[NSNumber class]]) {
+        double d = [(NSNumber *)val doubleValue];
+        if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
+        return -1.0;
+    }
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)val;
+        id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"] ?: dict[@"DisplayBrightnessSliderPosition"] ?: dict[@"BrightnessLevel"];
+        if ([b isKindOfClass:[NSNumber class]]) {
+            double d = [(NSNumber *)b doubleValue];
+            if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
+        }
+    }
+    return -1.0;
+}
+static void fuxiForwardAutoBrightness(const char *tag, id keyObj, id val) {
+    (void)tag;
+    if (!fuxiDisplayOn) return;
+    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
+    if (key && [key isEqualToString:@"DisplayBrightnessAuto"]) return;
+    const double level = fuxiExtractSliderFraction(keyObj, val);
+    if (level < 0.002 || level > 1.0) return;
+    if (fuxiLastSentLevel >= 0.0 && fabs(level - fuxiLastSentLevel) < 0.0015) return;
+    fuxiLastBrightness = level;
+    fuxiHasBrightness = YES;
+    fuxiLastSentLevel = level;
+    uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
+    if (scaled > 65535u) scaled = 65535u;
+    ++fuxiBlSliders;
+    fuxiSendBacklightU32(@"fuxi-slider", scaled);
+}
 static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
     if (![keyObj isKindOfClass:[NSString class]]) return;
     NSString *key = (NSString *)keyObj;
     if ([key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
         [key isEqualToString:@"DisplayBrightnessTarget"]) {
-        double level = -1.0;
-        if ([propObj isKindOfClass:[NSNumber class]]) {
-            level = [(NSNumber *)propObj doubleValue];
-        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *dict = (NSDictionary *)propObj;
-            id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"];
-            if ([b isKindOfClass:[NSNumber class]]) level = [(NSNumber *)b doubleValue];
-        }
+        double level = fuxiExtractBrightnessLevel(keyObj, propObj);
         if (level >= 0.0 && level <= 1.0) {
             fuxiLastBrightness = level;
             fuxiHasBrightness = YES;
+            fuxiLastSentLevel = level;
             uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
             if (scaled > 65535u) scaled = 65535u;
             ++fuxiBlSliders;
@@ -226,8 +289,10 @@ static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
             __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
             method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
                 if (fuxiIsBrightnessKey(arg0)) {
+                    fuxiForwardAutoBrightness(clsName, arg0, arg1);
                     orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
                 } else if (fuxiIsBrightnessKey(arg1)) {
+                    fuxiForwardAutoBrightness(clsName, arg1, arg0);
                     orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
                 } else {
                     orig(self, sel, arg0, arg1);
@@ -238,8 +303,10 @@ static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
             __block void (*orig)(id, SEL, id, id, id) = (void (*)(id, SEL, id, id, id))method_getImplementation(m);
             method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1, id arg2) {
                 if (fuxiIsBrightnessKey(arg0)) {
+                    fuxiForwardAutoBrightness(clsName, arg0, arg1);
                     orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif3"), arg2);
                 } else if (fuxiIsBrightnessKey(arg1)) {
+                    fuxiForwardAutoBrightness(clsName, arg1, arg0);
                     orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif3"), arg1, arg2);
                 } else {
                     orig(self, sel, arg0, arg1, arg2);
@@ -330,7 +397,53 @@ static void fuxiHookBrightnessProps(void) {
         }
         fuxiHookNotifyMethods(blc, "BLC");
     }
-    if (cbd) fuxiHookNotifyMethods(cbd, "CBD");
+    if (cbd) {
+        fuxiHookNotifyMethods(cbd, "CBD");
+        // Round 597: disable DisplaySyncBrightnessTransactions so CoreBrightness clocks ramps with its
+        // built-in 60 Hz dispatch timer instead of CBFrameLink (CADisplayLink), which never ticks on fuxi.
+        SEL ssp = sel_registerName("setProperty:forKey:");
+        Method msp = class_getInstanceMethod(cbd, ssp);
+        if (msp && method_getNumberOfArguments(msp) == 4) {
+            __block BOOL (*orig)(id, SEL, id, id) = (BOOL (*)(id, SEL, id, id))method_getImplementation(msp);
+            method_setImplementation(msp, imp_implementationWithBlock(^BOOL(id self, id prop, id key) {
+                if ([key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"DisplaySyncBrightnessTransactions"]) {
+                    return orig(self, ssp, @NO, key);
+                }
+                return orig(self, ssp, prop, key);
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        SEL sinit = sel_registerName("initWithBacklight:andContext:");
+        Method minit = class_getInstanceMethod(cbd, sinit);
+        if (minit && method_getNumberOfArguments(minit) == 4) {
+            char a2[16] = "", a3[16] = "";
+            method_getArgumentType(minit, 2, a2, sizeof a2);
+            method_getArgumentType(minit, 3, a3, sizeof a3);
+            if ((a2[0] == 'I' || a2[0] == 'i') && a3[0] == '@') {
+                __block id (*orig)(id, SEL, unsigned int, id) = (id (*)(id, SEL, unsigned int, id))method_getImplementation(minit);
+                method_setImplementation(minit, imp_implementationWithBlock(^id(id self, unsigned int bl, id ctx) {
+                    id ret = orig(self, sinit, bl, ctx);
+                    if (ret) {
+                        BOOL ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ret, ssp, @NO, @"DisplaySyncBrightnessTransactions");
+                        fuxiSendBacklightDiag([NSString stringWithFormat:@"CBD.init disableSync=%d", (int)ok]);
+                    }
+                    return ret;
+                }));
+                ++fuxiBlCopyHooks;
+            }
+        }
+        SEL sstart = sel_registerName("start");
+        Method mstart = class_getInstanceMethod(cbd, sstart);
+        if (mstart && method_getNumberOfArguments(mstart) == 2) {
+            __block void (*orig)(id, SEL) = (void (*)(id, SEL))method_getImplementation(mstart);
+            method_setImplementation(mstart, imp_implementationWithBlock(^void(id self) {
+                BOOL ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(self, ssp, @NO, @"DisplaySyncBrightnessTransactions");
+                fuxiSendBacklightDiag([NSString stringWithFormat:@"CBD.start disableSync=%d", (int)ok]);
+                orig(self, sstart);
+            }));
+            ++fuxiBlCopyHooks;
+        }
+    }
     Class cbdisp = objc_getClass("CBDisplayModule");
     if (cbdisp) fuxiHookNotifyMethods(cbdisp, "CBDisp");
     Class cbm = objc_getClass("CBModule");

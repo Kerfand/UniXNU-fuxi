@@ -33,3 +33,4 @@ fuxi-metal-cache-access.patch
 fuxi-camera-hal-mount.patch
 fuxi-psci-idle.patch
 fuxi-size-diagnostics.patch
+fuxi-union-one-volume.patch

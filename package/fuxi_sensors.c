@@ -559,7 +559,7 @@ fuxi_sensors_start(void)
     gConfig.compass = (mode == 3u && compass) ? 1u : 0u;
     const uint32_t cmode = read_u32_cfg("fuxisensorscompassmode", "fuxi,sensors-compass-mode", SNS_COMPASS_MODE_FUSION);
     gConfig.compass_mode = (cmode == SNS_COMPASS_MODE_ROTV) ? SNS_COMPASS_MODE_ROTV : SNS_COMPASS_MODE_FUSION;
-    gConfig.list = list;
+    gConfig.list = (raw & 256u) ? 2u : list; /* 2: bounded GNSS diagnostic */
     gConfig.log = log_level;
     gConfig.motion_hz = motion_hz;
     gConfig.als_permille = read_u32_cfg("fuxisensorsalsscale", "fuxi,sensors-als-scale", 1000u);

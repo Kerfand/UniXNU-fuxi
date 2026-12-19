@@ -55,6 +55,7 @@ extern uint64_t recount_thread_time_mach(struct thread *thread);
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
 
+static int profile_pid571[2];
 static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"SpringBoard",
 	"backboardd",
@@ -291,6 +292,7 @@ scan_proc(proc_t p, void *arg)
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
 	const int widx = watched_index(name);
+	if ((unsigned)widx < 2) __atomic_store_n(&profile_pid571[widx], pid, __ATOMIC_RELAXED);
 
 	if (!task_lock_try(task)) {
 		++ctx->busy_tasks;
@@ -644,4 +646,56 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 
 	__atomic_store_n(&gSnapBusy, 0, __ATOMIC_RELEASE);
+}
+
+// Sheng continuous-input profiling adapted to the fuxi task snapshot ABI.
+// No scheduler locks or live stack reads. State and hint are advisory.
+#include "FuxiWorker572.h"
+void fuxi_profile571(uint32_t *out, struct Workers572 *workers, unsigned index) {
+    for (unsigned k=0;k<2;k++,out+=4) {
+        memset(out,0,4*sizeof(*out));
+        int pid=__atomic_load_n(&profile_pid571[k],__ATOMIC_RELAXED);
+        if(pid<=0) continue;
+        proc_t p=proc_find(pid);
+        if(!p) continue;
+        task_t task=proc_task(p);
+        if(task && watched_index(proc_best_name(p))==(int)k && task_lock_try(task)) {
+            thread_t t;
+            queue_iterate(&task->threads,t,thread_t,task_threads) {
+                uint64_t ns=0;
+                absolutetime_to_nanoseconds(recount_thread_time_mach(t),&ns);
+                if(!out[0]) {
+                    out[0]=(uint32_t)t->thread_id;
+                    out[1]=((unsigned)t->state&255u)|(((unsigned)t->block_hint&255u)<<8);
+                    out[2]=(uint32_t)(ns/1000);
+                    out[3]=t->c_switch;
+                    continue;
+                }
+                if(!workers || index>=128) break;
+                unsigned slot=0;
+                while(slot<workers->n && workers->w[slot].tid!=t->thread_id) ++slot;
+                if(slot==128) {workers->overflow++;break;}
+                struct Worker572 *w=&workers->w[slot];
+                if(slot==workers->n) {
+                    w->tid=t->thread_id; w->process=k;
+                    void *uth=get_bsdthread_info(t);
+                    if(uth) bsd_getthreadname(uth,w->name);
+                    w->name[63]=0;
+                    workers->n++;
+                }
+                unsigned cpu=(unsigned)(ns/1000), cs=t->c_switch;
+                unsigned state=1;
+                if(index && w->last==index) {
+                    unsigned delta=cpu-w->cpu;
+                    if(delta<1000000) {w->total+=delta; if(delta>100) state=3;}
+                    if(state==1 && cs!=w->switches) state=2;
+                }
+                if(t->state & TH_RUN) state=4;
+                w->samples[index]=state;
+                w->last=index+1; w->cpu=cpu; w->switches=cs;
+            }
+            task_unlock(task);
+        }
+        proc_rele(p);
+    }
 }

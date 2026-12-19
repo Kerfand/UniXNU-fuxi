@@ -88,7 +88,7 @@ class ShengAudio : public IOService {
 public:
     bool startAudio() {
         // iOS's audio server is sandboxed against unknown user clients; the kernel lets these processes open this service.
-        setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd");
+        setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd,SpringBoard");
         setProperty("IOUserClientClass", "ShengAudioUserClient");
         registerService();
         return true;

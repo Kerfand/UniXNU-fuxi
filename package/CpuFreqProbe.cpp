@@ -72,6 +72,9 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 volatile uint32_t fuxi_cpu_tune = 1;
+// GPU submissions as observed by the existing governor. Single producer,
+// 256 entries cover over two seconds even at the 8 ms polling interval.
+volatile uint32_t fuxi_submit_us567[256], fuxi_submit_n567;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -748,13 +751,17 @@ void governorThread(void *, wait_result_t) {
         if (boostAbs && nowHid != hidCount) {
             hidCount = nowHid;
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
-            boostEnd = t + boostAbs;
+            // Bit 3 shortens the touch tail without changing heavy-load decisions.
+            boostEnd = t + ((gTune & 8) ? boostAbs / 2 : boostAbs);
         }
         if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats)) {
             const uint32_t now = gpuSubmitCount();
             if (now != submits) {
                 uint64_t nowNs = 0;
                 absolutetime_to_nanoseconds(t, &nowNs);
+                const uint32_t cursor=__atomic_load_n(&fuxi_submit_n567,__ATOMIC_RELAXED);
+                __atomic_store_n(&fuxi_submit_us567[cursor&255],uint32_t(nowNs/1000),__ATOMIC_RELAXED);
+                __atomic_store_n(&fuxi_submit_n567,cursor+1,__ATOMIC_RELEASE);
                 submits = now;
                 if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 32000000ull) {
                     if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
@@ -888,7 +895,10 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (framing && (d > 0 || gThermalLegacy)) {
-                const uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
+                uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
+                // Bit 3 allows a lightly loaded cluster to scale down between bursts.
+                if ((gTune & 8) && !boost && busy[d] < 400 && floorPct > 72)
+                    floorPct = 72;
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
             if (d == 0 && framing && (gTune & 4))
@@ -1045,7 +1055,10 @@ void governorThread(void *, wait_result_t) {
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memDownNs >= 960000000ull) {
+                // Reduce the bandwidth tail only after interaction and rendering stop.
+                const uint64_t idleHoldNs = (gTune & 32u) && !boost && !framing && !wantTier ?
+                    240000000ull : 960000000ull;
+                if (memDownNs >= idleHoldNs) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {

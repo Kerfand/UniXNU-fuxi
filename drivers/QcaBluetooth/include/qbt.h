@@ -50,6 +50,11 @@ struct qbt_discovery_stats {
     uint32_t names, name_fail, eir_names, connectable, discoverable, named, scan_rsp;
     uint32_t seen[8], buckets, coex, replay, rejected, last_rc;
     uint32_t opcode, scan_type, interval, window, out_interval, out_window, enabled;
+    uint32_t le_keys[64], le_count, le_ready, le_connect, le_visible, le_names;
+    uint8_t le_flags[64];
+    uint32_t hid, audio, vendor, le_only, nearby, inquiry_mask, inquiry_filter, mode_plus_one;
+    uint32_t iq_kind[3], iq_phone, iq_audio, iq_hid, iq_near, iq_ms, iq_le, iq_req;
+    uint64_t iq_start;
     uint32_t inquiry_results, le_reports, le_extended_reports;
 };
 struct qbt_stats {

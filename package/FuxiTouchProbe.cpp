@@ -215,15 +215,40 @@ extern "C" volatile unsigned native_legacy_present_lead_us;
 extern "C" volatile uint32_t fuxi_cpu_tune;
 extern "C" {
 extern uint32_t fuxi_latch_count, fuxi_latch_us[256];
-extern volatile uint32_t fuxi_phase_us;
-volatile uint32_t fuxi_touch_hold_ms=500;
+extern volatile uint32_t fuxi_submit_us567[256], fuxi_submit_n567;
+extern volatile uint32_t fuxi_phase_us, fuxi_ticks563, fuxi_wake565;
+extern volatile uint64_t native_legacy_latch_stats[3];
+extern volatile uint8_t native_legacy_cadence[2][1024];
+extern volatile uint32_t native_legacy_cadence_n[2];
+// Release the forced GPU boost after 250 ms without input. DCVS can
+// still request the top level for sustained load or a display wait.
+volatile uint32_t fuxi_touch_hold_ms=250;
 void fuxi_bench_dark(bool);
 }
+#include "FuxiWorker572.h"
+extern "C" volatile uint32_t fuxi_sync572[4];
 static void gestureThread(void *, wait_result_t) {
-    uint32_t start=0, base=0; uint64_t darkUntil=0;
+    struct Sample { uint32_t us, swaps, data[8]; };
+    static Sample rows[128];
+    Workers572 *workers=nullptr;
+    unsigned syncBase[5]={};
+    unsigned used=0;
+    bool profiling=false, enabled=false;
+    uint32_t start571=0;
+    auto sample=[&]() {
+        uint64_t ns=0; absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+        uint32_t elapsed=uint32_t(ns/1000)-start571;
+        if(elapsed>=1000000 || used>=128) { profiling=false; return; }
+        Sample &r=rows[used++];
+        r.us=elapsed;
+        r.swaps=native_legacy_cadence_n[1];
+        fuxi_profile571(r.data,workers,used-1);
+    };
+    uint32_t start=0, base=0, cadenceBase[2]={}; uint64_t darkUntil=0, polls[3]={}; uint32_t ticks=0, submitBase=0;
     uint32_t seen = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
     for (;;) {
-        IOSleep(20);
+        IOSleep(profiling?8:20);
+        if(profiling) sample();
         const uint32_t now = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
         if(darkUntil && mach_absolute_time()>=darkUntil) {
             darkUntil=0; fuxi_bench_dark(false);
@@ -232,6 +257,12 @@ static void gestureThread(void *, wait_result_t) {
         seen = now;
         const int x0 = fuxi_usb_gesture_args[0], y0 = fuxi_usb_gesture_args[1], x1 = fuxi_usb_gesture_args[2],
                   y1 = fuxi_usb_gesture_args[3];
+        if(x0==0x7ffa) {
+            enabled=y0==1; profiling=false; used=0;
+            if(enabled && !workers) workers=static_cast<Workers572 *>(IOMalloc(sizeof(Workers572)));
+            if(!enabled && workers) { IOFree(workers,sizeof(Workers572));workers=nullptr; }
+            continue;
+        }
         if(x0==0x7ffb) {
             uint64_t timeout=0;
             nanoseconds_to_absolutetime(180000000000ull,&timeout);
@@ -243,21 +274,74 @@ static void gestureThread(void *, wait_result_t) {
             if(y0==0) {
                 uint32_t end=__atomic_load_n(&fuxi_latch_count,__ATOMIC_ACQUIRE);
                 uint32_t first=0,last=0,frames=0,slow=0,worst=0;
+                // 20 x 50 ms buckets aligned to the unmodified one-second test.
+                char work[21],show[21];
+                for(unsigned i=0;i<20;i++) work[i]=show[i]='0';
+                work[20]=show[20]=0;
+                const uint32_t cursor=__atomic_load_n(&fuxi_submit_n567,__ATOMIC_ACQUIRE);
+                if(cursor-submitBase<=256) for(uint32_t i=submitBase;i!=cursor;i++) {
+                    uint32_t slot=(__atomic_load_n(&fuxi_submit_us567[i&255],__ATOMIC_RELAXED)-start)/50000;
+                    if(slot<20 && work[slot]<'9') ++work[slot];
+                }
                 char cadence[257];
                 if(end-base<=256) for(uint32_t i=base;i!=end;++i) {
                     uint32_t us=__atomic_load_n(&fuxi_latch_us[i&255],__ATOMIC_RELAXED)-start;
                     if(us>1000000) continue;
+                    if(us<1000000 && show[us/50000]<'9') ++show[us/50000];
                     if(!frames) first=us;
                     else { unsigned dt=us-last; if(dt>12500) ++slow; if(dt>worst) worst=dt; }
                     cadence[frames]=!frames?'S':char('0'+((us-last+4140)/8280>9?9:(us-last+4140)/8280));
                     last=us; ++frames;
                 }
                 cadence[frames]=0;
+                profiling=false;
+                if(workers && used) {
+                    unsigned v[4];
+                    for(unsigned i=0;i<4;i++) v[i]=__atomic_load_n(&fuxi_sync572[i],__ATOMIC_RELAXED)-syncBase[i];
+                    printf("[sync572] attempts=%u clients=%u hw=%u timer=%u n=%u overflow=%u\n",
+                           v[0],v[1],v[2],v[3],workers->n,workers->overflow);
+                    for(unsigned i=0;i<workers->n;i++) {
+                        const auto &w=workers->w[i];
+                        if(w.total<500 && !w.name[0]) continue;
+                        char a[129]; for(unsigned j=0;j<used;j++) a[j]=char('0'+w.samples[j]);
+                        a[used]=0;
+                        printf("[worker572] %u %llu %u %s %s\n",w.process,(unsigned long long)w.tid,w.total,a,w.name);
+                    }
+                }
+                for(unsigned j=0;j<used;j++) {
+                    const Sample &r=rows[j]; const uint32_t *d=r.data;
+                    printf("[ui571] %u %u %u %x %u %u %u %x %u %u\n",r.us,r.swaps-cadenceBase[1],
+                           d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]);
+                }
+                used=0;
+                printf("[work567] gpu=%s latch=%s\n",work,show);
+                unsigned delta[3];
+                for(unsigned i=0;i<3;i++) delta[i]=unsigned(__atomic_load_n(&native_legacy_latch_stats[i],__ATOMIC_RELAXED)-polls[i]);
+                // Poll counters span the whole diagnostic interval, including
+                // time after the one-second FPS window. Keep a matching frame count.
+                printf("[window568] latches=%u\n",end-base);
+                printf("[wake563] ticks=%u coarse=%u fine=%u overshoot=%u\n",
+                       __atomic_load_n(&fuxi_ticks563,__ATOMIC_RELAXED)-ticks,delta[0],delta[1],delta[2]);
+                // Capture the same gesture at swap validation and scanout programming.
+                for(unsigned k=0;k<2;++k) {
+                    const uint32_t count=native_legacy_cadence_n[k]-cadenceBase[k];
+                    if(count>256) continue;
+                    char stream[257];
+                    for(uint32_t j=0;j<count;++j)
+                        stream[j]=native_legacy_cadence[k][(cadenceBase[k]+j)&1023];
+                    stream[count]=0;
+                    printf("[pace560] %s %s\n",k?"swap":"flip",stream);
+                }
                 printf("[pace524] %s\n",cadence);
                 printf("[fps522] frames=%u first=%u last=%u slow=%u worst=%u phase=%u hold=%u\n",
                     frames,first,last,slow,worst,fuxi_phase_us,fuxi_touch_hold_ms);
             } else if(y0>=1000 && y0<=3800 && x1>=200 && x1<=1000) {
                 fuxi_phase_us=y0; fuxi_touch_hold_ms=x1;
+                const int ms=fuxi_usb_gesture_args[4];
+                if(y1>=300 && y1<=2000 && ms>=100 && ms<=500) {
+                    __atomic_store_n(&fuxi_wake565,(uint32_t(y1)<<16)|uint32_t(ms),__ATOMIC_RELAXED);
+                    printf("[wake565] lead=%d poll=%d\n",int(y1),int(ms));
+                }
                 printf("[tune522] phase=%u hold=%u\n",fuxi_phase_us,fuxi_touch_hold_ms);
             }
             continue;
@@ -273,11 +357,21 @@ static void gestureThread(void *, wait_result_t) {
         const int steps = ms / 4;
         uint64_t nsStart=0; absolutetime_to_nanoseconds(mach_absolute_time(),&nsStart);
         start=(uint32_t)(nsStart/1000);
+        for(unsigned k=0;k<2;++k) cadenceBase[k]=native_legacy_cadence_n[k];
+        ticks=__atomic_load_n(&fuxi_ticks563,__ATOMIC_RELAXED);
+        for(unsigned i=0;i<3;i++) polls[i]=__atomic_load_n(&native_legacy_latch_stats[i],__ATOMIC_RELAXED);
+        submitBase=__atomic_load_n(&fuxi_submit_n567,__ATOMIC_ACQUIRE);
         base=__atomic_load_n(&fuxi_latch_count,__ATOMIC_ACQUIRE);
+        if(enabled) {
+            if(workers) bzero(workers,sizeof(*workers));
+            for(unsigned i=0;i<4;i++) syncBase[i]=__atomic_load_n(&fuxi_sync572[i],__ATOMIC_RELAXED);
+        }
+        used=0; start571=start; profiling=enabled;
         injectContact(true, x0, y0);
         uint64_t next = mach_absolute_time(), period = 0;
         nanoseconds_to_absolutetime(4000000ull, &period);
         for (int i = 1; i <= steps; ++i) {
+            if(profiling && (i&1)) sample();
             next += period;
             assert_wait_deadline((event_t)&fuxi_usb_gesture_args[4], THREAD_UNINT, next);
             thread_block(THREAD_CONTINUE_NULL);

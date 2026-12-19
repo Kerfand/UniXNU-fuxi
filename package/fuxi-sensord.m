@@ -217,6 +217,11 @@ static void publish(void)
                        @"DeviceUsagePairs": @[@{@"DeviceUsagePage": @(kPage[k]), @"DeviceUsage": @(kUsage[k])}], @"Transport": @"SPU",
                        @"Product": [NSString stringWithFormat:@"Fuxi %s", kName[k]], @"VendorID": @0, @"ProductID": @(0x200 + k),
                        @"ReportInterval": @0} mutableCopy];
+        if (k == kLight) {
+            gProps[k][@"Orientation"] = @1;
+            gProps[k][@"Placement"] = @1;
+            gProps[k][@"SensorLocation"] = @1;
+        }
         gService[k] = serviceCreate(gClient, (__bridge CFDictionaryRef)gProps[k], &kCallbacks, (void *)(intptr_t)k, NULL);
         static unsigned logged;
         if (gService[k] || logged++ < 6) printf("[fuxi-sensord] service %s %s\n", kName[k], gService[k] ? "up" : "refused");

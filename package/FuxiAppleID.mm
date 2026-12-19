@@ -1412,8 +1412,10 @@ static void fuxi_torch_write_sysctl(float level) {
             pRel = (fn_rel)dlsym(iokit, "IOObjectRelease");
         }
     }
+    static int gLastSentPct = -1;
+    if (pct == gLastSentPct) return;
     if (!gTorchConn && pMatch && pGet && pOpen) {
-        uint32_t svc = pGet(0, pMatch("ShengAudioService"));
+        uint32_t svc = pGet(0, pMatch("ShengAudio"));
         if (svc) {
             pOpen(svc, mach_task_self(), 0, &gTorchConn);
             if (pRel) pRel(svc);
@@ -1422,7 +1424,10 @@ static void fuxi_torch_write_sysctl(float level) {
     if (gTorchConn && pCall) {
         uint64_t arg = (uint64_t)pct;
         int kr = pCall(gTorchConn, 9, &arg, 1, NULL, NULL);
-        if (kr == 0) return;
+        if (kr == 0) {
+            gLastSentPct = pct;
+            return;
+        }
     }
     (void)sysctlbyname("kern.fuxi_torch", NULL, NULL, &pct, sizeof(pct));
 }

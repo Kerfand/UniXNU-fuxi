@@ -1857,7 +1857,7 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
-extern volatile uint32_t fuxi_touch_hold_ms;
+extern volatile uint32_t fuxi_touch_hold_ms, fuxi_cpu_tune;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 }
@@ -1990,7 +1990,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         const bool lightActive = sumBusy * 100 >= sumNs * 3;
-        const bool displayBound = displayTop && lightActive && dispAgeNs <= 250000000ull;
+        // Limit the extra display vote after a fence wait. Touch and load
+        // votes are independent, and the thermal cap still applies to all.
+        const uint64_t displayHoldNs = (fuxi_cpu_tune & 16u) ? 50000000ull : 250000000ull;
+        const bool displayBound = displayTop && lightActive && dispAgeNs <= displayHoldNs;
         // Configurable active floor (default level 4 = 401 MHz); DDR bandwidth is held by CpuFreqProbe mem_bcm during framing.
         const unsigned activeFloor = floor > activeMin ? floor : activeMin;
         uint64_t quiet = 0;

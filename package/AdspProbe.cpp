@@ -761,8 +761,9 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 
 // fuxi: this board has no sheng log reader; the ADSP, router and battery state go to the serial console whenever a value changes
 // (every 500 ms for 3 minutes, then every 10 s; one row every 2 minutes regardless).
-extern "C" {extern volatile int32_t native_qrtr_stats[16]; extern char native_qrtr_text[96];
+extern "C" {extern volatile int32_t native_qrtr_stats[16]; extern char native_qrtr_text[256];
             extern volatile int32_t native_battery_stats[16]; extern volatile int32_t native_battery_raw[10];}
+#include "ShengQrtr.h"
 static void fuxiAdspLog(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-adsp-log");
     int32_t last[16] = {}, lastQ[16] = {}, lastB[16] = {}, lastR[10] = {};
@@ -772,6 +773,15 @@ static void fuxiAdspLog(void *, wait_result_t) {
         int32_t a[16], q[16], b[16], r[10];
         for (unsigned i = 0; i < 16; ++i) {a[i] = native_adsp_stats[i]; q[i] = native_qrtr_stats[i]; b[i] = native_battery_stats[i];}
         for (unsigned i = 0; i < 10; ++i) r[i] = native_battery_raw[i];
+        // Only query the local service table. Do not start a positioning session.
+        if (tick<360 && (tick%20==0 || q[9]!=lastQ[9])) {
+            for(uint32_t svc=6; svc<=16; svc+=10) {
+                uint32_t node=0,port=0,instance=0,gen=0;
+                int found=sheng_qrtr_find_service(svc,&node,&port,&instance,&gen);
+                printf("[gnss574] route=adsp svc=%x found=%d node=%u port=%u instance=%x gen=%u count=%d\n",
+                       svc,found,node,port,instance,gen,q[9]);
+            }
+        }
         bool changed = strncmp(lastText, native_adsp_text, sizeof lastText) != 0 || memcmp(lastR, r, sizeof r) != 0;
         for (unsigned i = 0; i < 16; ++i) if ((i != 2 && i != 9 && i != 10 && a[i] != last[i]) || (i > 4 && q[i] != lastQ[i]) ||
                                               (i < 14 && b[i] != lastB[i])) changed = true;

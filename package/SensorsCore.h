@@ -115,6 +115,9 @@ typedef struct {
     uint64_t wait_since;
     unsigned reminders;
     uint64_t reminder_at;
+    SscSuid loc_id;
+    unsigned loc_found, loc_requested;
+    uint64_t loc_stop_ms;
     unsigned lookup_sent;                    /* bit per kind (bit PaganiSensorKinds: the list): the request was accepted */
     unsigned lookup_tries;
     uint64_t lookup_retry_at;

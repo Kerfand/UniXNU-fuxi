@@ -732,7 +732,42 @@ def adapt_fuxi_legacy_display(source):
 legacy_cpp = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
 legacy_original = legacy_cpp.read_text()
 try:
-    legacy_cpp.write_text(adapt_fuxi_legacy_display(legacy_original))
+    # Use the measured panel period for wake deadlines only. Keep the nominal
+    # refresh properties, presentation reports and latch timestamps intact.
+    display = adapt_fuxi_legacy_display(legacy_original)
+    for old, new in (
+        ('void armLatchTimer(bool initial) {', """uint64_t panelWakePeriod() const {
+#if defined(NATIVE_LEGACY_FRAME_INFO)
+        if (latchClock.period && latchClock.period > vsyncInterval - vsyncInterval/64 &&
+            latchClock.period < vsyncInterval + vsyncInterval/64)
+            return latchClock.period;
+#endif
+        return vsyncInterval;
+    }
+    void armLatchTimer(bool initial) {"""),
+        # The 300 us lead frequently missed the panel edge, discarding the
+        # anchor and forcing a full refresh of 150 us polling on the next frame.
+        ('nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);',
+         'nanoseconds_to_absolutetime(1200000ull,&latchLeadAbs);'),
+        ('nanoseconds_to_absolutetime(150000ull,&latchPollAbs);',
+         'nanoseconds_to_absolutetime(300000ull,&latchPollAbs);'),
+        ('const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};',
+         '''uint64_t lead=latchLeadAbs, poll=latchPollAbs;
+        const uint32_t setting=__atomic_load_n(&fuxi_wake565,__ATOMIC_RELAXED);
+        const uint32_t early=setting>>16, fine=setting&65535u;
+        if(early>=300 && early<=2000 && fine>=100 && fine<=500) {
+            nanoseconds_to_absolutetime(early*1000ull,&lead);
+            nanoseconds_to_absolutetime(fine*1000ull,&poll);
+        }
+        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,panelWakePeriod(),lead,poll};'''),
+        ('volatile uint64_t native_legacy_latch_stats[3];', 'volatile uint64_t native_legacy_latch_stats[3]; volatile uint32_t fuxi_ticks563, fuxi_wake565, fuxi_sync572[4];'),
+        ('void armVsync() {', 'void armVsync() { __atomic_fetch_add(&fuxi_sync572[0],1u,__ATOMIC_RELAXED); if(vsyncWanted()) __atomic_fetch_add(&fuxi_sync572[1],1u,__ATOMIC_RELAXED);'),
+        ('            native_legacy_vsync_notify(this,now,', '            __atomic_fetch_add(&fuxi_sync572[2],1u,__ATOMIC_RELAXED); native_legacy_vsync_notify(this,now,'),
+        ("noteEv('V');native_legacy_vsync_notify", "__atomic_fetch_add(&fuxi_sync572[3],1u,__ATOMIC_RELAXED);__atomic_fetch_add(&fuxi_ticks563,1u,__ATOMIC_RELAXED);noteEv('V');native_legacy_vsync_notify"),
+    ):
+        require(display.count(old) == 1, 'fuxi panel timing: ' + old)
+        display = display.replace(old, new)
+    legacy_cpp.write_text(display)
     print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 finally:
     legacy_cpp.write_text(legacy_original)

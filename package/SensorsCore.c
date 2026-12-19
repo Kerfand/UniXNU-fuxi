@@ -2,6 +2,7 @@
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The sensor manager: see SensorsCore.h. */
 #include "SensorsCore.h"
+#include "QshPosition.h"
 #include "SensorsText.h"
 
 enum {
@@ -149,6 +150,7 @@ static void restart(SnsCore *c)
         s->skipped = skipped;
         ssc_attrs_clear(&s->attrs);
     }
+    c->loc_found = c->loc_requested = 0;
     c->lookup_sent = 0;
     c->lookup_tries = 0;
     c->lookup_retry_at = 0;
@@ -316,7 +318,14 @@ static void lookup_event(SnsCore *c, unsigned conn, const SscEvent *e)
     if (e->msg_id == SSC_MSG_SUID_EVENT) {
         SscSuidEvent se;
         if (ssc_parse_suid_event(e->payload, e->length, &se)) {c->malformed++; return;}
-        if (conn == SNS_CONN_LIST) {list_line(c, &se); return;}
+        if (conn == SNS_CONN_LIST) {
+            if (c->cfg.list == 2 && same_text(se.data_type, "location") && se.count) {
+                c->loc_id = se.suid[0];
+                c->loc_found = 1;
+            }
+            list_line(c, &se);
+            return;
+        }
         int matched = 0;
         for (unsigned k = 0; k < PaganiSensorKinds; ++k)
             if (c->cfg.type[k][0] && same_text(c->cfg.type[k], se.data_type)) {matched = 1; found(c, k, &se);}
@@ -370,8 +379,39 @@ static void lookup_step(SnsCore *c, uint64_t t)
         }
     }
     if (c->cfg.list && !(c->lookup_sent & kListBit) && !c->conn[SNS_CONN_LIST].pending && t >= c->lookup_retry_at) {
-        const uint32_t n = ssc_build_suid_req(req, sizeof req, "", 1, 0);
+        const uint32_t n = ssc_build_suid_req(req, sizeof req, c->cfg.list == 2 ? "location" : "", 1, 0);
         if (request(c, SNS_CONN_LIST, &ssc_suid_lookup, SSC_MSG_SUID_REQ, req, n, PaganiSensorKinds)) c->lookup_retry_at = t + kSendRetryMs;
+    }
+    if (c->cfg.list && c->loc_found && !c->loc_requested && !c->conn[SNS_CONN_LIST].pending) {
+        c->loc_requested = 1;
+        request(c, SNS_CONN_LIST, &c->loc_id, SSC_MSG_ATTR_REQ, 0, 0, PaganiSensorKinds);
+    }
+    if (c->cfg.list == 2 && !c->conn[SNS_CONN_LIST].pending) {
+        unsigned state = c->loc_requested;
+        if ((state == 3 || state == 5) && t >= c->loc_stop_ms) state = 6;
+        if (state == 2 || state == 4 || state == 6) {
+            SpbOut out;
+            spb_out(&out, req, sizeof req);
+            unsigned msg = 513;
+            if (state == 2) {
+                msg = 512;
+                spb_put_varint(&out, 1, 0x01000001);
+            } else if (state == 4) {
+                msg = 514;
+                spb_put_varint(&out, 1, 1);
+                spb_put_varint(&out, 2, 1);
+                spb_put_varint(&out, 3, 1000);
+            }
+            int rc = request(c, SNS_CONN_LIST, &c->loc_id, msg, req, spb_done(&out), PaganiSensorKinds);
+            c->loc_requested = rc ? (state == 4 ? 6 : 7) : state + 1;
+            c->loc_stop_ms = t + (state == 4 ? 30000 : 15000);
+            SntText line;
+            begin(c, &line, "gnss579 request");
+            snt_kd(&line, "ms", t);
+            snt_kd(&line, "msg", msg);
+            snt_kd(&line, "rc", rc);
+            end(c);
+        }
     }
     if (!c->discovery_done && !c->discovery_logged && t - c->discovery_started >= kDiscoveryMs) {
         c->discovery_logged = 1;
@@ -989,6 +1029,14 @@ static void response(SnsCore *c, unsigned conn, const SscQmi *m)
     if (parsed && r.has_client) {k->has_client = 1; k->client_id = r.client_id;}
     const int ok = parsed && ssc_response_ok(&r);
     if (!ok) {k->refused++; c->refused++;}
+    if (conn == SNS_CONN_LIST && c->cfg.list == 2 && k->pending_msg != SSC_MSG_SUID_REQ) {
+        SntText line;
+        begin(c, &line, "gnss579 response");
+        snt_kd(&line, "msg", k->pending_msg);
+        snt_kd(&line, "ok", ok);
+        end(c);
+        return;
+    }
     if (conn == SNS_CONN_LOOKUP || conn == SNS_CONN_LIST) lookup_answer(c, k->pending_tag, ok, 0);
     else sensor_answer(c, conn - 1, k->pending_msg, ok, 0);
 }
@@ -1006,6 +1054,59 @@ static void report(SnsCore *c, unsigned conn, const SscQmi *m)
     k->reports++;
     c->reports++;
     if (has_client && k->has_client && client != k->client_id) c->unexpected++;
+    if (conn == SNS_CONN_LIST && c->loc_found && events.has_suid && ssc_suid_equal(&events.suid, &c->loc_id)) {
+        while ((r = ssc_events_next(&events, &e)) == 1) {
+            SntText t;
+            SscAttrs a;
+            ssc_attrs_clear(&a);
+            begin(c, &t, "gnss579");
+            snt_kd(&t, "ms", now(c));
+            snt_kd(&t, "bytes", e.length);
+            if (e.msg_id == 1024) {
+                QshPosition pos;
+                const int valid = !qsh_position_decode(e.payload, e.length, &pos);
+                snt_kd(&t, "position_parsed", valid);
+                if (valid) snt_kd(&t, "fields", pos.present);
+            }
+            if (e.msg_id == 768) {
+                SpbIn in;
+                uint32_t field, wire;
+                uint64_t ok = 0, op = 0, version = 0, caps = 0;
+                spb_in(&in, e.payload, e.length);
+                int next;
+                while ((next = spb_next(&in, &field, &wire)) > 0) {
+                    if (field <= 4 && field > 0) {
+                        if (spb_varint_value(&in, wire, field == 1 ? &ok : field == 2 ? &op : field == 3 ? &version : &caps)) {next = -1; break;}
+                    } else if (spb_skip(&in, wire)) {next = -1; break;}
+                }
+                snt_kd(&t, "op", op);
+                snt_kd(&t, "ack", ok);
+                snt_kd(&t, "version", version);
+                snt_kd(&t, "caps", caps);
+                if (!next && ok == 1 && op == 512 && c->loc_requested == 3)
+                    c->loc_requested = 4;
+            }
+            if (e.msg_id == SSC_MSG_ERROR_EVENT) {
+                int64_t error = -1;
+                ssc_parse_error_event(e.payload, e.length, &error);
+                snt_kd(&t, "error", error);
+            }
+            snt_kd(&t, "msg", e.msg_id);
+            if (e.msg_id == SSC_MSG_ATTR_EVENT && !ssc_parse_attr_event(e.payload, e.length, &a)) {
+                snt_ks(&t, "api", a.api);
+                snt_ks(&t, "name", a.name);
+                snt_ks(&t, "vendor", a.vendor);
+                snt_kd(&t, "available", a.available);
+                snt_kd(&t, "stream", a.stream_type);
+                snt_kd(&t, "rates", a.rate_count);
+                if (c->loc_requested == 1 && a.available == 1 && a.stream_type == 0)
+                    c->loc_requested = 2;
+            }
+            end(c);
+        }
+        if (r < 0) c->malformed++;
+        return;
+    }
     if (conn == SNS_CONN_LOOKUP || conn == SNS_CONN_LIST) {
         if (events.has_suid && !ssc_suid_equal(&events.suid, &ssc_suid_lookup)) {c->unexpected++; return;}
         while ((r = ssc_events_next(&events, &e)) == 1) lookup_event(c, conn, &e);
@@ -1059,7 +1160,8 @@ static void timeouts(SnsCore *c, uint64_t t)
 {
     for (unsigned i = 0; i < SNS_CONNS; ++i) {
         SnsConn *k = &c->conn[i];
-        if (!k->pending || t - k->sent_ms < kResponseMs) continue;
+        const unsigned limit = (i == SNS_CONN_LIST && c->cfg.list == 2 && k->pending_msg == 512) ? 12000u : kResponseMs;
+        if (!k->pending || t - k->sent_ms < limit) continue;
         k->pending = 0;
         k->timeouts++;
         if (i == SNS_CONN_LOOKUP || i == SNS_CONN_LIST) lookup_answer(c, k->pending_tag, 0, 1);
