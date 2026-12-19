@@ -41,19 +41,19 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 | Storage | ✅ | User data survives a restart |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS/MiPPS |
-| Brightness | ✅ | Manual brightness control works. |
+| Brightness | ✅ | Brightness control works. |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
-| Hardware video decoding | ✅ | Hardware-accelerated video playback works. |
+| Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
 | Microphone | ✅ | Voice Memos records audio. |
+| Flashlight | ✅ | Works; turns on normally from the Lock Screen. |
+| Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
+| Hardware video decoding | ✅ | Hardware-accelerated video playback works. |
 | Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking and push notifications work. |
 | Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi: 972.80 Mbps download, 60.25 Mbps upload. |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | GPU | ✅ | Supports frequency scaling up to the maximum GPU clock and display refresh rates up to 120 Hz. |
-| Sensors | ⚠️ | Auto-rotation and the compass work. The ambient light sensor reports readings, but the auto-brightness toggle is unverified. |
-| Weather app | ⚠️ | The app can freeze or crash with NativeMetal. A fix is in progress. |
-| Bluetooth | ⚠️ | Scanning is slow and finds few devices. Pairing and other functions remain untested. |
+| Weather app | ⚠️ | Can freeze or crash since switching to NativeMetal. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
-| Flashlight | ⚠️ | Hardware support is complete. |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 | GPS | ❌ |  |
 
