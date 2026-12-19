@@ -52,10 +52,10 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 | Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi: 972.80 Mbps download, 60.25 Mbps upload. |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | GPU | ✅ | Supports frequency scaling up to the maximum GPU clock and display refresh rates up to 120 Hz. |
+| GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Weather app | ⚠️ | Can freeze or crash since switching to NativeMetal. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
-| GPS | ❌ |  |
 
 ✅ works · ⚠️ works in part · ❌ does not work
 
