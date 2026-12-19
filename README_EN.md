@@ -38,7 +38,7 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 | Touch | ✅ | Tap, drag, multi-touch |
 | Buttons | ✅ | Power, volume up, volume down |
 | Sound | ✅ | Playback and volume |
-| Storage | ✅ | User data survives a restart |
+| Storage | ✅ | User data survives a restart and 128G |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS/MiPPS |
 | Brightness | ✅ | Brightness control works. |
