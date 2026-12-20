@@ -11,26 +11,6 @@
 | [Kerfand/NativeMetal（`fuxi-ios27` 分支）](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | GPU 驱动的 iOS 27 移植 |
 | [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | SM8550 共享支持，版本固定在 [feeds.toml](feeds.toml) |
 
-## 近期更新 · 第 556–559 轮
-
-第 556 轮已在小米 13 上进入锁屏。第 559 轮沿用同一份内核和 GPU 驱动，切换为 Apple USB。第 557–558 轮试用的新版 NativeMetal 已撤回，当前 [NativeMetal 补丁](upstream-patches/NativeMetal.patch) 基于 FoXLinne 的 `3ecd503b`。
-
-| 模块 | 变化 |
-| --- | --- |
-| 显示与功耗 | 调整亮屏时的亮度恢复逻辑，加入 PSCI 空闲支持、CPU 高温限频和 GPU 触摸升频时长限制。帧率探针统计屏幕实际提交显示的帧数，尚未验证各项桌面操作平均达到 105 FPS。 |
-| 无线 | 更新 Wi-Fi 与蓝牙共存策略，调整 2.4 GHz 网络下的低功耗蓝牙扫描节奏。发现设备数量和配对仍需实测。 |
-| 启动与存储 | 适配 DarwinBoot 缓存清理逻辑，通过 [ShengUfs 补丁](patches/components/ShengUfs-fuxi-root.patch) 保留启动时选择根分区的能力。 |
-
-串口调试默认使用 [board.toml](board.toml) 中的 `qcom-usb-debug=1`。要使用 Apple USB，请将该参数替换为 `usb=1`，再重新打包载荷和启动镜像。Apple USB 模式下无法通过串口截图、模拟触摸或远程重启。
-
-| 组件 | 提交 | 组件 | 提交 |
-| --- | --- | --- | --- |
-| ArmCpu | `1e2da726` | Ath12kWifi | `b5c542ab` |
-| QcaBluetooth | `f61266ce` | XnuPrelink | `6f4a567b` |
-| DarwinBoot | `f4fda813` | RamBlock | `847e7207` |
-| ShengUfs | `31f953f4` | ShengHidInput | `d2830921` |
-| UniXNU-sm8550-common | `507be685` | GopFramebuffer | `46de7847` |
-
 ## 状态
 
 | 功能 | 状态 | 说明 |
