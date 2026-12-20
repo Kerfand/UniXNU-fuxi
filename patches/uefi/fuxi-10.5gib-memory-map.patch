@@ -1,0 +1,40 @@
+diff --git a/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 35d4118..9c60fc3 100644
+--- a/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -32,6 +32,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR mFuxiRegions[] = {
+   {"adsp_mhi_region",                 0x81F00000, 0x00020000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"global_sync_region",              0x82600000, 0x00100000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"tz_stat_region",                  0x82700000, 0x00100000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  {"DRAM low 0",                      0x82800000, 0x04600000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"RSRV1",                           0x86E00000, 0x02A00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"PIL Reserved",                    0x89800000, 0x19280000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"Display Demura",                  0xA2A80000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+@@ -53,17 +54,22 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR mFuxiRegions[] = {
+   {"Kernel",                          0xA8301000, 0x0FCFF000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"Display Reserved",                0xB8000000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+   {"DXE Heap",                        0xBAB00000, 0x0D1C0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+-  // High DRAM window verified on Xiaomi 13 (fuxi) 12 GB (OS3.0.310.0.WMCCNXM,
+-  // contiguous banks 0x8c0000000..0xb00000000; first high dynamic reservation
+-  // mem_dump_region starts at 0xafa000000). Supplies a 2 MiB-aligned contiguous
+-  // 8 GiB window (0x8c0000000..0xac0200000, 926 MiB margin below 0xafa000000) for DarwinBoot/XNU.
+-  {"DRAM bank 1",                     0x8C0000000, 0x200200000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  {"DRAM low 1",                      0xC7CC0000, 0x0D040000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  // High DRAM banks verified on Xiaomi 13 (fuxi) 12 GB (stock Android FDT:
++  // 0x880000000+0x39d00000 and 0x8c0000000..0xb00000000). With DarwinBoot
++  // excluded-range support (/chosen/darwinboot-memory-excluded), DarwinBoot
++  // spans 0x880000000..0xb00000000 (10 GiB) and excludes the 99 MiB XBL gap
++  // at 0x8b9d00000..0x8c0000000 (~9.9 GiB usable high bank), while low-bank
++  // free runs are offered via /chosen/darwinboot-memory-outside.
++  {"DRAM bank 0",                     0x880000000, 0x039D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  {"DRAM bank 1",                     0x8C0000000, 0x240000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"mpss_dsm_region",                 0xD4D00000, 0x03300000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"xbl_sc_region",                   0xD8100000, 0x00040000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"cpucp_fw_region",                 0xD8140000, 0x001C0000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"qtee_region",                     0xD8300000, 0x00500000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"TZApps Reserved",                 0xD8800000, 0x08A00000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"hwfence-shmem",                   0xE6440000, 0x002DD000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  {"DRAM low 2",                      0xE7CB0000, 0x06E50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"RSRV3",                           0xEEB00000, 0x04B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"NOMAP",                           0xFF800000, 0x00800000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+ };

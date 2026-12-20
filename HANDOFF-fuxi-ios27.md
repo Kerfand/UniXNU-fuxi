@@ -1035,3 +1035,24 @@ fastboot devices
   - `UniXNU-fuxi/package/ShengBattery.cpp`：拔线检测综合 UCSI 断开、真实 VBUS 掉电（`< 0.5V`）与连续离线判定；同时在已认证过的 MiPPS 充电头出现 `BmUsbOnline==1 && BmPdVerified==0` 时自动重新触发 MiPPS 认证（10s 防抖）。
 - **真机实测验收（Round 657 干净镜像）**：
   - 小米 67W C-to-C 充电头 **连续插拔测试 3 次全部通过**，首次接入与拔掉重插均稳定识别并拉起 4:1 MiPPS 快充。
+
+## Round 658–661 运行内存扩展（8.0 GiB → 10.51 GiB 实测验收，当前最新干净镜像）
+
+**当前最新干净镜像：`images/boot-ios27-round661.img`（SHA-256 `7f86539d7d75f48a27b482798928580956a44d54398dd3c2e82bf7c7aab89d41`，舞台目录 `work/ram658/stage`，197,144,576 字节），无任何诊断探针、`FXLOG=0`、`backupd=0`、`unixnu.toml` 保持 2694 字节未改、TrustCache 保持 7 模块 `ver=2`，保留 Round 572–657 全部优化与修复（含 67W MiPPS 快充）。原文件备份在 `backup/ram658/`。**
+
+- **物理内存布局（Xiaomi 13 `fuxi` 12 GB SM8550）**：
+  - 高位 DRAM 共 10.0 GiB（`0x880000000..0xB00000000`）：`0x880000000..0x8B9D00000`（925 MiB）+ `0x8C0000000..0xB00000000`（9.0 GiB），中间为 99 MiB XBL 空洞（`0x8B9D00000..0x8C0000000`）。
+  - 低位 DRAM 共 2.0 GiB（`0x80000000..0x100000000`）：扣除高通 TZ/PIL/ADSP/Modem/Display/UEFI/Payload 占用后余 624.7 MiB 空闲段（含 `DRAM low 0/1/2`、`DXE Heap` 及 `DarwinBoot` 自动释放的 `Display Reserved` 尾部）。
+- **修改内容**：
+  1. **UEFI 固件（`uefi-fuxi/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c`）**：开放高位 `DRAM bank 0`（`0x880000000`, `0x39D00000`）与 `DRAM bank 1`（`0x8C0000000`, `0x240000000`）及低位空闲段 `DRAM low 0/1/2`，使用最新 `UniXNU/drivers/DarwinBoot`（含 `DarwinDynamicHighWindowSize` + `darwinboot-memory-excluded` + `darwinboot-memory-outside`）重编 `SILICIUM_UEFI.fd` 并通过 `swap-uefi.py` 替换进镜像。
+  2. **XNU 内核补丁（`UniXNU-fuxi/patches/xnu/series`）**：
+     - 合入上游 3 个内存补丁：`window-memory-excluded-ranges.patch`、`memwired-booter-size-accounting.patch`、`window-outside-memory-adoption.patch`。
+     - 新增 `fuxi-4k-zone-va-budget.patch`：在 4K 页非 `ARM_LARGE_MEMORY` 布局下将 `ZONE_MAP_VA_SIZE` 从 24 GiB 调整为 16 GiB（释放 8 GiB 内核 VA，解决 10 GiB physmap 下 `kmem_range_init` 下溢 panic，不改变 8 GiB `ZONE_MAP_MAX` wired 上限）。
+  3. **ADT 与配置（`UniXNU-fuxi/board.toml` + `kernel.macho.adt`）**：`owned_memory_size = 0x280000000`（10 GiB）、`owned_memory_excluded_ranges = 32`、`owned_memory_outside_ranges = 16`、`owned_memory_outside_reserved = ["0x880000000:0x4000"]`（排除高位起始 16 KiB 对齐缝隙，防止 `arm_vm_outside_init()` 计算出 32 GiB > 4 GiB 跨度而丢弃低位空闲页）；ADT `/chosen` 写入 `dram-base=0x80000000`、`dram-size=0xA80000000`、`darwinboot-memory-size=0x280000000` 及 excluded/outside/outside-kept 表。
+- **真机实测验收（Round 661）**：
+  - `pmap: excluded memory 0x8b9d00000..0x8c0000000 (101376 KB)` 精确避开 99 MiB 空洞；
+  - `vm_page_bootstrap: 2515324 free pages, 80768 wired pages`（高位主窗口 **2,596,092 页 = 10,141 MiB = 9.903 GiB**）；
+  - `memory outside the span: 159925 pages adopted, 0 refused`（低位外部接管 **159,925 页 = 624.7 MiB = 0.610 GiB**，**0 页拒绝**）；
+  - **总计可用内存：2,756,017 页 = 10,765.7 MiB = 10.51 GiB（11.29 GB）**，较原 8.0 GiB 提升 **+2.51 GiB（+31.4%）**；
+  - 零 panic、零 SError 正常进 SpringBoard 桌面，显示/传感器/UFS 全部正常，设备已安全返回 `fastboot`。
+

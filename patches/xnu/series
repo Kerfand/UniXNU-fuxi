@@ -34,3 +34,7 @@ fuxi-camera-hal-mount.patch
 fuxi-psci-idle.patch
 fuxi-size-diagnostics.patch
 fuxi-union-one-volume.patch
+window-memory-excluded-ranges.patch
+memwired-booter-size-accounting.patch
+window-outside-memory-adoption.patch
+fuxi-4k-zone-va-budget.patch

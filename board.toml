@@ -224,7 +224,10 @@ confirm_args = ["data-reset=1", "data-reset=2"]
 [payload.adt]
 # Supply the board's identity seed through --unique-chip-id.
 unique_chip_id = "required"
-owned_memory_size = 0x200000000
+owned_memory_size = 0x280000000
+owned_memory_excluded_ranges = 32
+owned_memory_outside_ranges = 16
+owned_memory_outside_reserved = ["0x880000000:0x4000"]
 packed_data_ramdisk = true
 persistent_data = true
 
