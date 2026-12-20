@@ -24,7 +24,7 @@
 | Brightness | ✅ | Brightness control works. |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
 | Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
-| Memory | ✅ |  |
+| Memory | ✅ | Working properly, 10.51 GB |
 | Microphone | ✅ | Voice Memos records audio. |
 | Flashlight | ✅ | Works; turns on normally from the Lock Screen. |
 | Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
