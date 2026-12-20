@@ -2,8 +2,15 @@
 # pack-sensord.sh R: build fuxi-logdump (log relay + fuxi-sensord) and put it into the staged gpuaddon's wifi-bin and TrustCache module 6
 set -e; cd /Users/kerfand/UniXNU-Fuxi-iOS27; source ./env.sh; R=$1; K=UniXNU-fuxi/package; W=work/sensord
 P=UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage/EFI/UniXNU/Payloads; mkdir -p $W/bin
-xcrun clang -target arm64e-apple-ios17.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -O2 -g0 -Wall -fobjc-arc -I$K $K/fuxi-logdump.m $K/fuxi-sensord.m \
-  $K/SensorsCompass.c $K/SensorsFixed.c -framework Foundation -framework IOKit -o $W/bin/fuxi-logdump
+# Persistent relay markers can survive earlier debug boots. Explicitly opt in
+# with FUXI_LOG_RELAY=1 only when a staged relay is required.
+case "${FUXI_LOG_RELAY:-0}" in
+  0) sensors_only=1 ;;
+  1) sensors_only=0 ;;
+  *) echo "FUXI_LOG_RELAY must be 0 or 1" >&2; exit 2 ;;
+esac
+xcrun clang -DFUXI_SENSORS_ONLY=$sensors_only -target arm64e-apple-ios17.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -O2 -g0 -Wall -fobjc-arc -I$K $K/fuxi-logdump.m $K/fuxi-sensord.m $K/FuxiShaderCacheCheck.m \
+  $K/SensorsCompass.c $K/SensorsFixed.c -framework Foundation -framework IOKit -weak_framework Metal -o $W/bin/fuxi-logdump
 python3 - <<'PY'
 import plistlib
 keys=['com.apple.private.security.no-container','com.apple.private.logging.admin','com.apple.private.logging.diagnostic','com.apple.private.logging.stream',

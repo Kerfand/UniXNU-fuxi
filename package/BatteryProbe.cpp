@@ -11,10 +11,12 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_battery_static_init(void) __asm__("__GLOBAL__sub_I_ShengBattery.cpp");
 extern "C" void sheng_battery_start(void);
+extern "C" void fuxi_sleep_probe(void);
 // See ShengBattery.cpp for the meaning of each entry.
 extern "C" {volatile int32_t native_battery_stats[16];}
 
 extern "C" void sheng_battery_probe(void) {
+    fuxi_sleep_probe();
     unsigned enabled = 0, adsp = 0;
     if (!PE_parse_boot_argn("battery", &enabled, sizeof enabled)) enabled = !PE_parse_boot_argn("adsp", &adsp, sizeof adsp) || adsp == 2;   // fuxi: adsp defaults to 2
     if (enabled != 1 || native_battery_stats[0]) return;

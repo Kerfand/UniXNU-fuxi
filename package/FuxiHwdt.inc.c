@@ -25,6 +25,7 @@ static unsigned fuxi_hwdt_ticks;
 static timer_call_data_t fuxi_hwdt_timer;
 volatile uint32_t fuxi_hwdt_state[4];   // [0] stage/error, [1] pings, [2] SDAM before, [3] SDAM after
 static unsigned fuxi_hwdt_bark;
+static volatile uint32_t fuxi_hwdt_sleeping;
 // claude 12-02: fuxi-hwdt-boot=<s> - stop pinging if the launchd policy hook has not run <s> s after arming (soft boot hang).
 static unsigned fuxi_hwdt_boot;
 static volatile int fuxi_hwdt_launchd;
@@ -193,7 +194,7 @@ static void fuxi_hwdt_tick(timer_call_param_t p0, timer_call_param_t p1) {
     fuxi_hwdt_state[0] = 0xb007;   // boot deadline passed before launchd: let Gunyah bite -> fastboot
     return;
   }
-  if (fuxi_hwdt_stall && fuxi_hwdt_beat_call && !panic_active()) {
+  if (fuxi_hwdt_stall && fuxi_hwdt_beat_call && !panic_active() && !__atomic_load_n(&fuxi_hwdt_sleeping, __ATOMIC_ACQUIRE)) {
     if (fuxi_hwdt_beat != fuxi_hwdt_beat_seen) {fuxi_hwdt_beat_seen = fuxi_hwdt_beat; fuxi_hwdt_beat_age = 0;}
     else if (++fuxi_hwdt_beat_age == fuxi_hwdt_stall) {fuxi_hwdt_state[0] = 0x57a1; fuxi_hwdt_stall_report();}
   }
@@ -306,6 +307,36 @@ static void fuxi_hwdt_start(void) {
 // claude 11-28: called from Ios17LegacyDisplayProbe.cpp before the modem probe (fuxi-hwdt-early.py); fuxi_hwdt_start is once-only.
 void fuxi_hwdt_start_early(void);
 void fuxi_hwdt_start_early(void) { fuxi_hwdt_start(); }
+
+/* Platform sleep (FuxiSleep.cpp / ArmCpuSleep.h): ping every 10 s during WFI sleep,
+ * and suspend/resume the Gunyah hypervisor watchdog across deep PSCI core collapse. */
+void boot_reset_watchdog_ping(void);
+void boot_reset_watchdog_ping(void) {
+  if (fuxi_hwdt_state[0] != 1) return;
+  (void)fuxi_gh_call(FuxiGhPing, 0, 0);
+  fuxi_hwdt_state[1] = fuxi_hwdt_state[1] + 1;
+  fuxi_hwdt_beat_age = 0;
+}
+int boot_reset_watchdog_sleep_suspend(void);
+int boot_reset_watchdog_sleep_suspend(void) {
+  __atomic_store_n(&fuxi_hwdt_sleeping, 1u, __ATOMIC_RELEASE);
+  fuxi_hwdt_beat_age = 0;
+  if (fuxi_hwdt_state[0] != 1) return 0;
+  return fuxi_gh_call(FuxiGhControl, FuxiGhDisable, 0) == 0 ? 0 : -1;
+}
+void boot_reset_watchdog_sleep_resume(void);
+void boot_reset_watchdog_sleep_resume(void) {
+  if (fuxi_hwdt_state[0] == 1) {
+    (void)fuxi_gh_call(FuxiGhControl, FuxiGhEnable, 0);
+    (void)fuxi_gh_call(FuxiGhPing, 0, 0);
+    fuxi_hwdt_state[1] = fuxi_hwdt_state[1] + 1;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1000, 1000 * 1000, &deadline);
+    (void)timer_call_enter(&fuxi_hwdt_timer, deadline, TIMER_CALL_SYS_CRITICAL);
+  }
+  fuxi_hwdt_beat_age = 0;
+  __atomic_store_n(&fuxi_hwdt_sleeping, 0u, __ATOMIC_RELEASE);
+}
 // claude 12-02 night: fuxi-hwdt-stall=<s> (5..; absent = off). A HIGH thread_call bumps fuxi_hwdt_beat every second; when the
 // timer ISR sees no beat for <s> s (threads stalled while CPU0's interrupts still run: the bb117 boot hang), it prints and panics
 // once with the ArmCpu per-CPU timer/SGI counters and its stack in the panic title; panic_active() then lets Gunyah bite.

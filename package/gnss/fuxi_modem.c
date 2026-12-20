@@ -742,10 +742,41 @@ static int fuxi_gnss_send_start(fuxi_modem_link *link)
     return rc;
 }
 
+static volatile uint32_t gGnssDisplayOn = 1u;
+
+void fuxi_gnss_display_power(bool on)
+{
+    __atomic_store_n(&gGnssDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static int fuxi_gnss_send_stop(fuxi_modem_link *link)
+{
+    /* QMI_LOC_STOP_REQ (0x0023): TLV 0x01 (1B) sessionId = 1 */
+    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 1u };
+    int rc = fuxi_gnss_send_qmi(link, 0x0023u, tlvs, 4u);
+    if (rc == 0) printf("[gnss] sent QMI_LOC_STOP (screen off)\n");
+    return rc;
+}
+
 static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
 {
     if (!link->loc_found || !link->ready) return;
     const uint32_t now = fuxi_modem_now_ms();
+    const bool dispOn = __atomic_load_n(&gGnssDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+    if (!dispOn) {
+        if (link->loc_state == 3 || link->loc_state == 2) {
+            if (fuxi_gnss_send_stop(link) == 0) {
+                link->loc_state = 4;
+                link->loc_last_tx_ms = now;
+            }
+        }
+        return;
+    }
+    if (link->loc_state == 4) {
+        link->loc_last_tx_ms = now;
+        if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
+        return;
+    }
     if (link->loc_state == 0) {
         if (link->loc_last_tx_ms && (uint32_t)(now - link->loc_last_tx_ms) < 1000u) return;
         link->loc_last_tx_ms = now;
@@ -833,7 +864,7 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
         link->gnss_fix.max_snr_x10 = max_snr_x10;
         link->gnss_fix.seq++;
         const uint32_t now = fuxi_modem_now_ms();
-        if (link->loc_sv_count <= 3u || (uint32_t)(now - link->loc_last_log_ms) >= 3000u) {
+        if (link->loc_sv_count <= 3u || (uint32_t)(now - link->loc_last_log_ms) >= 60000u) {
             link->loc_last_log_ms = now;
             printf("[gnss] SV info #%u reported=%u tracked=%u max_snr=%u.%u\n",
                    link->loc_sv_count, reported, tracked, max_snr_x10 / 10u, max_snr_x10 % 10u);
@@ -887,7 +918,7 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
         }
         link->gnss_fix.seq++;
         const uint32_t now = fuxi_modem_now_ms();
-        if ((valid && !was_valid) || link->loc_pos_count <= 3u || (uint32_t)(now - link->loc_last_log_ms) >= 3000u) {
+        if ((valid && !was_valid) || link->loc_pos_count <= 3u || (uint32_t)(now - link->loc_last_log_ms) >= 60000u) {
             link->loc_last_log_ms = now;
             uint32_t h10 = loc_f32_to_u32_x10(hacc_bits);
             /* NEVER print raw lat/lon coordinates! */

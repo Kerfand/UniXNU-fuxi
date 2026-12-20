@@ -18,12 +18,12 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +fuxi_metal_cache_vnode(vfs_context_t ctx, struct vnode *vp, struct componentname *cnp)
 +{
 +	const uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
-+	if (uid != 501 && uid != 0) {
++	if (uid > 501) {
 +		return false;
 +	}
 +	if (cnp && vp && cnp->cn_nameptr && cnp->cn_namelen == sizeof(fuxi_metal_cache_name) - 1
 +	    && 0 == strncmp(cnp->cn_nameptr, fuxi_metal_cache_name, sizeof(fuxi_metal_cache_name) - 1)
-+	    && vp->v_name && 0 == strcmp(vp->v_name, "Caches")) {
++	    && vp->v_name && (0 == strcmp(vp->v_name, "Caches") || 0 == strcmp(vp->v_name, "tmp"))) {
 +		return true;
 +	}
 +	for (int depth = 0; vp && depth < 4; ++depth, vp = vp->v_parent) {

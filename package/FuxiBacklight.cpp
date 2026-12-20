@@ -29,6 +29,7 @@ extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
+extern "C" void fuxi_gnss_display_power(bool on) __attribute__((weak_import));
 static volatile uint32_t gLastLit = 0x43e;
 static bool gBenchDark;
 static volatile bool gDisplayPowered = true;
@@ -98,11 +99,17 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
     int rc = 6;
     uint32_t status = 0;
     unsigned us = 0;
-    for (; us < 50000; us += 10) {
+    for (; us < 50000; ) {
         status = rd(kIntCtrl);
         if (status & kIntError) {rc = 5; break;}
         if (status & kIntDmaDone) {rc = 0; break;}
-        IODelay(10);
+        if (us < 200) {
+            IODelay(10);
+            us += 10;
+        } else {
+            IOSleep(1);
+            us += 1000;
+        }
     }
     wr(kIntCtrl, (status & ~kIntStatusBits) | kIntDmaDone);
     wr(kTpgCtrl, 0);
@@ -137,10 +144,21 @@ void sendPanelRate() {
 }
 
 // DCS long write 51 <hi> <lo>: last + long packet, type 0x39, 3 bytes.
+volatile bool gPanelDisplayOff = false;
 int sendLevel(uint32_t level) {
     if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
+    if (level && gPanelDisplayOff) {
+        int orc = dsiSend(0x80050029u, 0, 1); // DCS 0x29 Display ON
+        if (!orc) {
+            gPanelDisplayOff = false;
+            gRateDirty = true;
+        }
+    }
     if (gRateDirty && level) sendPanelRate();
     const int rc = dsiSend(0xc0390003u, 0xff000051u | (level & 0xff) << 16 | ((level >> 8) & 0xff) << 8, 2);
+    if (!rc && level == 0 && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && !gPanelDisplayOff) {
+        if (!dsiSend(0x80050028u, 0, 1)) gPanelDisplayOff = true; // DCS 0x28 Display OFF
+    }
     if (rc) {
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
         native_backlight_stats[9] = rc;
@@ -180,6 +198,25 @@ class FuxiBacklight : public IOService {
             retries = 0;
             retry->cancelTimeout();
             return;
+        }
+        // Prevent auto-brightness micro-oscillation (e.g. 0x185 <-> 0x18d) from hammering
+        // DSI0 command-DMA at 60 Hz and contending with DPU 120 Hz frame transfers.
+        if (!force && powered && clamped != 0 && gLastSentLevel != 0) {
+            const int32_t diff = (int32_t)clamped - (int32_t)gLastSentLevel;
+            const uint32_t adiff = (uint32_t)(diff < 0 ? -diff : diff);
+            if (adiff < 12u && clamped > kMinLevel && clamped < kMaxLevel - 12u) {
+                retries = 0;
+                retry->cancelTimeout();
+                return;
+            }
+            static uint64_t lastDsiSendAbs = 0, minDsiGapAbs = 0;
+            if (!minDsiGapAbs) nanoseconds_to_absolutetime(33000000ull, &minDsiGapAbs);
+            const uint64_t curAbs = now();
+            if (adiff < 96u && lastDsiSendAbs && (curAbs - lastDsiSendAbs) < minDsiGapAbs) {
+                retry->setTimeoutMS(33);
+                return;
+            }
+            lastDsiSendAbs = curAbs;
         }
         if (sendLevel(clamped)) {
             if (retries++ < 50) retry->setTimeoutMS(200);
@@ -222,6 +259,7 @@ class FuxiBacklight : public IOService {
             fuxi_cpufreq_display_power(false);
             fuxi_gpu_display_power(false);
             fuxi_wifi_display_power(false);
+            if (&fuxi_gnss_display_power) fuxi_gnss_display_power(false);
         }
     }
     void publish(uint32_t value) {
@@ -317,6 +355,7 @@ public:
             fuxi_cpufreq_display_power(true);
             fuxi_gpu_display_power(true);
             fuxi_wifi_display_power(true);
+            if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
             if (!wasOn) gRateDirty = true;
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
@@ -426,6 +465,7 @@ public:
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
+                if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
                 const uint64_t wakeTs = mach_continuous_time();
                 __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);

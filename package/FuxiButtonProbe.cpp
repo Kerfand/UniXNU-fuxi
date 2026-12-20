@@ -18,6 +18,7 @@
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "BootResetCore.h"
+#include "ShengSleep.h"
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -47,6 +48,7 @@ volatile uint32_t gEvents;
 // runs is still reported (fuxi: the thread can be late under load; a level read alone lost short power presses).
 volatile uint32_t gEdges;
 uint32_t gMissed;
+int gSwallowPower;
 void (*volatile gSink)(void *, uint32_t);
 void *volatile gSinkContext;
 
@@ -190,17 +192,29 @@ uint64_t nowNs() {
     return ns;
 }
 
+static bool setupFailed628;
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-buttons");
-    if (!setup()) return;
+    if (!setup()) {
+        __atomic_store_n(&setupFailed628,true,__ATOMIC_RELEASE);
+        return;
+    }
     uint32_t seen = gEvents, last = 0;
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
     constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
     for (;;) {
         const uint64_t now = nowNs();
-        const uint32_t mask = pressed();
-        const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
+        uint32_t mask = pressed();
+        uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
+        int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
+        if (swallow) {
+            if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) {
+                mask &= ~kReportPower;
+                edges &= ~kReportPower;
+            }
+            __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
+        }
         // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
         // unless that same button was just released within the contact-bounce window.
         uint32_t missed = edges & ~mask & ~last;
@@ -268,6 +282,37 @@ extern "C" void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *cont
     __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
 }
 
+// Platform sleep (FuxiSleep.cpp), on the boot core alone with interrupts masked: whether the power key was pressed, by its arbiter
+// status (latched, so a short press already over counts) or its real-time status. That press stays latched for buttonsIrq after the
+// wake, and the thread swallows that press and its release. Every other status behind the line (including volume keys) is cleared.
+extern "C" int sheng_buttons_sleep_check(void) {
+    if (native_buttons_stats[0] != 3 || gPon < 0) return 0;
+    int wake = 0;
+    for (uint32_t word = 0; word * 32 < gApids; ++word) {
+        uint32_t pending = gIntr.va[word];
+        while (pending) {
+            const int apid = (int)(word * 32 + __builtin_ctz(pending));
+            pending &= pending - 1;
+            if (apid != gPon && apid != gGpio) {
+                *apidReg(apid, kIrqClear) = 0xff;
+                native_buttons_stats[6] = native_buttons_stats[6] + 1;
+                continue;
+            }
+            const uint32_t status = *apidReg(apid, kIrqStatus);
+            uint8_t rt = 0;
+            if (apid == gPon && (br_read8(gObs.va, &gArb, gPon, kRtSts, &rt), sheng_sleep_power_wakes(rt, status))) {
+                wake = 1;
+                continue;
+            }
+            *apidReg(apid, kIrqClear) = status;
+            if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wake) __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+    return wake;
+}
+
 // Hardware buttons are delivered natively via FuxiHidButtons (IOHIDEventService), not NativeHidInput report 2.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 
@@ -278,4 +323,20 @@ extern "C" void fuxi_buttons_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(7, -12);
+}
+
+// Queue a single short power-key click through the normal edge/debounce path.
+extern "C" void fuxi_idle_power_click(void) {
+    auto sink=__atomic_load_n(&gSink,__ATOMIC_ACQUIRE);
+    if (!sink) return;
+    if (__atomic_load_n(&setupFailed628,__ATOMIC_ACQUIRE)) {
+        sink(gSinkContext,kReportPower);
+        IOSleep(30);
+        sink(gSinkContext,0);
+        printf("[key628] diagnostic HID click after setup failure\n");
+        return;
+    }
+    __atomic_fetch_or(&gEdges, kReportPower, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gEvents);
 }

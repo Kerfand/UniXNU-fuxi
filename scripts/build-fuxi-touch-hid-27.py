@@ -450,8 +450,8 @@ def main():
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     adsp_objects = []
-    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe', 'FuxiHaptics', 'FuxiCamSensorProbe', 'FuxiSensorsRpc'):
-        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem in ('FuxiCamSensorProbe', 'FuxiSensorsRpc', 'AdspProbe') else []), is_cpp=True)
+    for stem in ('AdspProbe', 'BatteryProbe', 'FuxiSleep', 'AudioProbe', 'FuxiHaptics', 'FuxiCamSensorProbe', 'FuxiSensorsRpc'):
+        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem in ('FuxiCamSensorProbe', 'FuxiSensorsRpc', 'AdspProbe', 'FuxiSleep') else []), is_cpp=True)
         adsp_objects.append(OUT / (stem + '.o'))
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',

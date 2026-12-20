@@ -1601,7 +1601,7 @@ void ipiSelfTest() {
 }
 void startHeartbeatThread();
 void startGpuDcvs();
-
+void startFuxiStat();
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
 void gpuHwInit() {
@@ -1815,7 +1815,7 @@ void gpuStart() {
         publishAndWrapperTest(selftest);
         if (bootArg("gpu-metal", 0) == 1) publishMetal();
         if (bootArg("gpu-dcvs", 1)) startGpuDcvs();   // fuxi r316: retry with ACD on and the interrupt-masked panic off
-
+        startFuxiStat();
     }
 }
 // GPU frequency governor (`gpu-dcvs=1`, after the Metal service is published): the GMU's XO power counter 0 counts 19.2 MHz
@@ -1912,6 +1912,25 @@ void gpuPerfTick(uint64_t busyTicks) {
  boot_latency_record(19,id,values.mismatch,values.unstable,values.reset,(uint64_t)before[0]<<32|before[1],(uint64_t)after[0]<<32|after[1]);
  lastBusy=busyTicks;
 }
+static uint64_t idleBusyNs, idleWindowNs;
+static volatile bool gGpuDisplayPowered = true;
+extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" unsigned armcpu_stats_row(unsigned,char *,unsigned);
+extern "C" volatile uint32_t fuxi_idle626, fuxi_cpu_polls626;
+static uint32_t gpuPoll626;
+static uint32_t gGpuWakeEv = 0;
+static volatile uint32_t gGpuTouchPending = 0;
+static inline void gpuSleepMs(uint32_t ms) {
+    uint64_t dl = 0;
+    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
+    assert_wait_deadline((event_t)&gGpuWakeEv, THREAD_UNINT, dl);
+    thread_block(THREAD_CONTINUE_NULL);
+}
+extern "C" void fuxi_gpu_touch_wake(void) {
+    __atomic_store_n(&gGpuTouchPending, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gGpuWakeEv);
+}
+
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 3);
@@ -1951,7 +1970,11 @@ void gpuDcvsThread(void *, wait_result_t) {
     bool idle = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(16);
+        const bool screenOff = !__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+        const bool parked = idle && !tracePerf && screenOff;
+        gpuSleepMs(parked ? 200 : 16);
+        __atomic_fetch_add(&gpuPoll626,1u,__ATOMIC_RELAXED);
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1960,6 +1983,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (busyNs > ns) busyNs = ns;
         lastBusy = busy; lastT = t;
         if (!ns) continue;
+        __atomic_fetch_add(&idleBusyNs,busyNs,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&idleWindowNs,ns,__ATOMIC_RELAXED);
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
         // Work in this window: 1 % of it busy or more, or jobs in the ring. A window with a trace of busy time and no job (every
         // idle window has one: 298 of 298 in a 10 s idle stretch, 1 us each) is rest, or the GPU never rests, the wake boost never
@@ -1999,11 +2024,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
         if (active || lightActive) idleSince = t;
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
+        const bool gpuTouchPend = __atomic_exchange_n(&gGpuTouchPending, 0u, __ATOMIC_ACQ_REL) != 0u;
+        if (boostAbs && ((&native_hid_input_events && native_hid_input_events[6] != touches) || gpuTouchPend)) {
+            if (&native_hid_input_events) touches = native_hid_input_events[6];
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             uint64_t holdAbs=0;
-            nanoseconds_to_absolutetime((uint64_t)fuxi_touch_hold_ms*1000000,&holdAbs);
+            nanoseconds_to_absolutetime((uint64_t)(fuxi_touch_hold_ms < 400 ? 400 : fuxi_touch_hold_ms)*1000000,&holdAbs);
             touchEnd = t + (holdAbs<boostAbs?holdAbs:boostAbs);
         }
         if (&sheng_thermal_boost_snapshot) {
@@ -2021,12 +2047,14 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (active && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
+        const bool nowScreenOff = !__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
         const sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
-            kGpuMHz, kGpuTop, cur, floor, activeFloor, thermalCap, down, hold,
+            kGpuMHz, kGpuTop, cur, nowScreenOff ? 1u : floor, nowScreenOff ? 1u : activeFloor, thermalCap, down, hold,
             sumBusy, sumNs, runNs, need, peak, quiet,
-            lightActive ? 1 : 0, spanActive ? 1 : 0, displayBound ? 1 : 0,
-            t < touchEnd ? 1 : 0, t < wakeEnd ? 1 : 0);
-        const unsigned want = dec.want, reason = dec.reason;
+            lightActive ? 1 : 0, spanActive ? 1 : 0, (!nowScreenOff && displayBound) ? 1 : 0,
+            (!nowScreenOff && t < touchEnd) ? 1 : 0, (!nowScreenOff && t < wakeEnd) ? 1 : 0);
+        const unsigned want = (nowScreenOff && !active) ? 1u : dec.want, reason = dec.reason;
         down = dec.down;
         const bool rested = dec.rested != 0;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
@@ -2060,7 +2088,96 @@ void startGpuDcvs() {
     thread_t thread = nullptr;
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
-volatile bool gGpuDisplayPowered = true;   // fuxi: display power hook (fuxi_gpu_display_power)
+   // fuxi: display power hook (fuxi_gpu_display_power)
+// fuxi stat probe (`fuxi-stat=0` turns it off): every 5 s one serial line with the CPU load over those 5 s (host_statistics
+// HOST_CPU_LOAD_INFO deltas: user / system / idle of all cores), the memory split (HOST_VM_INFO64, MiB) and the GPU busy share
+// and clock the frequency governor measures (native_gpu_dcvs[4] is its busy % over the last 10 s, [1] its level).
+extern "C" kern_return_t host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *);
+extern "C" kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t, mach_msg_type_number_t *);
+extern "C" host_t host_self(void);
+extern "C" volatile uint32_t native_gpu_dcvs[15];
+extern "C" char native_cpufreq_row[120] __attribute__((weak));
+extern "C" void sheng_cpufreq_poll(void) __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_direct[] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_swapstat[] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_anim[] __attribute__((weak));
+extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak));
+extern "C" volatile uint32_t native_thermal_over[3] __attribute__((weak));
+extern "C" volatile uint8_t native_legacy_cadence[2][1024] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_cadence_n[2] __attribute__((weak));
+extern "C" volatile uint64_t native_legacy_ev_t[128] __attribute__((weak));
+extern "C" volatile uint8_t native_legacy_ev_c[128] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_ev_n __attribute__((weak)), native_legacy_ev_stop __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_late[2][3] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_frame_info[8] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_present_lead_us __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" volatile int32_t native_backlight_stats[16];
+extern "C" void idle599_tasks(void);
+extern "C" volatile int32_t native_battery_stats[16];
+void fuxiStatThread(void *, wait_result_t) {
+    host_cpu_load_info_data_t prev = {};
+    mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+    host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&prev, &n);
+    uint64_t last = mach_absolute_time();
+    uint32_t prior = native_legacy_direct[0];
+    const bool showTasks=(bootArg("fuxi-stat",0)&2u)!=0;
+    for (unsigned sample=0;;++sample) {
+        IOSleep(2000);
+        uint64_t now = mach_absolute_time(), span = 0, stamp = 0;
+        absolutetime_to_nanoseconds(now-last,&span);
+        absolutetime_to_nanoseconds(now,&stamp);
+        uint32_t flips = native_legacy_direct[0];
+        unsigned fps = span ? (unsigned)(((flips-prior)*1000000000ull + span/2)/span) : 0;
+        prior=flips; last=now;
+        host_cpu_load_info_data_t cur = {};
+        n = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cur, &n) != KERN_SUCCESS) continue;
+        const uint64_t u = cur.cpu_ticks[CPU_STATE_USER] - prev.cpu_ticks[CPU_STATE_USER] + cur.cpu_ticks[CPU_STATE_NICE] - prev.cpu_ticks[CPU_STATE_NICE];
+        const uint64_t s = cur.cpu_ticks[CPU_STATE_SYSTEM] - prev.cpu_ticks[CPU_STATE_SYSTEM];
+        const uint64_t i = cur.cpu_ticks[CPU_STATE_IDLE] - prev.cpu_ticks[CPU_STATE_IDLE];
+        prev = cur;
+        const uint64_t all = u + s + i ? u + s + i : 1;
+        vm_statistics64_data_t vm = {};
+        mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
+        host_statistics64(host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vn);
+        const uint64_t pg = PAGE_SIZE, mib = 1024 * 1024;
+        const uint64_t freeM = (uint64_t)vm.free_count * pg / mib, actM = (uint64_t)vm.active_count * pg / mib,
+                       inactM = (uint64_t)vm.inactive_count * pg / mib, wireM = (uint64_t)vm.wire_count * pg / mib,
+                       compM = (uint64_t)vm.compressor_page_count * pg / mib, totM = max_mem / mib;
+        const unsigned lvl = native_gpu_dcvs[1] < 9 ? native_gpu_dcvs[1] : 0;
+        printf("[fuxi-stat] cpu %llu%% (usr %llu%% sys %llu%%) | mem used %lluM / %lluM (free %llu act %llu inact %llu wired %llu compr %llu) | gpu busy %u%% %u MHz (lvl %u) | fps %u\n",
+               (u + s) * 100 / all, u * 100 / all, s * 100 / all, totM - freeM, totM, freeM, actM, inactM, wireM, compM,
+               native_gpu_dcvs[0] ? native_gpu_dcvs[4] : 0, kGpuMHz[lvl], lvl, fps);
+        if (&native_thermal_now[0]) printf("[fuxi-temp] %d %d %d %d %d %d %d %d mC | over %x %x %x\n", native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
+               native_thermal_now[3], native_thermal_now[4], native_thermal_now[5], native_thermal_now[6], native_thermal_now[7],
+               native_thermal_over[0], native_thermal_over[1], native_thermal_over[2]);   // r387
+        const auto elapsed = __atomic_exchange_n(&idleWindowNs,0,__ATOMIC_RELAXED);
+        const auto busy = __atomic_exchange_n(&idleBusyNs,0,__ATOMIC_RELAXED);
+        printf("[idle-display] on=%d gpu_ns=%llu window_ns=%llu\n",
+               (int)__atomic_load_n(&gGpuDisplayPowered,__ATOMIC_ACQUIRE),busy,elapsed);
+        printf("[idle-panel] blank=%u backlight=%d\n", __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE),native_backlight_stats[2]);
+        auto b = native_battery_stats;
+        printf("[idle-pack] %d %d %d %d %d %d %d\n",b[0],b[1],b[2],b[3],b[4],b[5],b[6]);
+        printf("[poll626] ms=%llu mode=%u cpu=%u gpu=%u\n",stamp/1000000ull,
+               __atomic_load_n(&fuxi_idle626,__ATOMIC_RELAXED),
+               __atomic_exchange_n(&fuxi_cpu_polls626,0u,__ATOMIC_RELAXED),
+               __atomic_exchange_n(&gpuPoll626,0u,__ATOMIC_RELAXED));
+        if (!(sample%5)) {
+            char row630[512]={};
+            if(armcpu_stats_row(1,row630,sizeof(row630))) printf("[idle630] %s\n",row630);
+        }
+        if (sample%5 || !showTasks) continue;
+        printf("[idle-start] %u ms=%llu\n",sample,stamp/1000000ull);
+        idle599_tasks();
+        printf("[idle-end] %u\n",sample);
+    }
+}
+void startFuxiStat() {
+    if (!bootArg("fuxi-stat", 0)) return;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(fuxiStatThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
 void heartbeat();
 volatile bool gHeartbeatThread;
 void heartbeatThread(void *, wait_result_t) {heartbeat();}
@@ -2403,6 +2520,7 @@ void probeThread(void *, wait_result_t) {
 
 extern "C" void fuxi_gpu_display_power(bool on) {
     __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gGpuWakeEv);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

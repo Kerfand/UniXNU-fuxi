@@ -735,6 +735,58 @@ try:
     # Use the measured panel period for wake deadlines only. Keep the nominal
     # refresh properties, presentation reports and latch timestamps intact.
     display = adapt_fuxi_legacy_display(legacy_original)
+    notify628 = "else native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;"
+    assert display.count(notify628)==1
+    display=display.replace(notify628, """else {
+            uint64_t ns628=0;
+            absolutetime_to_nanoseconds(mach_absolute_time(),&ns628);
+            __atomic_store_n(&fuxi_notify628,uint32_t(ns628/1000),__ATOMIC_RELEASE);
+            native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;
+        }""")
+    anchor630 = "addValidated(request);stat(0);noteCadence(1);"
+    assert display.count(anchor630)==1
+    display=display.replace(anchor630, """addValidated(request);stat(0);
+        if (__atomic_load_n(&fuxi_req_enabled630,__ATOMIC_RELAXED)) {
+            auto dest=fuxi_req630[__atomic_load_n(&fuxi_seq626,__ATOMIC_RELAXED)&255];
+            dest[0]=validatedCount();
+            for(unsigned j=1;j<7;j++) dest[j]=0;
+            uint64_t now=mach_absolute_time(), ns=0, span=0;
+            absolutetime_to_nanoseconds(now,&ns);
+            nanoseconds_to_absolutetime(100000000ull,&span);
+            unsigned j=1;
+            // Log only relative timing candidates within the known request extent.
+            for(unsigned off=0;off+8<=kRequestDims+8 && j<7;off+=4) {
+                uint64_t v=0; memcpy(&v,bytes+off,8);
+                if(!v) continue;
+                if(v+span>=now && v<=now+span) {
+                    uint64_t t=0; absolutetime_to_nanoseconds(v,&t);
+                    dest[j++]=off+1; dest[j++]=uint32_t(t/1000-ns/1000);
+                } else if(v+100000000ull>=ns && v<=ns+100000000ull) {
+                    dest[j++]=off+65537; dest[j++]=uint32_t(v/1000-ns/1000);
+                }
+            }
+        }
+        noteCadence(1);""")
+    marker626 = "static inline void noteCadence(unsigned k) {"
+    assert display.count(marker626) == 1
+    display = display.replace(marker626, """extern "C" {
+volatile uint32_t fuxi_req630[256][7], fuxi_req_enabled630;
+volatile uint32_t fuxi_trace626[256][5], fuxi_seq626, fuxi_notify628;
+extern volatile uint32_t native_legacy_frame_info[8];
+}
+static inline void noteCadence(unsigned k) {
+ if(k==1) {
+    uint64_t stamp=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&stamp);
+    unsigned seq=__atomic_load_n(&fuxi_seq626,__ATOMIC_RELAXED);
+    auto r=fuxi_trace626[seq&255];
+    r[0]=uint32_t(stamp/1000);
+    r[1]=native_legacy_frame_info[2];
+    r[2]=native_legacy_frame_info[3];
+    r[3]=native_legacy_cadence_n[0];
+    r[4]=r[0]-__atomic_load_n(&fuxi_notify628,__ATOMIC_ACQUIRE);
+    __atomic_store_n(&fuxi_seq626,seq+1,__ATOMIC_RELEASE);
+ }""")
     for old, new in (
         ('void armLatchTimer(bool initial) {', """uint64_t panelWakePeriod() const {
 #if defined(NATIVE_LEGACY_FRAME_INFO)

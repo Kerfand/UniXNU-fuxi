@@ -61,6 +61,12 @@ mm += '''
 __attribute__((constructor)) static void fuxi_nm_cache_dir(void) {
     const char *pn = getprogname();
     if (!pn || getenv("NATIVE_METAL_CACHE_DIR")) return;
+    if (!strcmp(pn, "cameracaptured")) {
+        /* r643: keep cameracaptured cache under persistent /private/var/mobile/Library/Caches/org.unixnu.metal
+         * (/private/var/tmp is wiped on reboot by iOS). Granted by fuxi-metal-cache-access (uid <= 501) and chmod 0777 by fuxi-sensord. */
+        setenv("NATIVE_METAL_CACHE_DIR", "/private/var/mobile/Library/Caches/org.unixnu.metal/cameracaptured-air-cache", 0);
+        return;
+    }
     if (strcmp(pn, "backboardd") && strcmp(pn, "SpringBoard")) {
         /* r404: a sandboxed app keeps its own cache in its container: its sandbox refuses the shared tree, so every launch compiled
          * its shaders again, and compiled shaders written by one app must not be loaded by the system or another app. */
@@ -80,14 +86,6 @@ mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-backlight.inc
 mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-als.inc"\n'   # r406: auto-brightness takes the virtual light sensor
 mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-rotate.inc"\n'   # r401: landscape without Apple's rotated textures
 mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-clockquad.inc"\n'   # r413: Weather's globe without 10-bit extended range
-# r413 probe: shaders that fail to translate, and the ones of Douyin's video draws, for reading on the Mac
-PATCHES.append(("// Wrap raw LLVM/AIR bitcode (BC", '#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-dump.inc"\n// Wrap raw LLVM/AIR bitcode (BC'))
-PATCHES.append(("            nm_v2_diag_logf(\"AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s\",\n",
-                "            if (!strcmp(getprogname() ?: \"\", \"Weather\")) fx_dump_air(fn->_metallibData, fn->_name, detail);\n            nm_v2_diag_logf(\"AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s\",\n"))
-# r412 probe: inputs of the draws that sample video-sized textures, Douyin and bilibili only
-PATCHES.append(("\n@implementation NMV2RenderCommandEncoder\n", '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-draw.inc"\n@implementation NMV2RenderCommandEncoder\n'))
-PATCHES.append(("                   message:@\"draw issued without valid compiled render pipeline state\"];\n        return NO;\n    }\n\n    NmV2DrawBundle bnd{};\n",
-                "                   message:@\"draw issued without valid compiled render pipeline state\"];\n        return NO;\n    }\n    fx_draw_probe(self, drawTail);\n\n    NmV2DrawBundle bnd{};\n"))
 for a, b in PATCHES:
     assert mm.count(a) == 1, a
     mm = mm.replace(a, b)

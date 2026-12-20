@@ -89,8 +89,9 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
-    bool cableKnown = false, usbDisconnected = false;
+    bool cableKnown = false, usbDisconnected = false, sawUsbOffline = false;
     uint32_t cableGeneration = 0;
+    uint64_t lastReauthMs = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
     ShengAdspChannel *channel = nullptr;
@@ -113,8 +114,18 @@ class ShengBattery : public IOPMPowerSource {
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
+        /* Match SharkyWoA bm_auth_should_start_mipps(): accept either UCSI PD sink OR firmware RealType PD/DRP/PPS. */
+        const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
+                          real_type >= 6 && real_type <= 8;
+        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
         return true;
+    }
+
+    bool ucsiExplicitlyDisconnected() {
+        uint32_t generation = 0, status = 0;
+        if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return true;
+        return ((status >> 19) & 1u) == 0;
     }
 
     void ucsiSend(uint32_t n) {
@@ -244,6 +255,18 @@ class ShengBattery : public IOPMPowerSource {
             OSSafeReleaseNULL(key);
             adapter->release();
         }
+        // Same refresh, physical readings only. USB limit and negotiated maximum are not input current.
+        static unsigned monitor626;
+        PE_parse_boot_argn("fuxi-stat",&monitor626,sizeof(monitor626));
+        const uint32_t fields = (1u<<BmVoltage)|(1u<<BmCurrent)|(1u<<BmUsbOnline);
+        const uint32_t usb = (1u<<BmUsbVoltage)|(1u<<BmUsbCurrent);
+        if (monitor626 && (bm.valid & fields)==fields && s.present &&
+            (!s.external || (bm.valid & usb)==usb)) {
+            printf("[fx-power] %u %d %d %d %d %d\n", (unsigned)bm.cycles_done,
+                   (int)s.external, s.external ? (int)bm.value[BmUsbVoltage] : 0,
+                   s.external ? (int)bm.value[BmUsbCurrent] : 0,
+                   (int)bm.value[BmVoltage], (int)bm.value[BmCurrent]);
+        }
         native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
         native_battery_stats[4] = s.temperature;
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
@@ -276,16 +299,43 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14+i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
+        static uint32_t loggedGen = 0;
+        if ((auth.state == ChargeDone || auth.state == ChargeFailed) && auth.generation != loggedGen) {
+            loggedGen = auth.generation;
+            uint32_t uGen = 0, uSt = 0;
+            bool uOk = qcom_ucsi_connection && qcom_ucsi_connection(&uGen, &uSt);
+            printf("[fuxi-charge] %s gen=%u fg=%#x adp=%u svid=%#x pdo2=%#x pwr=%dW mode=%d quick=%d ucsi=%d/%#x res=%d err=%u\n",
+                   auth.state == ChargeDone ? "OK" : "FAIL", auth.generation, auth.gauge_verified, auth.adapter_verified,
+                   (auth.diagnostic_valid >> ChargeAdapterSvid) & 1 ? auth.diagnostic[ChargeAdapterSvid] : 0,
+                   (auth.diagnostic_valid >> ChargePdo2) & 1 ? auth.diagnostic[ChargePdo2] : 0,
+                   (auth.diagnostic_valid >> ChargePowerMax) & 1 ? auth.diagnostic[ChargePowerMax] : -1,
+                   (auth.diagnostic_valid >> ChargeFastMode) & 1 ? auth.diagnostic[ChargeFastMode] : -1,
+                   (auth.diagnostic_valid >> ChargeQuickType) & 1 ? auth.diagnostic[ChargeQuickType] : -1,
+                   uOk ? 1 : 0, uSt, auth.result, auth.errors);
+        }
     }
     void handle(int result) {
         if (result == BmCycleDone) {
             publish();
-            if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
-                int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
-                if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
-                if (type < 6 && (bm.valid >> BmRealType) & 1 && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
-                    type = bm.value[BmRealType];
-                sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
+            const uint64_t now = chargeNowMs();
+            const int usbOn = ((bm.valid >> BmUsbOnline) & 1u) ? bm.value[BmUsbOnline] : -1;
+            const int pdVer = ((bm.valid >> BmPdVerified) & 1u) ? bm.value[BmPdVerified] : -1;
+            const int realType = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+            const int adapType = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : 0;
+            const bool isPd = (realType >= 6 && realType <= 8) || (adapType >= 6 && adapType <= 8);
+            /* If a previously verified MiPPS charger replugged or reset (PdVerified dropped to 0 while online on PD/PPS),
+             * re-run MiPPS auth cleanly (rate-limited to once per 10s). */
+            if (usbOn > 0 && isPd && pdVer == 0 && auth.state == ChargeDone && auth.adapter_verified &&
+                (lastReauthMs == 0 || now - lastReauthMs >= 10000)) {
+                lastReauthMs = now;
+                sheng_charge_auth_reconnect(&auth, now);
+                authTimer->cancelTimeout();
+                sheng_charge_auth_observe(&auth, 1, 6, now);
+            } else if (!observeCable() && usbOn >= 0) {
+                int type = adapType;
+                if (!type && ((bm.valid >> BmUsbType) & 1u)) type = bm.value[BmUsbType];
+                if (type < 6 && realType >= 6 && realType <= 8) type = realType;
+                sheng_charge_auth_observe(&auth, usbOn, type, now);
             }
         }
         pump();
@@ -362,10 +412,20 @@ class ShengBattery : public IOPMPowerSource {
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
-                self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
-                if (self->usbDisconnected) {
-                    sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
-                    self->authTimer->cancelTimeout();
+                if (self->bm.value[BmUsbOnline] != 0) {
+                    const bool wasOff = self->usbDisconnected;
+                    self->usbDisconnected = false;
+                    self->sawUsbOffline = false;
+                    if (wasOff) self->observeCable();
+                } else {
+                    /* Tear down auth on real unplug (UCSI disconnect, VBUS collapsed < 0.5V, or two consecutive offline reads). */
+                    const bool vbusCollapsed = ((self->bm.valid >> BmUsbVoltage) & 1u) && self->bm.value[BmUsbVoltage] < 500000;
+                    if (self->ucsiExplicitlyDisconnected() || vbusCollapsed || self->sawUsbOffline) {
+                        self->usbDisconnected = true;
+                        sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
+                        self->authTimer->cancelTimeout();
+                    }
+                    self->sawUsbOffline = true;
                 }
             }
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();

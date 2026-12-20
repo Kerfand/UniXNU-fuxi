@@ -699,3 +699,24 @@ void fuxi_profile571(uint32_t *out, struct Workers572 *workers, unsigned index) 
         proc_rele(p);
     }
 }
+
+#include <kern/recount.h>
+static int idle599_row(proc_t p, void *unused)
+{
+    (void)unused;
+    task_t t = proc_task(p);
+    if (t && proc_pid(p)>0) {
+        int idx626 = watched_index(proc_best_name(p));
+        if ((unsigned)idx626 < 2)
+            __atomic_store_n(&profile_pid571[idx626],proc_pid(p),__ATOMIC_RELAXED);
+        struct recount_times_mach tm = recount_task_times(t);
+        printf("[idle-proc] %d %llu %llu %.32s\n", proc_pid(p),
+            (unsigned long long)mach_to_ms(tm.rtm_user + tm.rtm_system),
+            (unsigned long long)(get_task_phys_footprint(t)>>10), proc_best_name(p));
+    }
+    return PROC_RETURNED;
+}
+void idle599_tasks(void);
+void idle599_tasks(void) {
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, idle599_row, NULL, NULL, NULL);
+}

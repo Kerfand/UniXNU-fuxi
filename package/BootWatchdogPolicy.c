@@ -28,7 +28,8 @@ static const char lite_jobs[] =
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
  "com.apple.coresymbolicationd,com.apple.aonsensed,"
- "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,com.apple.lskdd,"
+ "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,com.apple.backupd,com.apple.lskdd,"
+ "com.apple.momentsd,com.apple.adprivacyd,com.apple.fitnesscoachingd,com.apple.metrickitd,com.apple.symptomsd-diag,com.apple.ASPCarryLog,"
  /* fuxi r404: org.unixnu.fuxi.logdump runs: it is the sensor service now; its os_log relay needs etc/logdump/relay in the add-on */
  "com.apple.airplayd";   /* fuxi r316: SIGSEGV respawn loop (~13 per boot), no AirPlay hardware path */
 

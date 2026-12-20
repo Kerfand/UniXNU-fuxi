@@ -170,6 +170,18 @@ void rows(const Session &s) {
 }
 void mark(const Session &s, unsigned step) {native_touch_step = step; rows(s);}
 
+extern "C" void fuxi_cpufreq_touch_wake(void) __attribute__((weak_import));
+extern "C" void fuxi_gpu_touch_wake(void) __attribute__((weak_import));
+static inline void fuxiTouchWakeGovernors(void) {
+    static uint64_t lastWakeAbs = 0, minGapAbs = 0;
+    if (!minGapAbs) nanoseconds_to_absolutetime(30000000ull, &minGapAbs);
+    const uint64_t nowAbs = mach_absolute_time();
+    if (nowAbs - lastWakeAbs >= minGapAbs) {
+        lastWakeAbs = nowAbs;
+        if (&fuxi_cpufreq_touch_wake) fuxi_cpufreq_touch_wake();
+        if (&fuxi_gpu_touch_wake) fuxi_gpu_touch_wake();
+    }
+}
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 
@@ -188,6 +200,7 @@ void publish(const Session &s, unsigned count, const fts_point *p) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    if (count > 0) fuxiTouchWakeGovernors();
 }
 
 // fuxi: USB gestures (TAP/SWP control verbs, BootUsbDebugGlue.c mailbox). One synthetic finger (id 10)
@@ -208,6 +221,7 @@ static void injectContact(bool down, int px, int py) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    if (down) fuxiTouchWakeGovernors();
 }
 extern "C" void fuxi_sensors_hid_orientation_test(int state);
 extern "C" void fuxi_orientation_probe(void);
@@ -224,14 +238,17 @@ extern volatile uint32_t native_legacy_cadence_n[2];
 // still request the top level for sustained load or a display wait.
 volatile uint32_t fuxi_touch_hold_ms=250;
 void fuxi_bench_dark(bool);
+void fuxi_idle_power_click(void);
 }
 #include "FuxiWorker572.h"
-extern "C" volatile uint32_t fuxi_sync572[4];
+extern "C" volatile uint32_t fuxi_sync572[4], fuxi_idle626, native_legacy_frame_info[8];
+extern "C" volatile uint32_t fuxi_req630[256][7], fuxi_req_enabled630;
+extern "C" volatile uint32_t fuxi_trace626[256][5], fuxi_seq626;
 static void gestureThread(void *, wait_result_t) {
     struct Sample { uint32_t us, swaps, data[8]; };
     static Sample rows[128];
     Workers572 *workers=nullptr;
-    unsigned syncBase[5]={};
+    unsigned syncBase[5]={}, traceBase=0;
     unsigned used=0;
     bool profiling=false, enabled=false;
     uint32_t start571=0;
@@ -257,8 +274,17 @@ static void gestureThread(void *, wait_result_t) {
         seen = now;
         const int x0 = fuxi_usb_gesture_args[0], y0 = fuxi_usb_gesture_args[1], x1 = fuxi_usb_gesture_args[2],
                   y1 = fuxi_usb_gesture_args[3];
+        if(x0==0x7ff9 && y0==600 && !x1 && !y1) {
+            fuxi_idle_power_click();
+            continue;
+        }
+        if(x0==0x7ff8) {
+            __atomic_store_n(&fuxi_idle626,y0==1?1u:0u,__ATOMIC_RELEASE);
+            continue;
+        }
         if(x0==0x7ffa) {
             enabled=y0==1; profiling=false; used=0;
+            __atomic_store_n(&fuxi_req_enabled630,enabled?1u:0u,__ATOMIC_RELEASE);
             if(enabled && !workers) workers=static_cast<Workers572 *>(IOMalloc(sizeof(Workers572)));
             if(!enabled && workers) { IOFree(workers,sizeof(Workers572));workers=nullptr; }
             continue;
@@ -294,6 +320,17 @@ static void gestureThread(void *, wait_result_t) {
                     last=us; ++frames;
                 }
                 cadence[frames]=0;
+                if(enabled) {
+                    unsigned end626=__atomic_load_n(&fuxi_seq626,__ATOMIC_ACQUIRE);
+                    printf("[path626] clients=%u mask=%x err=%x count=%u\n",native_legacy_frame_info[0],native_legacy_frame_info[1],native_legacy_frame_info[4],end626-traceBase);
+                    for(unsigned i=traceBase;i!=end626 && end626-i<=256;++i) {
+                        auto q=fuxi_req630[i&255];
+                        printf("[req630] %u %u %d %u %d %u %d\n",q[0],q[1],int(q[2]),q[3],int(q[4]),q[5],int(q[6]));
+                        auto r=fuxi_trace626[i&255];
+                        if(r[0]-start<1000000u)
+                            printf("[swap626] %u %u %u %u %u\n",r[0]-start,r[1],r[2],r[3],r[4]);
+                    }
+                }
                 profiling=false;
                 if(workers && used) {
                     unsigned v[4];
@@ -366,6 +403,7 @@ static void gestureThread(void *, wait_result_t) {
             if(workers) bzero(workers,sizeof(*workers));
             for(unsigned i=0;i<4;i++) syncBase[i]=__atomic_load_n(&fuxi_sync572[i],__ATOMIC_RELAXED);
         }
+        traceBase=__atomic_load_n(&fuxi_seq626,__ATOMIC_ACQUIRE);
         used=0; start571=start; profiling=enabled;
         injectContact(true, x0, y0);
         uint64_t next = mach_absolute_time(), period = 0;
@@ -609,22 +647,26 @@ static bool drain(Session &s) {
         s.drained += count;
         native_touch_valid = native_touch_valid + 1;
         native_touch_loop_step = 3;
-        const uint32_t prevContacts = native_touch_contacts;
-        if (fts_touch_apply_events(&s.core, s.events, count)) {
-            fts_point pts[FTS_SLOTS];
-            const unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
-            native_touch_contacts = n;
-            if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
-            native_touch_frames = native_touch_frames + 1;
-            publish(s, n, pts);
-            if ((n != prevContacts) && (s.loggedEvents < 16 || (n >= 2 && s.loggedEvents < 32))) {
-                ++s.loggedEvents;
-                printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
-                       n, n ? (pts[0].id + 1) : 0, native_touch_last_x, native_touch_last_y,
-                       ftb_to_pixel_x(native_touch_last_x), ftb_to_pixel_y(native_touch_last_y),
-                       native_touch_hid_reports, native_touch_irq_stats[1],
-                       native_touch_hid_multi[0], native_touch_hid_multi[1], native_touch_hid_multi[2],
-                       native_touch_edge_install[0], native_touch_edge_stats[1], native_touch_edge_stats[2]);
+        for (unsigned i = 0; i < count; ++i) {
+            const uint8_t *ev = s.events + (size_t)i * FTS_EVENT_SIZE;
+            if (ev[0] == FTS_EVT_NOEVENT) break;
+            const uint32_t prevContacts = native_touch_contacts;
+            if (fts_touch_apply(&s.core, ev)) {
+                fts_point pts[FTS_SLOTS];
+                const unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
+                native_touch_contacts = n;
+                if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
+                native_touch_frames = native_touch_frames + 1;
+                publish(s, n, pts);
+                if ((n != prevContacts) && (s.loggedEvents < 16 || (n >= 2 && s.loggedEvents < 32))) {
+                    ++s.loggedEvents;
+                    printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
+                           n, n ? (pts[0].id + 1) : 0, native_touch_last_x, native_touch_last_y,
+                           ftb_to_pixel_x(native_touch_last_x), ftb_to_pixel_y(native_touch_last_y),
+                           native_touch_hid_reports, native_touch_irq_stats[1],
+                           native_touch_hid_multi[0], native_touch_hid_multi[1], native_touch_hid_multi[2],
+                           native_touch_edge_install[0], native_touch_edge_stats[1], native_touch_edge_stats[2]);
+                }
             }
         }
         if (s.core.reset_needed) {
@@ -697,7 +739,7 @@ static void touchThread(void *, wait_result_t) {
                 // FTM5 is delta-driven and stops asserting IRQ when a finger pauses mid-gesture;
                 // emit 60 Hz (16 ms) keepalive reports while contacts are held so SpringBoard's
                 // swipe-up-and-pause App Switcher recognizer sees velocity drop to zero promptly.
-                const uint32_t waitMs = native_touch_contacts ? 16u : 100u;
+                const uint32_t waitMs = native_touch_contacts ? 8u : 100u;
                 assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
                 bool timedOut = false;
                 if (gTouchIrqEvents != seen || lineLow(*s)) clear_wait(current_thread(), THREAD_AWAKENED);
@@ -720,6 +762,18 @@ static void touchThread(void *, wait_result_t) {
         }
     } while (0);
     report(*s);
+}
+
+extern "C" void fuxi_touch_sleep_quiesce(void) {
+    if (native_touch_contacts != 0 || native_touch_count != 0) {
+        native_touch_contacts = 0;
+        native_touch_seq = native_touch_seq + 1;
+        __asm__ volatile("dmb ish" ::: "memory");
+        native_touch_count = 0;
+        __asm__ volatile("dmb ish" ::: "memory");
+        native_touch_seq = native_touch_seq + 1;
+        if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    }
 }
 
 extern "C" void native_touch_probe(void) {

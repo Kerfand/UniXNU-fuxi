@@ -111,6 +111,7 @@ static double now(void)
 }
 
 extern void fxSensorsStart(void);   // fuxi-sensord.m
+extern void fxShaderCacheBootCheckStart(void);   // FuxiShaderCacheCheck.m
 
 int main(void)
 {
@@ -121,6 +122,16 @@ int main(void)
         if (console >= 0) {dup2(console, 1); dup2(console, 2); if (console > 2) close(console);}
         setvbuf(stdout, NULL, _IOLBF, 0);
         fxSensorsStart();
+        fxShaderCacheBootCheckStart();
+#if defined(FUXI_SENSORS_ONLY) && FUXI_SENSORS_ONLY
+        // A previously staged relay file can outlive its diagnostic image — remove it cleanly.
+        unlink("/private/var/ngpu/etc/logdump/relay");
+        unlink("/private/var/ngpu/etc/logdump/processes.txt");
+        unlink("/private/var/ngpu/etc/logdump/als_sweep");
+        printf("[fuxi-sensord] sensor-only build, relay marker=%d\n",
+               access("/private/var/ngpu/etc/logdump/relay", F_OK)==0);
+        dispatch_main();
+#endif
         // r404: this job also feeds the compass and the light sensor, so it always runs; the log relay (it keeps diagnosticd and logd
         // busy) only starts when the add-on carries etc/logdump/relay.
         if (access("/private/var/ngpu/etc/logdump/relay", F_OK) != 0) dispatch_main();
