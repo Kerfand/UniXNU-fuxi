@@ -1,0 +1,14 @@
+--- /Users/kerfand/UniXNU-Fuxi-iOS27/backup/power644/ArmCpu.cpp	2026-12-19 20:44:09
++++ ArmCpu.cpp	2026-12-19 20:45:07
+@@ -761,9 +761,8 @@
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
+     armcpu_boot_mpidr = static_cast<uint32_t> (bootMpidr);
+     if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
+-    // Platform sleep: the hook goes in only with the switch on and a PSCI conduit to turn cores off; otherwise ml_arm_sleep keeps its
+-    // own path and the system keeps its sleep-disabled default.
+-    unsigned sleep = 0;
++    // Platform sleep: enabled by default on fuxi (overridable via platform-sleep=0); the hook goes in only with a PSCI conduit to turn cores off.
++    unsigned sleep = 1;
+     PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
+     unsigned wakeAfter = 0;
+     PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
