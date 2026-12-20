@@ -40,7 +40,7 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 | Sound | ✅ | Playback and volume |
 | Storage | ✅ | User data survives a restart and 128G |
 | Battery | ✅ | Level and charging state |
-| Charging | ✅ | Fast charging: PD/PPS/MiPPS |
+| Charging | ✅ | Fast charging: PD/PPS, MiPPS |
 | Brightness | ✅ | Brightness control works. |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
 | Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
@@ -59,7 +59,7 @@ For serial diagnostics, keep `qcom-usb-debug=1` in [board.toml](board.toml). For
 
 ✅ works · ⚠️ works in part · ❌ does not work
 
-Other known issues: no randomized Wi-Fi MAC, so Settings shows a privacy warning; the Files app crashes.
+Other known issues: Lag and frame drops; front-facing camera image is mirrored; rear-facing camera lacks full focal range coverage; autofocus/manual focus fails to work; low frame rate during video recording..
 
 ### Camera status
 
