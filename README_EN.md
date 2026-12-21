@@ -24,7 +24,7 @@
 | Brightness | ✅ | Brightness control works. |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
 | Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
-| Memory | ✅ | 9.90 GiB usable high DRAM (12 GB hardware, rock-solid; UEFI exposes 10 GiB high + low DRAM free runs). |
+| Memory | ✅ | Operating correctly; 12 GB of physical RAM with 9.90 GiB available and stable (high-memory DRAM; UEFI has enabled 10 GiB of high-memory plus available low-memory segments). |
 | Microphone | ✅ | Voice Memos records audio. |
 | Flashlight | ✅ | Works; turns on normally from the Lock Screen. |
 | Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
