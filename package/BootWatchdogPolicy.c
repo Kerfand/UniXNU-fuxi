@@ -26,7 +26,7 @@ static const char lite_jobs[] =
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd," /* fuxi r675: keep com.apple.siriactionsd enabled for com.apple.siri.VoiceShortcuts.xpc (iOS 27 Control Center WidgetKit controls) */
  "com.apple.coresymbolicationd,com.apple.aonsensed,"
  "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,com.apple.backupd,com.apple.lskdd,"
  "com.apple.momentsd,com.apple.adprivacyd,com.apple.fitnesscoachingd,com.apple.metrickitd,com.apple.symptomsd-diag,com.apple.ASPCarryLog,"
