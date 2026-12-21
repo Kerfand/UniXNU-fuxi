@@ -18,7 +18,7 @@
 | Touch | ✅ | Tap, drag, multi-touch |
 | Buttons | ✅ | Power, volume up, volume down |
 | Sound | ✅ | Playback and volume |
-| Storage | ✅ | User data survives a restart and 128G |
+| Storage | ✅ | User data survives a restart (128G); UFS 4.0 (HS-G5 2-Lane) zero-copy DMA + 8-way pipeline, benchmarked at `3500.6 MB/s` seq read, `2488.9 MB/s` seq write, `209.1 MB/s (53.5K IOPS)` 4K random write. |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS, MiPPS |
 | Brightness | ✅ | Brightness control works. |
@@ -34,6 +34,7 @@
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
 | GPU | ✅ | Merged upstream NativeMetal `24d1597` (with RenderBox widget fix & glass SYSMEM opt), up to 120 Hz, and automatic boot shader-cache integrity check. |
+| Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Weather app | ⚠️ | Can freeze or crash since switching to NativeMetal. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
