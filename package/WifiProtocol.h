@@ -46,17 +46,20 @@ enum WifiAppleLocale {
   WIFI_LOCALE_ROW     = 6u,
 };
 
-// 26 supported channels: 2.4 GHz ch 1-13 (13) + 5 GHz UNII-1 ch 36-48 (4) +
-// UNII-2 ch 52-64 (4) + UNII-3 ch 149-165 (5). Total 26 <= SHENG_WIFI_SCAN_FREQUENCIES (32),
-// so full-list scans stay bounded and never spill into slow every-band scans.
-#define FUXI_WIFI_SUPPORTED_CHANNEL_COUNT 26u
+// 32 supported channels: 2.4 GHz ch 1-13 (13) + 5 GHz UNII-1 ch 36-48 (4) +
+// UNII-2 ch 52-64 (4) + UNII-2e ch 100-116,140 (6) + UNII-3 ch 149-165 (5).
+// Total 32 == SHENG_WIFI_SCAN_FREQUENCIES, so full-list scans cover all common
+// 2.4/5 GHz routers while staying bounded and fast (~1.5-2 s on WCN7850).
+#define FUXI_WIFI_SUPPORTED_CHANNEL_COUNT 32u
 
 static inline const uint16_t *wifi_proto_supported_mhz(size_t *count) {
   static const uint16_t kChannels[FUXI_WIFI_SUPPORTED_CHANNEL_COUNT] = {
       // 2.4 GHz channels 1..13 (includes CN/EU channels 12 & 13)
       2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-      // 5 GHz UNII-1 (36, 40, 44, 48) + UNII-2 (52, 56, 60, 64) + UNII-3 (149, 153, 157, 161, 165)
-      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5745, 5765, 5785, 5805, 5825,
+      // 5 GHz UNII-1 (36-48) + UNII-2 (52-64) + UNII-2e (100-116, 140) + UNII-3 (149-165)
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5700,
+      5745, 5765, 5785, 5805, 5825,
   };
   if (count) *count = FUXI_WIFI_SUPPORTED_CHANNEL_COUNT;
   return kChannels;

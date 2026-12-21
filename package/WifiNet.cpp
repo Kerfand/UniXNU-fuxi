@@ -633,6 +633,9 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   mbuf_pkthdr_setlen(m, length);
 #else
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  // Tap inbound Ethernet frames to /dev/bpf BEFORE stripping the 14-byte header so IPConfiguration's
+  // ARP monitor receives router ARP replies immediately instead of stalling 60 s waiting for timeout.
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
 #endif
   mbuf_setnextpkt(m, nullptr);
@@ -685,6 +688,7 @@ errno_t if_output(ifnet_t, mbuf_t m) {
   if (length >= 14 && length <= 2000) {
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
+    bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
     else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
   }
@@ -933,8 +937,10 @@ int exec_cmd(WifiCmd &c) {
     {
       static unsigned said;
       if (said++ < 200)
-        log(6, "wifi-net: scan request: op %d type %u, ssid %u, ch %u, %d fresh/%d held",
-            c.scan_op, c.scan_type, c.ssid_len, c.mhz_count, freshHeld, totalHeld);
+        log(6, "wifi-net: scan request: op %d type %u, ssid %u, ch %u (%u..%u), %d fresh/%d held",
+            c.scan_op, c.scan_type, c.ssid_len, c.mhz_count,
+            c.mhz_count ? c.mhz[0] : 0u, c.mhz_count ? c.mhz[c.mhz_count - 1] : 0u,
+            freshHeld, totalHeld);
     }
     WifiActions act{};
     bool goOnAir = false, merged = false;
@@ -967,12 +973,31 @@ int exec_cmd(WifiCmd &c) {
     }
     if (cooldownMs) IOSleep(cooldownMs);
     const uint64_t airNow = cooldownMs ? continuous_ms() : now;
+    // Never pass (nullptr, 0) to WCN7850: an unbounded every-band scan traverses all DFS + 6 GHz
+    // regulatory channels and takes 8.7-15.8 s (exceeding Settings/CoreWiFi's 12 s scan timeout).
+    // Fall back to our bounded 2.4 + 5 GHz channel table (<= 32 channels, ~1.5 s).
+    uint32_t fallbackMhz[SHENG_WIFI_SCAN_FREQUENCIES];
+    const uint32_t *scanMhz = c.mhz_count ? c.mhz : nullptr;
+    uint32_t scanMhzCount = c.mhz_count;
+    if (!scanMhzCount) {
+      size_t supCount = 0;
+      const uint16_t *sup = wifi_proto_supported_mhz(&supCount);
+      if (sup && supCount) {
+        if (supCount > SHENG_WIFI_SCAN_FREQUENCIES) supCount = SHENG_WIFI_SCAN_FREQUENCIES;
+        for (size_t i = 0; i < supCount; ++i) fallbackMhz[i] = sup[i];
+        scanMhz = fallbackMhz;
+        scanMhzCount = static_cast<uint32_t>(supCount);
+      }
+    }
     const int result = nw_wifi_scan_frequencies(
         c.ssid_len && c.ssid_len <= 32 ? c.ssid : nullptr, c.ssid_len <= 32 ? c.ssid_len : 0,
-        c.mhz_count ? c.mhz : nullptr, c.mhz_count);
+        scanMhz, scanMhzCount);
     state_lock();
     const bool wasOnAir = gSm.scan == WIFI_SCAN_ON_AIR;
-    wifi_sm_scan_on_air_result(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count, airNow);
+    // Do not let passive background scans (type 2, e.g. locationd) mark air->every_ms and suppress
+    // subsequent active Settings Wi-Fi scans (type 1).
+    wifi_sm_scan_on_air_result_ex(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count,
+                                  airNow, c.scan_type != 2u);
     state_unlock();
     if (result && !merged && wasOnAir) {
       // round147: the firmware refused the scan (WMI scan start failure, mostly while joined). Without this wifid waited for a

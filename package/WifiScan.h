@@ -114,7 +114,7 @@ static inline uint32_t sheng_wifi_scan_frequencies(const uint8_t *req, size_t si
         uint32_t seen = 0;
         for (uint32_t k = 0; k < n; ++k) seen |= mhz[k] == f;
         if (seen) continue;
-        if (n == SHENG_WIFI_SCAN_FREQUENCIES) return 0;
+        if (n == SHENG_WIFI_SCAN_FREQUENCIES) break;
         mhz[n++] = f;
     }
     return n;

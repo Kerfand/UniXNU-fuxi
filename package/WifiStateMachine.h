@@ -352,7 +352,7 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
     s->results_shown = 24u;
     s->transitions_scan++;
     act->bits |= WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_SCHED_CACHED_TIMER;
-    act->cached_delay_ms = 2000u;
+    act->cached_delay_ms = 350u;
     act->cached_token = s->cached_token;
     return 0;
   }
@@ -375,8 +375,9 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
 }
 
 // Record the synchronous result of nw_wifi_scan_frequencies().
-static inline void wifi_sm_scan_on_air_result(struct WifiControlState *s, int module_err, bool merged,
-                                              const uint32_t *mhz, size_t mhz_count, uint64_t now_ms) {
+static inline void wifi_sm_scan_on_air_result_ex(struct WifiControlState *s, int module_err, bool merged,
+                                                 const uint32_t *mhz, size_t mhz_count, uint64_t now_ms,
+                                                 bool mark_air) {
   if (module_err) {
     if (!merged && s->scan == WIFI_SCAN_ON_AIR) {
       s->scan = WIFI_SCAN_IDLE;
@@ -385,9 +386,14 @@ static inline void wifi_sm_scan_on_air_result(struct WifiControlState *s, int mo
     }
     return;
   }
-  if (!merged) {
+  if (!merged && mark_air) {
     sheng_wifi_air_mark(&s->air, mhz, mhz_count, now_ms);
   }
+}
+
+static inline void wifi_sm_scan_on_air_result(struct WifiControlState *s, int module_err, bool merged,
+                                              const uint32_t *mhz, size_t mhz_count, uint64_t now_ms) {
+  wifi_sm_scan_on_air_result_ex(s, module_err, merged, mhz, mhz_count, now_ms, true);
 }
 
 // Asynchronous cached-scan timer fired with its scheduled token.
