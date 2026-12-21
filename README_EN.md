@@ -36,7 +36,6 @@
 | GPU | ✅ | Merged upstream NativeMetal `24d1597` + PR #83/#92, fixed OpenGL ES (`AppleMetalGLRenderer`) `yInvert` landscape mirroring & `canGenerateMipmapLevels` GPU mipmap crash (Minecraft landscape/touch/3D world verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
 | Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
-| Weather app | ✅ | Working properly (merged upstream NativeMetal PR #83/#92 fix; no longer crashes). |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 
