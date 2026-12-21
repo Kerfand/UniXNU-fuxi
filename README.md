@@ -35,7 +35,6 @@
 | CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
 | GPU | ✅ | 工作正常、已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES（`AppleMetalGLRenderer`）`yInvert` 横屏镜像与 `canGenerateMipmapLevels` GPU Mipmap 闪退（实测《我的世界》横屏/触摸/进图渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
 | GPS | ✅ | 工作正常、定位正常、卫星待测试 | 
-| 天气 App | ✅ | 工作正常（已合入上游 NativeMetal PR #83/#92 修复，实测不再闪退） |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
 | 基带 / SIM | ❌ | 当前分支已移除实验性基带支持，具体见 https://github.com/yigezhong011-ops/ios-fuxi  |
 
