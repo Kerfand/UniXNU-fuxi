@@ -81,6 +81,7 @@ struct WifiActions {
 
 #define FUXI_WIFI_SCAN_COOLDOWN_MS 80u
 #define FUXI_WIFI_SLEEP_IDLE_SCAN_MS 30000u
+#define FUXI_WIFI_PASSIVE_BG_COOLDOWN_MS 8000u
 
 struct WifiControlState {
   enum WifiRadioState radio;
@@ -288,10 +289,11 @@ static inline void wifi_sm_power_finish(struct WifiControlState *s, bool want_on
 
 // Begin a serialized scan request. Returns 0 on success, -1 if radio is off (ENETDOWN),
 // or -2 if a disconnect teardown is in progress (EBUSY).
-static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_only, bool directed_ssid,
-                                     bool raw_sta_joining, bool raw_sta_up, bool has_fresh_bss,
-                                     const uint32_t *mhz, size_t mhz_count, uint64_t now_ms,
-                                     struct WifiActions *act, bool *go_on_air, bool *merged_on_air) {
+static inline int wifi_sm_scan_begin_ex(struct WifiControlState *s, bool cached_only, bool directed_ssid,
+                                        bool passive_background, bool raw_sta_joining, bool raw_sta_up,
+                                        bool has_fresh_bss, const uint32_t *mhz, size_t mhz_count,
+                                        uint64_t now_ms, struct WifiActions *act,
+                                        bool *go_on_air, bool *merged_on_air) {
   wifi_actions_clear(act);
   if (go_on_air) *go_on_air = false;
   if (merged_on_air) *merged_on_air = false;
@@ -340,8 +342,16 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
     }
   }
 
+  // Passive background scans (type 2, e.g. locationd/settlement observer) while disconnected
+  // must not fire back-to-back 10 s on-air scans right behind an active scan and block UserJoin.
+  const bool passive_recent =
+      (passive_background && !directed_ssid && link_kind == ShengWifiLinkNone && has_fresh_bss &&
+       s->last_hw_scan_done_ms && now_ms >= s->last_hw_scan_done_ms &&
+       (now_ms - s->last_hw_scan_done_ms) < FUXI_WIFI_PASSIVE_BG_COOLDOWN_MS);
+
   const uint64_t link_age_ms = (link_kind == ShengWifiLinkUp && now_ms >= s->link_up_ms) ? (now_ms - s->link_up_ms) : 0u;
-  if (sleep_suppress || !sheng_wifi_scan_on_air(&s->air, link_kind, link_age_ms, has_fresh_bss, mhz, mhz_count, now_ms)) {
+  if (sleep_suppress || passive_recent ||
+      !sheng_wifi_scan_on_air(&s->air, link_kind, link_age_ms, has_fresh_bss, mhz, mhz_count, now_ms)) {
     if (sleep_suppress) s->sleep_scans_suppressed++;
     s->scan = WIFI_SCAN_CACHED;
     s->scan_gen++;
@@ -372,6 +382,14 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
   if (go_on_air) *go_on_air = true;
   if (merged_on_air) *merged_on_air = merged;
   return 0;
+}
+
+static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_only, bool directed_ssid,
+                                     bool raw_sta_joining, bool raw_sta_up, bool has_fresh_bss,
+                                     const uint32_t *mhz, size_t mhz_count, uint64_t now_ms,
+                                     struct WifiActions *act, bool *go_on_air, bool *merged_on_air) {
+  return wifi_sm_scan_begin_ex(s, cached_only, directed_ssid, false, raw_sta_joining, raw_sta_up,
+                               has_fresh_bss, mhz, mhz_count, now_ms, act, go_on_air, merged_on_air);
 }
 
 // Record the synchronous result of nw_wifi_scan_frequencies().
@@ -443,6 +461,15 @@ static inline void wifi_sm_abort_scan(struct WifiControlState *s, struct WifiAct
     s->scan_cursor = 0;
     s->transitions_scan++;
     act->bits |= WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_POST_SCAN_DONE;
+  } else if (s->scan == WIFI_SCAN_ON_AIR) {
+    // Release wifid from waiting on an in-flight background scan immediately; any late hardware
+    // scan-done is dropped by wifi_sm_on_hw_scan_done() because scan != WIFI_SCAN_ON_AIR.
+    s->scan = WIFI_SCAN_IDLE;
+    s->scan_gen++;
+    s->scan_started_ms = 0;
+    s->scan_cursor = 0;
+    s->transitions_scan++;
+    act->bits |= WIFI_ACT_POST_SCAN_DONE;
   }
 }
 

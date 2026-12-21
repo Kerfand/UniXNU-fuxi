@@ -204,6 +204,29 @@ static inline void wifi_proto_synthesize_current_network(struct sheng_wifi_scan_
   sheng_wifi_scan_result_stamp(r, kEmptyIe, 0u, 0u, now_ns, request_bytes);
 }
 
+// Standard Apple80211 RSSI bounds reply for APPLE80211_IOC_RSSI_BOUNDS (ioctl 106, 16 bytes).
+// Verified against iOS 27.0.1 (24A446, V57AP) IO80211 (0x286cbbd88) and wifid (0x10007a724):
+//   +0x00 version (1)
+//   +0x04 rssi_min ("RSSI_MIN" -> WiFiDevice+0xf0)
+//   +0x08 rssi_max ("RSSI_MAX" -> WiFiDevice+0xf4)
+//   +0x0c rssi_threshold ("RSSI_THRESHOLD" -> WiFiDevice+0xf8 -> WiFiDeviceManager+0x80).
+// Without ioctl 106, wifid leaves WiFiDeviceManager+0x80 at 0 dBm and rejects every Auto-Join
+// candidate with reason=LowRSSI ("Below minimum RSSI threshold").
+struct WifiAppleRssiBounds {
+  uint32_t version;
+  int32_t  rssi_min;
+  int32_t  rssi_max;
+  int32_t  rssi_threshold;
+};
+
+static inline void wifi_proto_fill_rssi_bounds(struct WifiAppleRssiBounds *out) {
+  if (!out) return;
+  out->version = 1u;
+  out->rssi_min = -100;
+  out->rssi_max = 0;
+  out->rssi_threshold = -80;
+}
+
 // Lightweight BSSID deduplication set for a single kScanResult drain pass (388 bytes).
 #define FUXI_WIFI_SCAN_DEDUP_MAX 64u
 struct WifiScanDedup {
