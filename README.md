@@ -29,13 +29,13 @@
 | 手电筒 | ✅ | 工作正常、锁屏界面正常点亮 |
 | 传感器 | ✅ | 工作正常、自动旋转、指南针可用、自动亮度 |
 | 视频硬解 | ✅ | 工作正常、播放视频 |
-| Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳、消息推送 |
+| Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳与重签（`fuxi-ldid` 支持 `-I` 标识与 FAT/Universal 框架）、消息推送 |
 | Wi-Fi | ✅ | 正常上网、连接5G Wifi、下载972.80Mbps、上传60.25Mbps |
 | USB | ✅ | 工作正常、串口:日志、重启、截图、触摸 AppleUSB:连接爱思助手 |
 | CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
-| GPU | ✅ | 工作正常、已合入上游 NativeMetal `24d1597`（含小组件 RenderBox 修复与玻璃 SYSMEM 优化）、最高 120 Hz、开机自动校验着色器缓存 |
+| GPU | ✅ | 工作正常、已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES（`AppleMetalGLRenderer`）`yInvert` 横屏镜像与 `canGenerateMipmapLevels` GPU Mipmap 闪退（实测《我的世界》横屏/触摸/进图渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
 | GPS | ✅ | 工作正常、定位正常、卫星待测试 | 
-| 天气 App | ⚠️ | 换用 NativeMetal 后会卡死或闪退 |
+| 天气 App | ✅ | 工作正常（已合入上游 NativeMetal PR #83/#92 修复，实测不再闪退） |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
 | 基带 / SIM | ❌ | 当前分支已移除实验性基带支持，具体见 https://github.com/yigezhong011-ops/ios-fuxi  |
 

@@ -29,14 +29,14 @@
 | Flashlight | ✅ | Works; turns on normally from the Lock Screen. |
 | Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
 | Hardware video decoding | ✅ | Hardware-accelerated video playback works. |
-| Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking and push notifications work. |
+| Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking/re-signing (`fuxi-ldid` supports `-I` identifier & FAT/Universal frameworks) and push notifications work. |
 | Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi: 972.80 Mbps download, 60.25 Mbps upload. |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
-| GPU | ✅ | Merged upstream NativeMetal `24d1597` (with RenderBox widget fix & glass SYSMEM opt), up to 120 Hz, and automatic boot shader-cache integrity check. |
+| GPU | ✅ | Merged upstream NativeMetal `24d1597` + PR #83/#92, fixed OpenGL ES (`AppleMetalGLRenderer`) `yInvert` landscape mirroring & `canGenerateMipmapLevels` GPU mipmap crash (Minecraft landscape/touch/3D world verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
 | Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
-| Weather app | ⚠️ | Can freeze or crash since switching to NativeMetal. |
+| Weather app | ✅ | Working properly (merged upstream NativeMetal PR #83/#92 fix; no longer crashes). |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 

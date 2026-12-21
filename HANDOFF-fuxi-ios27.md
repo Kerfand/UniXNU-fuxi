@@ -1123,3 +1123,17 @@ fastboot devices
   - **随机 4K 写 (8T)**：`5.2 MB/s (1,332 IOPS)` → **`209.1 MB/s (53,536 IOPS)`**（提升 **40.2×**）；
   - **底层 `NativeRamBlock` + `ShengUfs` 统计**：`ramblk` 累计读 `1,201 MiB / 5,936 ms`（70,603 次，平均 84 µs/次，含大量 4K 随机读）、累计写 `1,566 MiB / 1,673 ms`（59,568 次，单线程等效 936 MB/s），`gate` 锁等待仅 42 ms（0.3 µs/次），`poison=0/0/0`、`busy=0`。
   - 干净正式镜像 `images/boot-ios27-round680.img` 实机启动验收通过，零 panic、零临时探针输出，设备已安全退回 `fastboot`。
+
+## Round 688–690 天气闪退、App Store 应用重签与 OpenGL ES 游戏横屏/进图修复（当前最新干净镜像）
+
+**当前最新干净镜像：`images/boot-ios27-round690.img`（SHA-256 `b33edddf5f83144bec279f6589d2414a2b0d9c4c4e66a2e3613adef81418ac99`，舞台目录 `work/nm662/stage`，204,484,608 字节），无任何诊断探针、`FXLOG=0`、`backupd=0`、`unixnu.toml` 保持 2694 字节未改、TrustCache 保持 7 模块 `ver=2`（`mod 6` = 191 条），保留 Round 572–680 全部优化与修复（9.90 GiB 高位内存、UFS 4.0 零拷贝 DMA、控制中心修复、67W MiPPS 快充、Wi-Fi/BT/GPS/传感器、Apple ID/App Store）。实验性基带改动（round681–687）已按需求彻底回退至 `round680` 干净内核基线。**
+
+1. **天气 App 闪退修复（Round 688，真机手动实测通过）**：
+   - 将上游 `UniXNU/NativeMetal` **PR #83**（Tier-2 bindless heap 预绑定、`MTLResourceID{0}` 回退、`load_global` preamble hoist 防护、sub-16x16 LRZ 防护、coherent/volatile atomics 与 8-bit global atomic 传播、argbuf CPU sync，着色器缓存标签 `air-to-nir-v122-fx688-tpcap`）与 **PR #92**（丢弃写入 nil color attachment）合入 `work/nm-up662`（`Kerfand/NativeMetal` `fuxi-ios27` 分支）。
+2. **App Store 安装应用启动闪退修复（Round 689，真机实测通过）**：
+   - 根因：旧版 `wifi-bin/ldid` 不支持 `redwood_fpdec` 传入的 `-I<ident>` 参数且仅支持 thin Mach-O，导致含 FAT/Universal 框架（如 `AIFaceSuite.framework`）的 App Store 应用重签失败（`resign_failed`），加载时触发 `mremap_encrypted() => -1` 崩溃。
+   - 修复：新增零依赖 [UniXNU-fuxi/package/fuxi-ldid.c](package/fuxi-ldid.c)，完整支持 `-e`、`-I<ident>`、`-S[<ent.plist>]`、保留 DER slot 7（`0xfade7172`）及 thin/FAT 通用二进制，编译注入 `gpuaddon` `wifi-bin/ldid` + `TrustCache mod 6`。
+3. **OpenGL ES（`AppleMetalGLRenderer`）游戏进地图闪退与横屏镜像/触摸错位修复（Round 690，真机实测通过）**：
+   - **进地图闪退**：`AppleMetalGLRenderer` 的 `GLDTextureRec::canGenerateMipmapsWithCPU()` 将 `-[MTLTexture canGenerateMipmapLevels] == YES` 视为支持苹果私有 CPU Mipmap SPI `generateMipmapLevel:slice:`，导致《我的世界》进图调用 `glGenerateMipmap` 时走 CPU 路径触发 `doesNotRecognizeSelector:` 崩溃。将 `-[NMV2Texture canGenerateMipmapLevels]` 改为返回 `NO`，使其走 GPU `BlitCommandEncoder generateMipmapsForTexture:` 路径。
+   - **横屏左右镜像与触摸错位**：`AppleMetalGLRenderer` 在 iOS 上同时设置 `MTLRenderPassAttachmentDescriptor.yInvert = YES` 与负高视口（`oy=1125, h=-1125`），而 `NativeAdrenoMetalV2` 此前完全忽略了 `yInvert`，导致画面沿 Y 轴倒置（配合横屏朝向呈现纯左右镜像、视觉按钮与正常触摸坐标对称相反）。在 `NativeAdrenoMetalV2.mm` 中补齐 `yInvert` 完整支持（视口 `origin_y = H - origin_y, height = -height`、裁剪框 `sy = H - (sy + sh)`、正反面绕序 `frontFacingCw ^ 1` 同步翻转）。
+   - 真机实测《我的世界》横屏画面、触摸对准及进入 3D 地图渲染全部恢复正常。
