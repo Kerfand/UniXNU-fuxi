@@ -7,7 +7,7 @@
 | 相关仓库 | 内容 |
 | --- | --- |
 | [Kerfand/UniXNU](https://github.com/Kerfand/UniXNU) | 构建工具和共享组件，本地改动见 [upstream-patches/](upstream-patches/) |
-| [Mrioosts/uefi-fuxi](https://github.com/Mrioosts/uefi-fuxi) | UEFI 固件 |
+| [Kerfand/uefi-fuxi](https://github.com/Kerfand/uefi-fuxi) | UEFI 固件（含 10 GiB 高位 + 低位内存映射扩展） |
 | [Kerfand/NativeMetal（`fuxi-ios27` 分支）](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | GPU 驱动的 iOS 27 移植 |
 | [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | SM8550 共享支持，版本固定在 [feeds.toml](feeds.toml) |
 
@@ -24,7 +24,7 @@
 | 亮度 | ✅ | 工作正常、亮度控制 |
 | 震动 | ✅ | 工作正常、官方手感 |
 | 蓝牙 | ✅ | 工作正常、扫描、配对小米耳机并正常播放音乐 |
-| 内存 | ✅ | 工作正常、10.51GB |
+| 内存 | ✅ | 12 GB 物理内存稳定可用 9.90 GiB（高位 DRAM；UEFI 已开放 10 GiB 高位 + 低位空闲段） |
 | 麦克风 | ✅ | 工作正常、备忘录录音 |
 | 手电筒 | ✅ | 工作正常、锁屏界面正常点亮 |
 | 传感器 | ✅ | 工作正常、自动旋转、指南针可用、自动亮度 |
@@ -32,8 +32,8 @@
 | Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳、消息推送 |
 | Wi-Fi | ✅ | 正常上网、连接5G Wifi、下载972.80Mbps、上传60.25Mbps |
 | USB | ✅ | 工作正常、串口:日志、重启、截图、触摸 AppleUSB:连接爱思助手 |
-| CPU | ✅ |  |
-| GPU | ✅ | 工作正常、最高频率、支持调频、最高120hz |
+| CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
+| GPU | ✅ | 工作正常、已合入上游 NativeMetal `24d1597`（含小组件 RenderBox 修复与玻璃 SYSMEM 优化）、最高 120 Hz、开机自动校验着色器缓存 |
 | GPS | ✅ | 工作正常、定位正常、卫星待测试 | 
 | 天气 App | ⚠️ | 换用 NativeMetal 后会卡死或闪退 |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
@@ -91,7 +91,7 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 mkdir -p ~/unixnu && cd ~/unixnu
 git clone https://github.com/Kerfand/UniXNU.git
 git clone https://github.com/Kerfand/UniXNU-fuxi.git
-git clone --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git
+git clone --recurse-submodules https://github.com/Kerfand/uefi-fuxi.git
 UniXNU-fuxi/scripts/apply-upstream-patches.sh
 ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 ```

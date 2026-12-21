@@ -7,7 +7,7 @@
 | Related repository | Content |
 | --- | --- |
 | [Kerfand/UniXNU](https://github.com/Kerfand/UniXNU) | Build tool and shared components; local changes are in [upstream-patches/](upstream-patches/) |
-| [Mrioosts/uefi-fuxi](https://github.com/Mrioosts/uefi-fuxi) | UEFI firmware |
+| [Kerfand/uefi-fuxi](https://github.com/Kerfand/uefi-fuxi) | UEFI firmware (with 10 GiB high + low DRAM memory map expansion) |
 | [Kerfand/NativeMetal (branch `fuxi-ios27`)](https://github.com/Kerfand/NativeMetal/tree/fuxi-ios27) | iOS 27 port of the GPU driver |
 | [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common) | Shared SM8550 support, pinned in [feeds.toml](feeds.toml) |
 
@@ -24,7 +24,7 @@
 | Brightness | ✅ | Brightness control works. |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
 | Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
-| Memory | ✅ | Working properly, 10.51 GB |
+| Memory | ✅ | 9.90 GiB usable high DRAM (12 GB hardware, rock-solid; UEFI exposes 10 GiB high + low DRAM free runs). |
 | Microphone | ✅ | Voice Memos records audio. |
 | Flashlight | ✅ | Works; turns on normally from the Lock Screen. |
 | Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
@@ -32,8 +32,8 @@
 | Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking and push notifications work. |
 | Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi: 972.80 Mbps download, 60.25 Mbps upload. |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
-| CPU | ✅ |  |
-| GPU | ✅ | Supports frequency scaling up to the maximum GPU clock and display refresh rates up to 120 Hz. |
+| CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
+| GPU | ✅ | Merged upstream NativeMetal `24d1597` (with RenderBox widget fix & glass SYSMEM opt), up to 120 Hz, and automatic boot shader-cache integrity check. |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Weather app | ⚠️ | Can freeze or crash since switching to NativeMetal. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
@@ -91,7 +91,7 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 mkdir -p ~/unixnu && cd ~/unixnu
 git clone https://github.com/Kerfand/UniXNU.git
 git clone https://github.com/Kerfand/UniXNU-fuxi.git
-git clone --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git
+git clone --recurse-submodules https://github.com/Kerfand/uefi-fuxi.git
 UniXNU-fuxi/scripts/apply-upstream-patches.sh
 ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
 ```

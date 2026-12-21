@@ -1056,3 +1056,24 @@ fastboot devices
   - **总计可用内存：2,756,017 页 = 10,765.7 MiB = 10.51 GiB（11.29 GB）**，较原 8.0 GiB 提升 **+2.51 GiB（+31.4%）**；
   - 零 panic、零 SError 正常进 SpringBoard 桌面，显示/传感器/UFS 全部正常，设备已安全返回 `fastboot`。
 
+
+## Round 662–672 合并上游 `NativeMetal 24d1597` + CPU/GPU 帧率效率调优 + 桌面小组件修复（当前最新干净镜像）
+
+**当前最新干净镜像：`images/boot-ios27-round672.img`（SHA-256 `1be636cdb287158531aa64cdfcc39bf12ccb2cc9b4d7c53b543367bfc26911fd`，舞台目录 `work/nm662/stage`，197,144,576 字节），无任何诊断探针、`FXLOG=0`、`backupd=0`、`unixnu.toml` 保持 2694 字节未改、TrustCache 保持 7 模块 `ver=2`，保留 Round 572–661 全部优化与修复（含 67W MiPPS 快充）。原文件备份在 `backup/nm662/` 与 `backup/nm669/`。**
+
+- **合并上游 `UniXNU/NativeMetal @ 24d1597`（PR #69–#88 全部优化）与 `fuxi` 补丁精简（`UniXNU-fuxi/upstream-patches/NativeMetal.patch`，281 行）**：
+  1. 完整合入上游 `NativeMetal 24d1597`（含 `v425-v469` 轻量化 `NMV2RenderCommandEncoder`、无锁 `prepare_host_import`/`poll_status_tunnel_raw`、`FastMutex`、`NO_CPU_MAP`、`UBWC 4.0 0x1F`、FP16 subnormal/FTZ 修复、Tier-2 bindless、CoreImage HDR >255 字节函数名、WindowServer `RealtimeExecutor` 自动覆盖 `backboardd` 与 PR #87/#88 命令缓冲修复）。
+  2. **修复桌面小组件（天气/日历等）白块与中间透明镂空回归**：二分定位到上游 PR #76（`c546e5d`）在 iOS 上对 `supportsFamily:MTLGPUFamilyApple3` 无条件返回 `YES`，导致 SwiftUI/WidgetKit 渲染引擎 `/RenderBox.framework/` 误入 Apple Silicon 专属 Apple3 瓦片/可编程混合路径；补回 `RenderBox.framework` 调用方返回 `NO` 后，`shot672.png` 截屏验证天气与日历小组件 100% 恢复正常。
+  3. 补回 `fuxi` iOS 27 专属补丁：`air_to_nir.cpp` `metalfe-32023`（Metal 3.2+）constexpr sampler bit-63 常量指针解码（缓存版本标记 `-fx669`）、`emitter.cpp` `fuxi r383/r385` 合成器玻璃/模糊 pass SYSMEM 降级优化、iOS 扁平 `.bundle` `nm_check_publish_marker()` 路径查找与 4 处 iOS SDK 宏适配。
+  4. 注：`Adreno740` 驱动保持稳定基线 `fabdf17`（测试强升 `0bd6c5e` 导致 `kernel.macho` 增大 2.15 MB 并在早启阶段卡死，已回退）。
+- **零额外发热/功耗的 CPU/GPU 帧率效率调优（`UniXNU-fuxi/package/CpuFreqProbe.cpp`）**：
+  - 实机无后台着色器编译干扰下的 A/B 实测表明，将默认 `fuxi_cpu_tune` 从 `121`（`1|8|16|32|64`）调整为 **`73`（`1|8|64`）**：保留轻载 CPU 集群降频至 72% 与 500ms 短触控尾迹（bit 3，不增加 CPU 发热功耗）及 42ms 滑动触控底频（bit 6），同时取消对 GPU hold（恢复 250ms）和 LPDDR 带宽保持（恢复 960ms）的过早截断（清除 bit 4/5），彻底消除控制中心模糊期带宽饥饿掉帧。
+- **修复 `FuxiShaderCacheCheck.m` 每次开机误判重编 bug**：
+  - 原逻辑 `totalTmp == 0` 会把 `backboardd`/`cameracaptured` 正在写入的活跃 `.tmp` 误判为缓存损坏，导致每次开机强行重编 143 秒；已改为仅清理超过 60 秒的陈旧 `.tmp` 文件并按 `totalCorrupt == 0` 判定完整性。热重启实测稳定输出 `[fuxi-shaders] cache complete & verified: sys=3086 cam=2992 (0 corrupt) — skipping compile`。
+- **高内存稳定性修正（9.90 GiB 零卡死，同步至 `UniXNU-fuxi/board.toml`）**：
+  - 排查发现 Round 661 接管全部低位 `outside` 内存（10.51 GiB）后约 +45–50s 会触发低位段冲突致 Gunyah 看门狗咬死；在 `darwinboot-memory-outside-kept` 与 `board.toml`（`owned_memory_outside_reserved = ["0x80000000:0x80000000", "0x880000000:0x4000"]`）排除低位 `0x80000000..0x100000000` 保留高位 **9.90 GiB（2,596,092 页）** 后，Round 664–672 全部 100% 稳定无卡死。
+- **真机实测验收（无后台着色器编译干扰，背光关闭测试，设备已安全退回 `fastboot`）**：
+  - **桌面左右滑动（`desktop`）**：`round672` 实测 **`103.26 fps`**（峰值 **114.98 fps**，worst `82.5 ms`；较 `round636` `100.9 fps / 115.8 ms` 掉帧尖峰下降 29%）。
+  - **打开设置/返回桌面（`settings`）**：`round672` 实测 **`84.51 fps`**（返回桌面 **98.0–100.8 fps**，worst `214.9 ms` 较 `round636` `339.6 ms` 下降 37%）。
+  - **控制中心下拉/收回（`control_center`）**：`round667`（同 `fuxi_cpu_tune=73`）实测 **`83.53 fps`**（5/6 手势 worst 仅 **`24.8 ms`** = 3 vsync，较 `round636` `76.19 fps / 372.6 ms` 提升 +7.34 fps、最坏帧耗时下降 60%）。
+  - **设置内上下滑动（`settings_scroll`）**：`round667` 实测 **`108.89 fps`**（5/6 滑动 **110–113 fps**，worst 低至 **16.8 ms** = 2 vsync）。

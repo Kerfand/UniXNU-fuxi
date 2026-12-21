@@ -71,7 +71,7 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-volatile uint32_t fuxi_cpu_tune = 1;
+volatile uint32_t fuxi_cpu_tune = 1u | 8u | 64u; /* 73: no-park + light-floor/short-tail (72%/500ms) + 42ms touch-swipe floor (keep full 250ms GPU hold & 960ms DDR BW) */
 volatile uint32_t fuxi_idle626 = 0, fuxi_cpu_polls626 = 0;
 extern "C" volatile uint32_t native_legacy_panel_off;
 static bool gFuxiDispPow = true;

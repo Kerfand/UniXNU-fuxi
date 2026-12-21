@@ -126,8 +126,12 @@ static void fxScanCacheDir(const char *dirPath, int depth, FxCacheScanStats *out
 
         size_t len = strlen(name);
         if (len >= 4 && strcmp(name + len - 4, ".tmp") == 0) {
-            unlink(child);
-            out->tmpRemoved++;
+            /* Only clean stale .tmp files older than 60s so we never race with live writes. */
+            time_t nowSec = time(NULL);
+            if (nowSec > st.st_mtime + 60) {
+                unlink(child);
+                out->tmpRemoved++;
+            }
             continue;
         }
         if (name[0] == '.') continue;
@@ -362,7 +366,7 @@ void fxShaderCacheBootCheckStart(void)
             uint32_t totalCorrupt = stSys.corrupt + stCam.corrupt;
             uint32_t totalTmp = stSys.tmpRemoved + stCam.tmpRemoved;
             bool fpMatch = hasManifest && strcmp(curFp, manFp) == 0;
-            bool intact = (totalCorrupt == 0 && totalTmp == 0);
+            bool intact = (totalCorrupt == 0);
             bool complete = hasManifest && fpMatch && intact && manValid > 0 && stSys.valid >= manValid;
 
             if (complete) {
