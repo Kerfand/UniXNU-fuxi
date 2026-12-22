@@ -37,6 +37,10 @@
 | Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
+| Lock Screen Password | ❌ |   |
+| Face Unlock | ❌ |   |
+| Double-tap to Wake | ❌ |   |
+| Lift to Wake | ❌ |   |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 
 ✅ works · ⚠️ works in part · ❌ does not work
