@@ -227,6 +227,32 @@ static inline void wifi_proto_fill_rssi_bounds(struct WifiAppleRssiBounds *out) 
   out->rssi_threshold = -80;
 }
 
+// Standard Apple80211 event monitoring filter payload for ioctl 564 (SIOCSA80211, 33 bytes).
+// Verified against iOS 27.0.1 (24A446, V57AP) IO80211 Apple80211FilterMonitoringEvent (0x286cdd854)
+// and Apple80211Set case 564 (0x286cb2d3c):
+//   +0x00 enable (1 byte, 0 or 1)
+//   +0x01 mask[32] (256-bit event bitmask populated by Apple80211StartMonitoringEvent)
+// Without ioctl 564, wifid's WiFiDeviceScheduleWithRunLoop (0x10007b648) aborts before
+// SCDynamicStoreCreate (0x10007b6b8), so WiFiDevice never receives IPv4/primary notifications
+// and routableTimer forces a disassociation every 60 seconds (reason=Not Primary Interface).
+struct WifiAppleEventFilter {
+  uint8_t enable;
+  uint8_t mask[32];
+};
+
+static inline uint32_t wifi_proto_event_filter_popcount(const struct WifiAppleEventFilter *f) {
+  if (!f) return 0u;
+  uint32_t n = 0u;
+  for (uint32_t i = 0; i < 32u; ++i) {
+    uint8_t b = f->mask[i];
+    while (b) {
+      b &= (uint8_t)(b - 1u);
+      ++n;
+    }
+  }
+  return n;
+}
+
 // Lightweight BSSID deduplication set for a single kScanResult drain pass (388 bytes).
 #define FUXI_WIFI_SCAN_DEDUP_MAX 64u
 struct WifiScanDedup {

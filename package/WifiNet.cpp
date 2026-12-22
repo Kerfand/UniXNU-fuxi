@@ -87,7 +87,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kAbortScan = 382, kEventFilter = 564,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -141,6 +141,9 @@ static_assert(sizeof(WifiAppleRssiBounds) == 16 &&
               __builtin_offsetof(WifiAppleRssiBounds, rssi_min) == 4 &&
               __builtin_offsetof(WifiAppleRssiBounds, rssi_max) == 8 &&
               __builtin_offsetof(WifiAppleRssiBounds, rssi_threshold) == 12, "rssi bounds layout");
+static_assert(sizeof(WifiAppleEventFilter) == 33 &&
+              __builtin_offsetof(WifiAppleEventFilter, enable) == 0 &&
+              __builtin_offsetof(WifiAppleEventFilter, mask) == 1, "event filter layout");
 
 ifnet_t gIf;
 uint8_t gMac[6];
@@ -157,6 +160,7 @@ uint32_t gConnectedApPhyCaps;
 uint64_t gLastBaudrate;
 volatile uint32_t gDisplayAsleep;
 char gLastCountry[3] = { 'X', 'X', 0 };
+WifiAppleEventFilter gEventFilter;
 bool gCmdThreadReady;
 uint32_t gCmdQueued, gCmdPeak, gCmdEnqueued, gCmdCompleted;
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
@@ -1005,21 +1009,12 @@ int exec_cmd(WifiCmd &c) {
                                   airNow, c.scan_type != 2u);
     state_unlock();
     if (result && !merged && wasOnAir) {
-<<<<<<< HEAD
-      // round147: the firmware refused the scan (WMI scan start failure, mostly while joined). Without this wifid waited for a
-      // scan-done until the 22 s watchdog and Settings > Wi-Fi froze; answer from the cache instead.
-      WifiActions failAct{}; failAct.bits |= WIFI_ACT_POST_SCAN_DONE;
-      execute_actions(failAct);
-      static unsigned failShown;
-      if (failShown++ < 64) log(4, "wifi-net: on-air scan failed (%d): scan done posted from the cache (fresh=%d)", result, fresh_bss_count());
-=======
       // If the firmware refuses an on-air scan, release wifid from waiting on kEvScanDone
       // until the 22 s watchdog by answering from cache immediately.
       WifiActions failAct{}; failAct.bits |= WIFI_ACT_POST_SCAN_DONE;
       execute_actions(failAct);
       static unsigned failShown;
       if (failShown++ < 64) log(4, "wifi-net: on-air scan failed (%d): scan done posted from cache (fresh=%d)", result, fresh_bss_count());
->>>>>>> 3aa9b0a (fix(wifi): implement APPLE80211_IOC_RSSI_BOUNDS for Auto-Join and throttle idle passive scans)
     }
     if (result) {
       log(4, "wifi-net: scan rejected by module (%d, radio=%u sta=%u)", result, radio, raw.state);
@@ -1265,6 +1260,20 @@ int apple80211(bool set, apple80211req &rq) {
       WifiCmd cmd{};
       cmd.kind = kCmdAbortScan;
       return submit_cmd(cmd);
+    }
+    case kEventFilter: {
+      if (rq.req_len != sizeof(WifiAppleEventFilter) || !rq.req_data) return EINVAL;
+      WifiAppleEventFilter f{};
+      if (copy_in(rq, &f, sizeof f)) return EFAULT;
+      state_lock();
+      gEventFilter = f;
+      state_unlock();
+      static unsigned filterLogged;
+      if (filterLogged++ < 8) {
+        log(6, "wifi-net: event filter set (enable=%u bits=%u)",
+            static_cast<unsigned>(f.enable), wifi_proto_event_filter_popcount(&f));
+      }
+      return 0;
     }
     default: return EOPNOTSUPP;
     }
