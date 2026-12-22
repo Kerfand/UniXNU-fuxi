@@ -30,12 +30,13 @@
 | Sensors | ✅ | Auto-rotation, compass, and auto-brightness work. |
 | Hardware video decoding | ✅ | Hardware-accelerated video playback works. |
 | Apple ID, App Store and APNs | ✅ | Apple ID sign-in, App Store downloads, app unpacking/re-signing (`fuxi-ldid` supports `-I` identifier & FAT/Universal frameworks) and push notifications work. |
-| Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi: 972.80 Mbps download, 60.25 Mbps upload. |
+| Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi (972.80 Mbps down, 60.25 Mbps up); auto-scans saved networks and joins the strongest AP on boot (`FuxiWifiAutoJoin.m`). |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
-| CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
-| GPU | ✅ | Merged upstream NativeMetal `24d1597` + PR #83/#92, fixed OpenGL ES (`AppleMetalGLRenderer`) `yInvert` landscape mirroring & `canGenerateMipmapLevels` GPU mipmap crash (Minecraft landscape/touch/3D world verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
+| CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, SpringBoard main-thread Prime X3 priority, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
+| GPU | ✅ | SM8550 DPU INTF_1 hardware VSync + `backboardd` GMEM + upstream NativeMetal `24d1597` + PR #83/#92; fixed OpenGL ES `yInvert` landscape mirroring / mipmap crash (Minecraft verified) and Metal `vertexAttributes` reflection (Amap 3D rendering verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
 | Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
+| Rootless Root / JB (`/var/jb`) | ✅ | Full Rootless root environment: Procursus (`dpkg`/`apt`), Sileo (with `giveMeRoot`), ElleKit tweak injection (`libfuxi-tweaks.dylib`), `su`/`sudo`/`setuid`, and OpenSSH. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
 | Lock Screen Password | ❌ |   |
 | Face Unlock | ❌ |   |
@@ -46,6 +47,14 @@
 ✅ works · ⚠️ works in part · ❌ does not work
 
 Other known issues: Lag and frame drops; front-facing camera image is mirrored; rear-facing camera lacks full focal range coverage; autofocus/manual focus fails to work; low frame rate during video recording..
+
+## Changelog
+
+### 2026-12-22
+- **Rootless root support (`/private/var/jb`)**: Added kernel patch `patches/xnu/fuxi-rootless-jb.patch` (exempts `/var/jb` from Sandbox vnode/`mmap` denials, supports `setuid`/`setgid` and `FUXI_P_LCOMPAT`, adds `kern.fuxi_tweak_procs` tweak injection and `notweaks=1` safe mode) and user-space sources (`FuxiJbBoot.m`, `FuxiUicache.m`, `package/jb/{choicy.h,tweak_order.h,inject_tweaks.c,jbsetup.c,giveMeRoot.c}`); verified on-device with Root SSH, `su`/`sudo`, Procursus `dpkg`/`apt`, ElleKit `MSHookFunction`, and Sileo.
+- **Amap 3D rendering fix**: Exported `patches/adreno740/fuxi-nm-v2-vertex-attributes.patch` to parse `VATT`/`VATY` metadata from `MTLB`/`FAT32` in `NativeAdrenoMetalV2`, fixing Amap 3D map rendering anomalies and flickering.
+- **Wi-Fi auto-join on boot**: Added `package/FuxiWifiAutoJoin.m` into `fuxi-logdump` to scan saved Wi-Fi networks on boot and automatically connect to the strongest AP.
+- **Performance & kernel slimming**: Added `patches/xnu/fuxi-perf-strip-dev-overhead.patch` (strips UBSan/dev overhead), updated `fuxi-edge-prime-cpu.patch` and `BootProcessProbe.c` to prioritize `SpringBoard`'s main thread on Prime X3 (CPU 7), and included DPU edge fallback tuning (+23.6% Notification Center pull-down FPS over baseline).
 
 ### Camera status
 

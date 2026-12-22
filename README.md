@@ -30,11 +30,13 @@
 | 传感器 | ✅ | 工作正常、自动旋转、指南针可用、自动亮度 |
 | 视频硬解 | ✅ | 工作正常、播放视频 |
 | Apple id和App store及APNs消息推送 | ✅ | 工作正常、Apple id登录、App store安装应用、应用脱壳与重签（`fuxi-ldid` 支持 `-I` 标识与 FAT/Universal 框架）、消息推送 |
-| Wi-Fi | ✅ | 正常上网、连接5G Wifi、下载972.80Mbps、上传60.25Mbps |
+| Wi-Fi | ✅ | 正常上网、连接 5G Wi-Fi（下载 972.80 Mbps、上传 60.25 Mbps）；支持开机自动扫描已保存网络并连接信号最强热点（`FuxiWifiAutoJoin.m`） |
 | USB | ✅ | 工作正常、串口:日志、重启、截图、触摸 AppleUSB:连接爱思助手 |
-| CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
-| GPU | ✅ | 工作正常、已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES（`AppleMetalGLRenderer`）`yInvert` 横屏镜像与 `canGenerateMipmapLevels` GPU Mipmap 闪退（实测《我的世界》横屏/触摸/进图渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
-| GPS | ✅ | 工作正常、定位正常、卫星待测试 | 
+| CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + SpringBoard 主线程 Prime X3 优先调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
+| GPU | ✅ | 工作正常、SM8550 DPU INTF_1 硬件 VSync + `backboardd` GMEM + 已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES `yInvert` 横屏镜像 / Mipmap 闪退（《我的世界》正常）与 Metal `vertexAttributes` 反射（高德地图 3D 渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
+| 控制中心 | ✅ | 修复 iOS 27 WidgetKit 控制项（计时器、计算器、相机、扫码、录屏、手电筒等） |
+| GPS | ✅ | 工作正常、定位正常、卫星待测试 |
+| Rootless 根权限（`/var/jb`） | ✅ | 完整 Rootless 根权限支持：Procursus（`dpkg`/`apt`）、Sileo 商店（含 `giveMeRoot` 提权）、ElleKit 插件注入（`libfuxi-tweaks.dylib`）、`su`/`sudo`/`setuid` 与 OpenSSH |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
 | 锁屏密码 | ❌ |   |
 | 人脸解锁 | ❌ |   |
@@ -45,6 +47,14 @@
 ✅ 可工作 · ⚠️ 不完全工作 · ❌ 不工作
 
 其他已知问题：卡顿掉帧，相机前摄画面相反、后摄焦段不全、无法自动/手动对焦、录制视频帧率低。
+
+## 更新日志
+
+### 2026-12-22
+- **Rootless 根权限支持（`/private/var/jb`）**：新增内核补丁 `patches/xnu/fuxi-rootless-jb.patch`（豁免 `/var/jb` 沙盒与 `mmap`、支持 `setuid`/`setgid` 与 `FUXI_P_LCOMPAT`、`kern.fuxi_tweak_procs` 动态注入及 `notweaks=1` 安全模式），新增用户态启动/注册/注入/提权源码（`FuxiJbBoot.m`、`FuxiUicache.m`、`package/jb/{choicy.h,tweak_order.h,inject_tweaks.c,jbsetup.c,giveMeRoot.c}`），实机跑通 Root SSH、`su`/`sudo`、Procursus `dpkg`/`apt`、ElleKit `MSHookFunction` 与 Sileo。
+- **高德地图 3D 渲染修复**：导出 `patches/adreno740/fuxi-nm-v2-vertex-attributes.patch`，在 `NativeAdrenoMetalV2` 中解析 `MTLB`/`FAT32` 的 `VATT`/`VATY` 顶点反射信息，解决高德地图 3D 渲染异常与闪烁。
+- **开机自动联网**：新增 `package/FuxiWifiAutoJoin.m` 合入 `fuxi-logdump`，开机自动扫描已保存 Wi-Fi 并按信号强度优先连接。
+- **性能与内核精简**：新增 `patches/xnu/fuxi-perf-strip-dev-overhead.patch`（剥离 UBSan/调试开销），更新 `fuxi-edge-prime-cpu.patch` 与 `BootProcessProbe.c` 为 `SpringBoard` 主线程优先分配 Prime X3（CPU 7），同步 DPU 边沿兜底优化（下拉锁屏帧率较基线提升 +23.6%）。
 
 ### 相机进展
 
