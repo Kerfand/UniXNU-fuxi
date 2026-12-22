@@ -1036,17 +1036,13 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 // arm64e.kernel link resolves PAC auth pointers cleanly (equivalent to absent weak hooks).
 extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {{return -1;}}
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) {{return KERN_NOT_SUPPORTED;}}
-// Optional sheng board hooks have no fuxi provider. Reject hardware-vblank
-// registration so NativeLegacyDisplay retains its existing timer fallback.
-extern "C" int sheng_dpu_vblank_register(void (*)(void *),void *) {{return -1;}}
-extern "C" void sheng_dpu_vblank_arm(bool) {{}}
-extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {{return 0;}}
+// sheng_dpu_vblank_register/arm/last_abs are implemented in LegacyDisplayProbe.cpp (SM8550 INTF_1 hardware VBlank).
 extern "C" void sheng_display_standby_notify(bool) {{}}
 extern "C" void sheng_display_standby_wait_awake(void) {{}}
 extern "C" void sheng_gpu_note_display_wait(void) {{}}
 {adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', extra=['-I', str(ROOT / 'drivers/AppleKeyStoreState')])
 compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-I', str(DEVICE / 'package')])
 compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(DEVICE / 'package')])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[

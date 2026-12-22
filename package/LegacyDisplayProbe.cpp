@@ -88,6 +88,141 @@ static IOMemoryMap *usbScreenshotMapping;
 static IOBufferMemoryDescriptor *usbScreenshotBuffer;
 static struct qcom_usb_framebuffer usbScreenshotFb;
 
+// SM8550 DPU 9.0 hardware VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
+// Exports sheng_dpu_vblank_{register,arm,last_abs} consumed by GopFramebuffer NativeLegacyDisplay (gop-hw-vblank=1).
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+namespace {
+constexpr uint64_t kMdssPhys = 0x0ae00000ULL;
+constexpr uint64_t kMdpPhys  = 0x0ae01000ULL;
+constexpr uint32_t kMdssGicIntId      = 32u + 83u;
+constexpr uint32_t kMdssHwIntrStatus  = 0x010u;
+constexpr uint32_t kMdssIntrMdp       = 1u << 0;
+constexpr uint32_t kMdpIntrEn         = 0x010u;
+constexpr uint32_t kMdpIntrStatus     = 0x014u;
+constexpr uint32_t kMdpIntrClear      = 0x018u;
+constexpr uint32_t kMdpIrqIntf1Vsync  = 1u << 27;
+
+struct FuxiDpuVblankState {
+    IOMemoryMap *mdssMap;
+    IOMemoryMap *mdpMap;
+    uintptr_t mdssVa;
+    uintptr_t mdpVa;
+    bool enabled;
+    volatile uint32_t wanted;
+    volatile uint32_t suspended;
+    volatile uint32_t faulted;
+    volatile uint32_t spurious;
+    volatile uint64_t irqs;
+    volatile uint64_t lastAbs;
+    void (*volatile cb)(void *);
+    void *volatile ctx;
+};
+static FuxiDpuVblankState gDpuVb;
+
+static inline uint32_t vbRd32(uintptr_t base, uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(base + off);
+}
+static inline void vbWr32(uintptr_t base, uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t *>(base + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void vbApplyHw(bool enable) {
+    if (!gDpuVb.enabled || !gDpuVb.mdpVa || __atomic_load_n(&gDpuVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
+    const uint32_t cur = vbRd32(gDpuVb.mdpVa, kMdpIntrEn);
+    if (enable) {
+        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, cur | kMdpIrqIntf1Vsync);
+    } else {
+        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf1Vsync);
+        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+    }
+}
+static void fuxiMdssVblankIrq(void *) {
+    if (!gDpuVb.mdssVa || !gDpuVb.mdpVa ||
+        __atomic_load_n(&gDpuVb.faulted, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDpuVb.suspended, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    const uint32_t mdssSt = vbRd32(gDpuVb.mdssVa, kMdssHwIntrStatus);
+    if ((mdssSt & kMdssIntrMdp) == 0u) {
+        if (__atomic_fetch_add(&gDpuVb.spurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+            __atomic_store_n(&gDpuVb.faulted, 1u, __ATOMIC_RELEASE);
+            vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
+        }
+        return;
+    }
+    const uint32_t mdpSt = vbRd32(gDpuVb.mdpVa, kMdpIntrStatus);
+    if ((mdpSt & kMdpIrqIntf1Vsync) != 0u) {
+        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+        __atomic_store_n(&gDpuVb.lastAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gDpuVb.irqs, 1ull, __ATOMIC_RELAXED);
+        void (*cb)(void *) = __atomic_load_n(&gDpuVb.cb, __ATOMIC_ACQUIRE);
+        void *cbCtx = __atomic_load_n(&gDpuVb.ctx, __ATOMIC_ACQUIRE);
+        if (cb) cb(cbCtx);
+        return;
+    }
+    if (__atomic_fetch_add(&gDpuVb.spurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+        __atomic_store_n(&gDpuVb.faulted, 1u, __ATOMIC_RELEASE);
+        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
+    }
+}
+static void fuxiDpuVblankInit(void) {
+    if (gDpuVb.enabled) return;
+    unsigned vbEn = 1u;
+    PE_parse_boot_argn("dpu-vblank", &vbEn, sizeof(vbEn));
+    if (!vbEn || !&armcpu_spi_attach) return;
+    IODeviceMemory *mdssMem = IODeviceMemory::withRange(kMdssPhys, 0x1000);
+    IODeviceMemory *mdpMem  = IODeviceMemory::withRange(kMdpPhys, 0x1000);
+    if (mdssMem) { gDpuVb.mdssMap = mdssMem->map(kIOMapAnywhere | kIOMapInhibitCache); mdssMem->release(); }
+    if (mdpMem)  { gDpuVb.mdpMap  = mdpMem->map(kIOMapAnywhere | kIOMapInhibitCache);  mdpMem->release(); }
+    if (!gDpuVb.mdssMap || !gDpuVb.mdpMap) {
+        printf("[fuxi-vblank] MMIO map failed\n");
+        return;
+    }
+    gDpuVb.mdssVa = static_cast<uintptr_t>(gDpuVb.mdssMap->getVirtualAddress());
+    gDpuVb.mdpVa  = static_cast<uintptr_t>(gDpuVb.mdpMap->getVirtualAddress());
+    // Ensure INTF_1 VSYNC starts masked before attaching the shared MDSS SPI.
+    vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
+    vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+    uint32_t rb = 0; uint64_t rt = 0;
+    const IOReturn rc = armcpu_spi_attach(kMdssGicIntId, false, fuxiMdssVblankIrq, nullptr, &rb, &rt);
+    if (rc == kIOReturnSuccess) {
+        gDpuVb.enabled = true;
+        printf("[fuxi-vblank] armed GIC SPI 83 (intid=%u rb=0x%x)\n", kMdssGicIntId, rb);
+    } else {
+        printf("[fuxi-vblank] spi_attach intid=%u failed rc=0x%x\n", kMdssGicIntId, (unsigned)rc);
+    }
+}
+} // namespace
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    if (!gDpuVb.enabled) return -1;
+    __atomic_store_n(&gDpuVb.ctx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpuVb.cb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    if (!gDpuVb.enabled) return;
+    const uint32_t want = enable ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gDpuVb.wanted, want, __ATOMIC_ACQ_REL);
+    if (prev == want) return;
+    if (__atomic_load_n(&gDpuVb.suspended, __ATOMIC_ACQUIRE) == 0u) vbApplyHw(enable);
+}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    return __atomic_load_n(&gDpuVb.lastAbs, __ATOMIC_ACQUIRE);
+}
+extern "C" void fuxi_dpu_vblank_display_power(bool on) {
+    if (!gDpuVb.enabled) return;
+    if (!on) {
+        __atomic_store_n(&gDpuVb.suspended, 1u, __ATOMIC_RELEASE);
+        vbApplyHw(false);
+    } else {
+        __atomic_store_n(&gDpuVb.suspended, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gDpuVb.wanted, __ATOMIC_ACQUIRE) != 0u) vbApplyHw(true);
+    }
+}
+
 static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
                                     uint32_t *width, uint32_t *height) {
     const auto *fb = static_cast<const struct qcom_usb_framebuffer *>(cookie);
@@ -804,6 +939,7 @@ void native_legacy_display_late_probe(void) {
                     native_legacy_probe_match = (phase != 4 || dtAttached) && display->probe(nub, &score) == display;
                     if (native_legacy_probe_match) attached = display->attach(nub);
                     if (attached) {
+                        fuxiDpuVblankInit();
                         native_legacy_stage = 5;
                         started = display->start(nub);
                         native_legacy_start_result = started;
