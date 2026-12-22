@@ -735,6 +735,20 @@ try:
     # Use the measured panel period for wake deadlines only. Keep the nominal
     # refresh properties, presentation reports and latch timestamps intact.
     display = adapt_fuxi_legacy_display(legacy_original)
+    # Both the immediate and staged paths call noteSurface. Its only outputs
+    # are diagnostic counters; preparing and walking the first four surfaces
+    # again is redundant with directSlot's pinned IOVA mapping.
+    note_surface = '        noteSurface(surface,memory);'
+    require(display.count(note_surface) == 2, 'fuxi direct surface observation sites')
+    display = display.replace(note_surface, '        if(phase1)noteSurface(surface,memory);')
+    # A prepared descriptor has a stable length. Query it once for the page
+    # walk rather than making a virtual call for each 4 KiB page.
+    walk_start = display.index('        unsigned count=0;bool ok=true;', display.index('    int directSlot('))
+    walk_end = display.index('        const uint32_t iova=ok?', walk_start)
+    walk = display[walk_start:walk_end]
+    require(walk.count('memory->getLength()') == 2, 'fuxi direct page walk bounds')
+    display = (display[:walk_start] + '        const IOByteCount mapLength=memory->getLength();\n'
+               + walk.replace('memory->getLength()', 'mapLength') + display[walk_end:])
     notify628 = "else native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;"
     assert display.count(notify628)==1
     display=display.replace(notify628, """else {
@@ -796,7 +810,21 @@ static inline void noteCadence(unsigned k) {
 #endif
         return vsyncInterval;
     }
-    void armLatchTimer(bool initial) {"""),
+    void armLatchTimer(bool initial) {
+        // INTF_1 wakes the work loop and checks CTL_FLUSH itself. Avoid
+        // polling ahead of a fresh hardware edge; keep a one-poll grace
+        // period for IRQ dispatch. A missed edge or still-pending flush
+        // resumes the normal polling path, including its timeout.
+        if(initial && gopHwVblank && gopVsyncPll && gopLatch2Stage && latchTimer &&
+           latchPollAbs && &sheng_dpu_vblank_last_abs && &sheng_dpu_vblank_arm) {
+            const uint64_t edge=sheng_dpu_vblank_last_abs();
+            const uint64_t now=mach_absolute_time(), period=panelWakePeriod();
+            if(edge && now>=edge && now-edge<period) {
+                latchCoarseWake=false;
+                latchTimer->wakeAtTime(edge+period+latchPollAbs);
+                return;
+            }
+        }"""),
         # The 300 us lead frequently missed the panel edge, discarding the
         # anchor and forcing a full refresh of 150 us polling on the next frame.
         ('nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);',

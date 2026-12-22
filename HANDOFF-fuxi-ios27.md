@@ -1,6 +1,6 @@
 # UniXNU Xiaomi 13 (`fuxi`) iOS 27.0.1 完整交接文档
 
-> **当前交接见文末「Round 605–620 GPS（GNSS + QMI LOC + `locationd` + CoreLocation）修复」与「Round 621–625 天气应用（Weather / NativeMetal）排查记录（暂存）」。蓝牙扫描修复（586/587）、手电筒修复（589）、文件应用闪退修复（593/594）、自动亮度修复（596–598）及 GPS + `locationd` 修复（605–620，干净镜像 `images/boot-ios27-round620.img`，已推送至 `kerfand/main` `f241c32`）均已完成，无探针与 `logdump`，背光开启；天气 NativeMetal 排查按要求暂存待续。**
+> **当前最新交接见文末「Round 688–690 天气闪退、App Store 应用重签与 OpenGL ES 游戏横屏/进图修复」：最新干净镜像 `images/boot-ios27-round690.img`（SHA-256 `b33edddf...`，无探针、`FXLOG=0`、背光开启、9.90 GiB 高位内存、UFS 4.0 零拷贝 DMA、控制中心修复、67W MiPPS 快充、天气 App 正常、App Store FAT 重签正常、《我的世界》横屏/触摸/3D 进图正常）。已推送 `Kerfand/NativeMetal`（`fuxi-ios27` `dcf369d`）与 `Kerfand/UniXNU-fuxi`（`main` `c8fe78d`）；工作区精简规范见 [AGENTS.md](AGENTS.md)。**
 > **历史相机记录见 Round 468–502。** Round 477 正式 HAL 可在相机内切换主摄与前摄，主摄仍暗，录像未验收。仅用 fastboot boot 临时启动。
 > **早期里程碑**：GPU 驱动换成 NativeMetal ✅ / 抖音视频正常播放 ✅ / 自动旋转、指南针 ✅ / 横屏与亮度 ✅ / UEFI 支持按键 ✅ / 手电筒底层硬件已点亮（UI 入口待接通）/ 相机 4 颗传感器已上电识别
 > **工作目录**：`/Users/kerfand/UniXNU-Fuxi-iOS27`  
@@ -1137,3 +1137,7 @@ fastboot devices
    - **进地图闪退**：`AppleMetalGLRenderer` 的 `GLDTextureRec::canGenerateMipmapsWithCPU()` 将 `-[MTLTexture canGenerateMipmapLevels] == YES` 视为支持苹果私有 CPU Mipmap SPI `generateMipmapLevel:slice:`，导致《我的世界》进图调用 `glGenerateMipmap` 时走 CPU 路径触发 `doesNotRecognizeSelector:` 崩溃。将 `-[NMV2Texture canGenerateMipmapLevels]` 改为返回 `NO`，使其走 GPU `BlitCommandEncoder generateMipmapsForTexture:` 路径。
    - **横屏左右镜像与触摸错位**：`AppleMetalGLRenderer` 在 iOS 上同时设置 `MTLRenderPassAttachmentDescriptor.yInvert = YES` 与负高视口（`oy=1125, h=-1125`），而 `NativeAdrenoMetalV2` 此前完全忽略了 `yInvert`，导致画面沿 Y 轴倒置（配合横屏朝向呈现纯左右镜像、视觉按钮与正常触摸坐标对称相反）。在 `NativeAdrenoMetalV2.mm` 中补齐 `yInvert` 完整支持（视口 `origin_y = H - origin_y, height = -height`、裁剪框 `sy = H - (sy + sh)`、正反面绕序 `frontFacingCw ^ 1` 同步翻转）。
    - 真机实测《我的世界》横屏画面、触摸对准及进入 3D 地图渲染全部恢复正常。
+4. **GitHub 推送与文档同步**：
+   - `Kerfand/NativeMetal`（`fuxi-ios27` 分支）：`dcf369d`（含 PR #83/#92、`yInvert` 与 `canGenerateMipmapLevels = NO` 修复）。
+   - `Kerfand/UniXNU-fuxi`（`main` 分支）：`c8fe78d`（含 `package/fuxi-ldid.c`、中英文 `README` 更新与交接文档）。
+   - 已导出工作区精简代理规范 `/Users/kerfand/UniXNU-Fuxi-iOS27/AGENTS.md`；已清理 `work/r690-diag/` 与旧中间镜像，当前保留干净镜像 `images/boot-ios27-round690.img`（及基线 `round680.img`）。

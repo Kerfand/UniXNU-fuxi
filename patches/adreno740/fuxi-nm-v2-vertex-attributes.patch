@@ -1,0 +1,280 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11357,6 +11357,52 @@
+ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+ static constexpr uint32_t kNMV2MaxTextureSlots = 128;
+ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
++
++@interface NMV2VertexAttribute : MTLVertexAttribute {
++@public
++    NSString *_name;
++    NSUInteger _attributeIndex;
++    MTLDataType _attributeType;
++    BOOL _active;
++    BOOL _patchData;
++    BOOL _patchControlPointData;
++}
++@end
++@implementation NMV2VertexAttribute
++- (NSString *)name { return _name ?: @""; }
++- (NSUInteger)attributeIndex { return _attributeIndex; }
++- (MTLDataType)attributeType { return _attributeType; }
++- (BOOL)isActive { return _active; }
++- (BOOL)isPatchData { return _patchData; }
++- (BOOL)isPatchControlPointData { return _patchControlPointData; }
++- (NSString *)description {
++    return [NSString stringWithFormat:@"<NMV2VertexAttribute: name=%@ index=%lu type=%lu active=%d>",
++            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
++}
++@end
++
++@interface NMV2StageInputAttribute : MTLAttribute {
++@public
++    NSString *_name;
++    NSUInteger _attributeIndex;
++    MTLDataType _attributeType;
++    BOOL _active;
++    BOOL _patchData;
++    BOOL _patchControlPointData;
++}
++@end
++@implementation NMV2StageInputAttribute
++- (NSString *)name { return _name ?: @""; }
++- (NSUInteger)attributeIndex { return _attributeIndex; }
++- (MTLDataType)attributeType { return _attributeType; }
++- (BOOL)isActive { return _active; }
++- (BOOL)isPatchData { return _patchData; }
++- (BOOL)isPatchControlPointData { return _patchControlPointData; }
++- (NSString *)description {
++    return [NSString stringWithFormat:@"<NMV2StageInputAttribute: name=%@ index=%lu type=%lu active=%d>",
++            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
++}
++@end
+ 
+ @class NMV2Library;
+ 
+@@ -11391,6 +11437,8 @@
+     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
+     NSArray<NMV2Argument *> *_airReflectionArguments;
+     BOOL _hasAirReflectionArguments;
++    NSArray<MTLVertexAttribute *> *_cachedVertexAttributes;
++    NSArray<MTLAttribute *> *_cachedStageInputAttributes;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+@@ -21444,8 +21492,213 @@
+ - (MTLFunctionOptions)options { return _options; }
+ - (MTLPatchType)patchType { return MTLPatchTypeNone; }
+ - (NSInteger)patchControlPointCount { return 0; }
+-- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+-- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
++static NSArray *nm_v2_parse_mtlb_vertex_attributes(NSData *metallib, NSString *funcName, BOOL asStageInput) {
++    if (!metallib || metallib.length < 88u) return nil;
++    const uint8_t *data = (const uint8_t *)metallib.bytes;
++    const size_t totalLen = (size_t)metallib.length;
++    auto rd16 = [](const uint8_t *p) -> uint16_t {
++        return (uint16_t)p[0] | ((uint16_t)p[1] << 8u);
++    };
++    auto rd32 = [](const uint8_t *p) -> uint32_t {
++        return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
++    };
++    auto rd32be = [](const uint8_t *p) -> uint32_t {
++        return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) | ((uint32_t)p[2] << 8u) | (uint32_t)p[3];
++    };
++    auto rd64 = [&](const uint8_t *p) -> uint64_t {
++        return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4u) << 32u);
++    };
++    auto inside = [](size_t at, size_t n, size_t lim) -> bool {
++        return at <= lim && n <= lim - at;
++    };
++
++    size_t sliceOff = 0u;
++    size_t sliceLen = totalLen;
++    if (totalLen >= 8u && rd32be(data) == 0xcafebabeu) {
++        const uint32_t nfat = rd32be(data + 4u);
++        if (nfat > 64u || !inside(8u, (size_t)nfat * 20u, totalLen)) return nil;
++        bool foundSlice = false;
++        for (uint32_t i = 0u; i < nfat; ++i) {
++            const uint32_t off = rd32be(data + 8u + (size_t)i * 20u + 8u);
++            const uint32_t sz = rd32be(data + 8u + (size_t)i * 20u + 12u);
++            if (inside(off, sz, totalLen) && sz >= 88u && memcmp(data + off, "MTLB", 4u) == 0) {
++                sliceOff = off;
++                sliceLen = sz;
++                foundSlice = true;
++                break;
++            }
++        }
++        if (!foundSlice) return nil;
++    }
++    if (sliceLen < 88u || memcmp(data + sliceOff, "MTLB", 4u) != 0) return nil;
++    const uint8_t *s = data + sliceOff;
++
++    const uint64_t fnSecOff = rd64(s + 24u);
++    const uint64_t fnSecLen = rd64(s + 32u);
++    const uint64_t pubSecOff = rd64(s + 40u);
++    const uint64_t pubSecLen = rd64(s + 48u);
++    if (!inside((size_t)fnSecOff, 4u, sliceLen) ||
++        !inside((size_t)pubSecOff, (size_t)pubSecLen, sliceLen) ||
++        pubSecLen < 4u) {
++        return nil;
++    }
++
++    const uint32_t fnCount = rd32(s + fnSecOff);
++    const size_t listStart = (size_t)fnSecOff + 4u;
++    if (fnCount == 0u || fnCount > 131072u || !inside(listStart, (size_t)fnSecLen, sliceLen)) return nil;
++    const size_t listEnd = listStart + (size_t)fnSecLen;
++    const char *wantName = (funcName && funcName.length > 0u) ? funcName.UTF8String : nullptr;
++    const size_t wantLen = wantName ? strlen(wantName) : 0u;
++
++    uint64_t pubRelOff = 0ULL;
++    bool foundFn = false;
++    size_t cur = listStart;
++    for (uint32_t i = 0u; i < fnCount; ++i) {
++        if (!inside(cur, 4u, listEnd)) break;
++        const uint32_t recSz = rd32(s + cur);
++        if (recSz < 8u || !inside(cur, recSz, listEnd)) break;
++        const size_t recEnd = cur + recSz;
++        size_t p = cur + 4u;
++        bool nameMatch = (wantName == nullptr && fnCount == 1u);
++        uint64_t candPubOff = 0ULL;
++        bool hasOfft = false;
++        while (p + 4u <= recEnd) {
++            const uint8_t *tp = s + p;
++            p += 4u;
++            if (memcmp(tp, "ENDT", 4u) == 0) break;
++            if (!inside(p, 2u, recEnd)) break;
++            const uint16_t tlen = rd16(s + p);
++            p += 2u;
++            if (!inside(p, tlen, recEnd)) break;
++            const uint8_t *val = s + p;
++            p += tlen;
++            if (memcmp(tp, "NAME", 4u) == 0 && wantName != nullptr) {
++                size_t slen = tlen;
++                while (slen > 0u && val[slen - 1u] == 0u) --slen;
++                if (slen == wantLen && memcmp(val, wantName, wantLen) == 0) {
++                    nameMatch = true;
++                }
++            } else if (memcmp(tp, "OFFT", 4u) == 0 && tlen == 24u) {
++                candPubOff = rd64(val);
++                hasOfft = true;
++            }
++        }
++        if (nameMatch) {
++            pubRelOff = hasOfft ? candPubOff : 0ULL;
++            foundFn = true;
++            break;
++        }
++        cur = recEnd;
++    }
++    if (!foundFn && fnCount != 1u) return nil;
++    if (!inside((size_t)pubSecOff + (size_t)pubRelOff, 4u, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
++
++    const size_t pubRecStart = (size_t)pubSecOff + (size_t)pubRelOff;
++    const uint32_t pubRecSz = rd32(s + pubRecStart);
++    if (pubRecSz < 4u || !inside(pubRecStart, pubRecSz, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
++    const size_t pubRecEnd = pubRecStart + pubRecSz;
++
++    struct RawAttr {
++        NSString *name;
++        uint8_t index;
++        uint8_t flags;
++        MTLDataType type;
++    };
++    std::vector<RawAttr> attrs;
++    std::vector<MTLDataType> types;
++
++    size_t p = pubRecStart + 4u;
++    while (p + 4u <= pubRecEnd) {
++        const uint8_t *tp = s + p;
++        p += 4u;
++        if (memcmp(tp, "ENDT", 4u) == 0) break;
++        if (!inside(p, 2u, pubRecEnd)) break;
++        const uint16_t tlen = rd16(s + p);
++        p += 2u;
++        if (!inside(p, tlen, pubRecEnd)) break;
++        const uint8_t *val = s + p;
++        p += tlen;
++        if (memcmp(tp, "VATT", 4u) == 0 && tlen >= 2u) {
++            const uint16_t cnt = rd16(val);
++            size_t q = 2u;
++            for (uint16_t i = 0u; i < cnt && q < tlen; ++i) {
++                size_t z = q;
++                while (z < tlen && val[z] != 0u) ++z;
++                if (z + 2u >= tlen) break;
++                NSString *nm = [[NSString alloc] initWithBytes:(val + q) length:(z - q) encoding:NSUTF8StringEncoding] ?: @"";
++                const uint8_t idx = val[z + 1u];
++                const uint8_t flg = val[z + 2u];
++                attrs.push_back(RawAttr{nm, idx, flg, MTLDataTypeNone});
++                q = z + 3u;
++            }
++        } else if (memcmp(tp, "VATY", 4u) == 0 && tlen >= 2u) {
++            const uint16_t cnt = rd16(val);
++            if (tlen >= (size_t)2u + (size_t)cnt * 2u) {
++                for (uint16_t i = 0u; i < cnt; ++i) {
++                    types.push_back((MTLDataType)rd16(val + 2u + (size_t)i * 2u));
++                }
++            } else if (tlen >= (size_t)2u + (size_t)cnt) {
++                for (uint16_t i = 0u; i < cnt; ++i) {
++                    types.push_back((MTLDataType)val[2u + i]);
++                }
++            }
++        }
++    }
++    if (attrs.empty()) return nil;
++    NSMutableArray *result = [NSMutableArray arrayWithCapacity:attrs.size()];
++    for (size_t i = 0u; i < attrs.size(); ++i) {
++        const MTLDataType dt = (i < types.size()) ? types[i] : MTLDataTypeNone;
++        const BOOL active = (attrs[i].flags & 0x80u) != 0u;
++        const BOOL patchData = (attrs[i].flags & 0x01u) != 0u;
++        const BOOL patchCP = (attrs[i].flags & 0x02u) != 0u;
++        if (asStageInput) {
++            NMV2StageInputAttribute *a = [NMV2StageInputAttribute new];
++            a->_name = attrs[i].name;
++            a->_attributeIndex = (NSUInteger)attrs[i].index;
++            a->_attributeType = dt;
++            a->_active = active;
++            a->_patchData = patchData;
++            a->_patchControlPointData = patchCP;
++            [result addObject:a];
++        } else {
++            NMV2VertexAttribute *a = [NMV2VertexAttribute new];
++            a->_name = attrs[i].name;
++            a->_attributeIndex = (NSUInteger)attrs[i].index;
++            a->_attributeType = dt;
++            a->_active = active;
++            a->_patchData = patchData;
++            a->_patchControlPointData = patchCP;
++            [result addObject:a];
++        }
++    }
++    return [result copy];
++}
++
++- (NSArray<MTLAttribute *> *)stageInputAttributes {
++    NMV2_LOCK(self) {
++        if (_cachedStageInputAttributes) return _cachedStageInputAttributes;
++        NSArray<MTLAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
++            _metallibData, _specializedName ?: _name, YES);
++        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(stageInputAttributes)]) {
++            parsed = [_appleFunction stageInputAttributes];
++        }
++        _cachedStageInputAttributes = parsed ?: @[];
++        return _cachedStageInputAttributes;
++    }
++}
++- (NSArray<MTLVertexAttribute *> *)vertexAttributes {
++    if (_functionType != MTLFunctionTypeVertex) return @[];
++    NMV2_LOCK(self) {
++        if (_cachedVertexAttributes) return _cachedVertexAttributes;
++        NSArray<MTLVertexAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
++            _metallibData, _specializedName ?: _name, NO);
++        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(vertexAttributes)]) {
++            parsed = [_appleFunction vertexAttributes];
++        }
++        _cachedVertexAttributes = parsed ?: @[];
++        return _cachedVertexAttributes;
++    }
++}
+ - (NSData *)_pluginReturnDataLocked {
+     NMV2_LOCK(self) {
+         return _pluginReturnData;

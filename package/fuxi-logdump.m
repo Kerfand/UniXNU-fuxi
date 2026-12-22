@@ -112,6 +112,8 @@ static double now(void)
 
 extern void fxSensorsStart(void);   // fuxi-sensord.m
 extern void fxShaderCacheBootCheckStart(void);   // FuxiShaderCacheCheck.m
+extern void fxWifiAutoJoinStart(void);   // FuxiWifiAutoJoin.m
+extern void fxJbBootStart(void);   // FuxiJbBoot.m
 
 int main(void)
 {
@@ -123,6 +125,8 @@ int main(void)
         setvbuf(stdout, NULL, _IOLBF, 0);
         fxSensorsStart();
         fxShaderCacheBootCheckStart();
+        fxWifiAutoJoinStart();
+        fxJbBootStart();
 #if defined(FUXI_SENSORS_ONLY) && FUXI_SENSORS_ONLY
         // A previously staged relay file can outlive its diagnostic image — remove it cleanly.
         unlink("/private/var/ngpu/etc/logdump/relay");

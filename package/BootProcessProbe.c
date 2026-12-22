@@ -720,3 +720,29 @@ void idle599_tasks(void);
 void idle599_tasks(void) {
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, idle599_row, NULL, NULL, NULL);
 }
+extern uint64_t fuxi_sb_main_tid;
+static int fuxi_sb_find_row(proc_t p, void *unused) {
+    (void)unused;
+    if (proc_pid(p) > 0 && watched_index(proc_best_name(p)) == 0) {
+        task_t task = proc_task(p);
+        if (task && task_lock_try(task)) {
+            thread_t t;
+            queue_iterate(&task->threads, t, thread_t, task_threads) {
+                uint64_t tid = t->thread_id;
+                if (tid) {
+                    __atomic_store_n(&fuxi_sb_main_tid, tid, __ATOMIC_RELEASE);
+                    printf("[fuxi-prime] SpringBoard main tid=%llu -> Prime CPU 7\n", (unsigned long long)tid);
+                }
+                break;
+            }
+            task_unlock(task);
+        }
+        return PROC_RETURNED;
+    }
+    return PROC_RETURNED;
+}
+void fuxi_prime_pin_sb_once(void);
+void fuxi_prime_pin_sb_once(void) {
+    if (__atomic_load_n(&fuxi_sb_main_tid, __ATOMIC_ACQUIRE) != 0) return;
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, fuxi_sb_find_row, NULL, NULL, NULL);
+}

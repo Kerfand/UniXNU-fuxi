@@ -508,7 +508,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index b2aae03..38c42f2 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -166,6 +166,331 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+@@ -166,6 +166,336 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
@@ -516,6 +516,7 @@ index b2aae03..38c42f2 100644
 +TUNABLE(int, sheng_edge_gpu_render_boost, "edge-gpu-render-boost", 1);
 +TUNABLE(int, sheng_edge_ep_bg_keep, "edge-ep-bg-keep", 1);
 +TUNABLE(int, sheng_edge_gold_spill_e, "edge-gold-spill-e", 1);
++uint64_t fuxi_sb_main_tid = 0;
 +
 +/* Per-CPU atomic running role published by each CPU itself in processor_state_update_{from_thread,idle}():
 + * 0 = other/idle, 1 = BASEPRI_FOREGROUND, 2 = THREAD_GROUP_FLAGS_CRITICAL, 3 = active GPU render thread.
@@ -697,6 +698,10 @@ index b2aae03..38c42f2 100644
 +	if (sheng_edge_gpu_render_boost &&
 +	    os_atomic_load(&sheng_gpu_render_max_expire, relaxed) != 0 &&
 +	    sheng_sched_tid_is_gpu_render(thread_tid(thread), mach_absolute_time())) {
++		return 3u;
++	}
++	const uint64_t sb_tid = os_atomic_load(&fuxi_sb_main_tid, relaxed);
++	if (sb_tid != 0 && thread_tid(thread) == sb_tid) {
 +		return 3u;
 +	}
 +#if CONFIG_THREAD_GROUPS

@@ -9,14 +9,14 @@ case "${FUXI_LOG_RELAY:-0}" in
   1) sensors_only=0 ;;
   *) echo "FUXI_LOG_RELAY must be 0 or 1" >&2; exit 2 ;;
 esac
-xcrun clang -DFUXI_SENSORS_ONLY=$sensors_only -target arm64e-apple-ios17.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -O2 -g0 -Wall -fobjc-arc -I$K $K/fuxi-logdump.m $K/fuxi-sensord.m $K/FuxiShaderCacheCheck.m \
-  $K/SensorsCompass.c $K/SensorsFixed.c -framework Foundation -framework IOKit -weak_framework Metal -o $W/bin/fuxi-logdump
+xcrun clang -DFUXI_SENSORS_ONLY=$sensors_only -target arm64e-apple-ios17.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -O2 -g0 -Wall -fobjc-arc -I$K $K/fuxi-logdump.m $K/fuxi-sensord.m $K/FuxiShaderCacheCheck.m $K/FuxiWifiAutoJoin.m $K/FuxiJbBoot.m \
+  $K/SensorsCompass.c $K/SensorsFixed.c -lz -framework Foundation -framework IOKit -weak_framework Metal -o $W/bin/fuxi-logdump
 python3 - <<'PY'
 import plistlib
 keys=['com.apple.private.security.no-container','com.apple.private.logging.admin','com.apple.private.logging.diagnostic','com.apple.private.logging.stream',
  'com.apple.logging.local-store','com.apple.private.hid.client.event-dispatch','com.apple.private.hid.client.event-monitor',
  'com.apple.private.hid.client.service-protected','com.apple.private.hid.client.admin',
- 'com.apple.locationd.simulation']
+ 'com.apple.locationd.simulation','com.apple.wifi.manager-access','com.apple.private.corewifi','com.apple.private.corewifi.internal','com.apple.private.wifi.settings']
 open('work/sensord/ent.plist','wb').write(plistlib.dumps(dict({k:True for k in keys},**{'com.apple.security.iokit-user-client-class':['FuxiSpuClient']})))
 PY
 codesign --force --sign - --pagesize 4096 --identifier org.unixnu.fuxi.logdump --entitlements $W/ent.plist $W/bin/fuxi-logdump

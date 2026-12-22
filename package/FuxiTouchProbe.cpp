@@ -244,6 +244,7 @@ void fuxi_idle_power_click(void);
 extern "C" volatile uint32_t fuxi_sync572[4], fuxi_idle626, native_legacy_frame_info[8];
 extern "C" volatile uint32_t fuxi_req630[256][7], fuxi_req_enabled630;
 extern "C" volatile uint32_t fuxi_trace626[256][5], fuxi_seq626;
+extern "C" void fuxi_prime_pin_sb_once(void);
 static void gestureThread(void *, wait_result_t) {
     struct Sample { uint32_t us, swaps, data[8]; };
     static Sample rows[128];
@@ -263,8 +264,10 @@ static void gestureThread(void *, wait_result_t) {
     };
     uint32_t start=0, base=0, cadenceBase[2]={}; uint64_t darkUntil=0, polls[3]={}; uint32_t ticks=0, submitBase=0;
     uint32_t seen = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
+    unsigned sbPoll = 0;
     for (;;) {
         IOSleep(profiling?8:20);
+        if (!profiling && (++sbPoll % 100u) == 0u) fuxi_prime_pin_sb_once();
         if(profiling) sample();
         const uint32_t now = __atomic_load_n(&fuxi_usb_gesture_seq, __ATOMIC_ACQUIRE);
         if(darkUntil && mach_absolute_time()>=darkUntil) {

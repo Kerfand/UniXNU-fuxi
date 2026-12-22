@@ -38,3 +38,5 @@ window-memory-excluded-ranges.patch
 memwired-booter-size-accounting.patch
 window-outside-memory-adoption.patch
 fuxi-4k-zone-va-budget.patch
+fuxi-perf-strip-dev-overhead.patch
+fuxi-rootless-jb.patch
