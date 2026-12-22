@@ -90,6 +90,10 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     if (chosen) chosen->release();
     return n;
 }
+// Strong definitions for arm64e.kernel PAC auth pointers (weak_import in NativeKeyStoreEvents.cpp).
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 // Selector 43 (aks_ref_key_*) and pure-integer software keybag (aks-keybag=1 by default on fuxi iOS 27).
 int native_aks_ref_key_enabled(void) {
     static int cached = -2;

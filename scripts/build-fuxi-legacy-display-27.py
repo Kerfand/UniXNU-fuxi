@@ -1042,10 +1042,11 @@ extern "C" void sheng_display_standby_wait_awake(void) {{}}
 extern "C" void sheng_gpu_note_display_wait(void) {{}}
 {adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', extra=['-I', str(ROOT / 'drivers/AppleKeyStoreState')])
-compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-I', str(DEVICE / 'package')])
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', extra=['-Oz', '-I', str(ROOT / 'drivers/AppleKeyStoreState')])
+compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-Oz', '-I', str(DEVICE / 'package')])
 compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(DEVICE / 'package')])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
+    '-Oz',
     '-I', str(DEVICE / 'package'),
     '-I', str(ROOT / 'drivers/Adreno740'),
     '-I', str(ROOT / 'kits/AdrenoPM4'),
