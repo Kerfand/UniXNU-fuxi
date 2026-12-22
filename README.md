@@ -34,7 +34,6 @@
 | USB | ✅ | 工作正常、串口:日志、重启、截图、触摸 AppleUSB:连接爱思助手 |
 | CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + SpringBoard 主线程 Prime X3 优先调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
 | GPU | ✅ | 工作正常、SM8550 DPU INTF_1 硬件 VSync + `backboardd` GMEM + 已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES `yInvert` 横屏镜像 / Mipmap 闪退（《我的世界》正常）与 Metal `vertexAttributes` 反射（高德地图 3D 渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
-| 控制中心 | ✅ | 修复 iOS 27 WidgetKit 控制项（计时器、计算器、相机、扫码、录屏、手电筒等） |
 | GPS | ✅ | 工作正常、定位正常、卫星待测试 |
 | Rootless 根权限（`/var/jb`） | ✅ | 完整 Rootless 根权限支持：Procursus（`dpkg`/`apt`）、Sileo 商店（含 `giveMeRoot` 提权）、ElleKit 插件注入（`libfuxi-tweaks.dylib`）、`su`/`sudo`/`setuid` 与 OpenSSH |
 | 相机 | ⚠️ | 四颗摄像头均已在真机上保存 HEIC 照片，详见[相机进展](#相机进展) |
