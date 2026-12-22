@@ -21,7 +21,7 @@
 | Storage | ✅ | User data survives a restart (128G); UFS 4.0 (HS-G5 2-Lane) zero-copy DMA + 8-way pipeline, benchmarked at `3500.6 MB/s` seq read, `2488.9 MB/s` seq write, `209.1 MB/s (53.5K IOPS)` 4K random write. |
 | Battery | ✅ | Level and charging state |
 | Charging | ✅ | Fast charging: PD/PPS, MiPPS |
-| Brightness | ✅ | Brightness control works. |
+| Brightness | ✅ | Working normally, brightness control, automatic brightness |
 | Haptics | ✅ | Vibration feels like the stock Xiaomi firmware. |
 | Bluetooth | ✅ | Scanning works; paired with Xiaomi earbuds and plays music normally. |
 | Memory | ✅ | Operating correctly; 12 GB of physical RAM with 9.90 GiB available and stable (high-memory DRAM; UEFI has enabled 10 GiB of high-memory plus available low-memory segments). |
