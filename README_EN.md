@@ -34,7 +34,6 @@
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, SpringBoard main-thread Prime X3 priority, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
 | GPU | ✅ | SM8550 DPU INTF_1 hardware VSync + `backboardd` GMEM + upstream NativeMetal `24d1597` + PR #83/#92; fixed OpenGL ES `yInvert` landscape mirroring / mipmap crash (Minecraft verified) and Metal `vertexAttributes` reflection (Amap 3D rendering verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
-| Control Center | ✅ | Fixed iOS 27 WidgetKit control extensions (Timer, Calculator, Camera, Code Scanner, Screen Recording, Flashlight, etc.). |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Rootless Root / JB (`/var/jb`) | ✅ | Full Rootless root environment: Procursus (`dpkg`/`apt`), Sileo (with `giveMeRoot`), ElleKit tweak injection (`libfuxi-tweaks.dylib`), `su`/`sudo`/`setuid`, and OpenSSH. |
 | Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
