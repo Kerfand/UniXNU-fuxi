@@ -300,3 +300,24 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
 #undef HAS
 #undef V
 }
+
+int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah)
+{
+    if (full_mah <= 0 || design_mah <= 0) return 0;
+    int pct = (int)(((int64_t)full_mah * 100 + design_mah / 2) / design_mah);
+    if (pct < 1) pct = 1;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+const char *sheng_battmgr_adapter_description(uint32_t adapter_family)
+{
+    switch (adapter_family) {
+    case 0xe000400au: return "pd charger";
+    case 0xe0004004u:
+    case 0xe0004009u: return "usb charger";
+    case 0xe0004000u:
+    case 0xe0004005u: return "usb host";
+    default: return "unknown";
+    }
+}
