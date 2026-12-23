@@ -33,21 +33,27 @@
 | Wi-Fi | ✅ | Normal internet usage, connected to 5G Wi-Fi (972.80 Mbps down, 60.25 Mbps up); auto-scans saved networks and joins the strongest AP on boot (`FuxiWifiAutoJoin.m`). |
 | USB | ✅ | Serial mode supports logging, rebooting, screenshots and simulated touch input. Apple USB mode connects to 3uTools. |
 | CPU | ✅ | SM8550 3-cluster EPSS dynamic governor, AMP Edge scheduling, SpringBoard main-thread Prime X3 priority, and light-load efficiency tuning (`fuxi_cpu_tune=73`). |
-| GPU | ✅ | SM8550 DPU INTF_1 hardware VSync + `backboardd` GMEM + upstream NativeMetal `24d1597` + PR #83/#92; fixed OpenGL ES `yInvert` landscape mirroring / mipmap crash (Minecraft verified) and Metal `vertexAttributes` reflection (Amap 3D rendering verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
+| GPU | ✅ | SM8550 DPU INTF_1 hardware VSync + `backboardd` GMEM + upstream NativeMetal `24d1597` + PR #83/#92; fixed OpenGL ES `yInvert` landscape mirroring / mipmap crash (Minecraft verified), Metal `vertexAttributes` reflection (Amap 3D rendering verified), and `MTLPixelFormatRGB8_420_2P` (`540`/`543`) YCbCr channel packing (Camera viewfinder & video playback colors verified), up to 120 Hz, and automatic boot shader-cache integrity check. |
 | GPS | ✅ | Working properly, positioning functional; satellite connectivity pending testing |
 | Rootless Root / JB (`/var/jb`) | ✅ | Full Rootless root environment: Procursus (`dpkg`/`apt`), Sileo (with `giveMeRoot`), ElleKit tweak injection (`libfuxi-tweaks.dylib`), `su`/`sudo`/`setuid`, and OpenSSH. |
-| Camera | ⚠️ | All four cameras have saved HEIC photos on the device. See [camera status](#camera-status). |
-| Lock Screen Password | ❌ |   |
-| Face Unlock | ❌ |   |
+| Camera | ⚠️ | All four cameras save HEIC photos; rear zoom extended to 30×; fixed viewfinder/video pink-cyan tint and telephoto/front orientation; 1080p/4K video recording still WIP. See [camera status](#camera-status). |
+| Lock Screen Password | ✅ | Works in Settings (turn on/change/off) and Lock Screen authentication (`FuxiPasscode.m`, PBKDF2-HMAC-SHA512, supports `nopin=1` boot-arg escape). |
+| Face Unlock | ✅ | Works via 2D front OV32C camera (`FuxiFaceID.m` + `FuxiFaceUnlockd.m` + Vision faceprints), with native "Face ID & Passcode" live color circular enrollment preview and centered Lock Screen padlock icon. |
 | Double-tap to Wake | ❌ |   |
 | Lift to Wake | ❌ |   |
 | Baseband / SIM | ❌ | Experimental modem support has been removed from this branch. See [yigezhong011-ops/ios-fuxi](https://github.com/yigezhong011-ops/ios-fuxi) for details. |
 
 ✅ works · ⚠️ works in part · ❌ does not work
 
-Other known issues: Lag and frame drops; front-facing camera image is mirrored; rear-facing camera lacks full focal range coverage; autofocus/manual focus fails to work; low frame rate during video recording..
+Other known issues: Occasional frame drops in some scenarios; 1080p/4K 30/60fps video recording is still WIP.
 
 ## Changelog
+
+### 2026-12-23
+- **Lock Screen Passcode support**: Ported `package/jb/FuxiPasscode.m` (inspired by `melvincarroz/ios-hyper`) into `SpringBoard` and `Preferences`, providing software PBKDF2-HMAC-SHA512 passcode storage, Settings setup/change/removal, Lock Screen verification, and `nopin=1` boot-arg recovery.
+- **2D Face Unlock support**: Added `package/jb/FuxiFaceID.m` and `package/jb/FuxiFaceUnlockd.m`, adapting front-camera capture to Xiaomi 13 `AppleCamera` (OV32C RAW10), redirecting Vision CPU faceprint weights via `NSBundle`, persisting `MobileGestalt` `PearlIDCapability`, adding an independent BGGR RAW10 live color circular enrollment preview, and centering the Lock Screen padlock icon (`SBUIProudLockIconView`).
+- **Camera viewfinder & video playback color fix**: Exported `patches/adreno740/fuxi-nm-v2-ycbcr-540-codes.patch` to pack `MTLPixelFormatRGB8_420_2P` (`540`/`543`) as raw `(R=Cr, G=Y, B=Cb, A=1)` codes in `NativeAdrenoMetalV2`, eliminating the pink/cyan tint in Camera viewfinder and Photos video playback.
+- **Rear 30× zoom, orientation & ISP pipeline**: Added `camera/FuxiIspPipeline.h` and `package/jb/FuxiCamAppZoom.m` (with `jbsetup.c` always syncing `kern.fuxi_tweak_procs` on boot) to enable verified 0.5×–30× rear zoom; fixed telephoto (>3.2×) and front OV32C vertical flip, front buffer pool starvation, and VCM CDAF focus; updated `QcomIris` encoder and V57 camera plist sanitization.
 
 ### 2026-12-22
 - **Rootless root support (`/private/var/jb`)**: Added kernel patch `patches/xnu/fuxi-rootless-jb.patch` (exempts `/var/jb` from Sandbox vnode/`mmap` denials, supports `setuid`/`setgid` and `FUXI_P_LCOMPAT`, adds `kern.fuxi_tweak_procs` tweak injection and `notweaks=1` safe mode) and user-space sources (`FuxiJbBoot.m`, `FuxiUicache.m`, `package/jb/{choicy.h,tweak_order.h,inject_tweaks.c,jbsetup.c,giveMeRoot.c}`); verified on-device with Root SSH, `su`/`sudo`, Procursus `dpkg`/`apt`, ElleKit `MSHookFunction`, and Sileo.

@@ -27,6 +27,7 @@
 #endif
 
 #include "FuxiCameraFill.h"
+#include "FuxiIspPipeline.h"
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -126,177 +127,230 @@ static void fuxi_live_ensure_started(uint32_t sensorId, uint32_t modeId) {
                  sensorId, modeId, gLiveW, gLiveH, gLiveStride, gLiveRawBuf, gLiveRawSize);
 }
 
-static inline uint8_t fuxi_raw10_8(const uint8_t *src, uint32_t x, uint32_t y) {
-    return src[(size_t)y * (size_t)gLiveStride + ((size_t)(x >> 2) * 5u) + (x & 3u)];
-}
-static inline uint8_t fuxi_clamp8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+static FuxiIspAwbState gLiveAwb[4];
 
-static inline uint8_t fuxi_gamma8(int v) {
-    if (v <= 0) return 0;
-    if (v >= 255) return 255;
-    // floor(sqrt(255*v)), identical to the previous integer square root.
-    static const uint8_t gamma[256] = {
-        0, 15, 22, 27, 31, 35, 39, 42, 45, 47, 50, 52, 55, 57, 59, 61,
-        63, 65, 67, 69, 71, 73, 74, 76, 78, 79, 81, 82, 84, 85, 87, 88,
-        90, 91, 93, 94, 95, 97, 98, 99, 100, 102, 103, 104, 105, 107, 108, 109,
-        110, 111, 112, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
-        127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 141,
-        142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151, 152, 153, 153, 154, 155,
-        156, 157, 158, 158, 159, 160, 161, 162, 162, 163, 164, 165, 165, 166, 167, 168,
-        168, 169, 170, 171, 171, 172, 173, 174, 174, 175, 176, 177, 177, 178, 179, 179,
-        180, 181, 182, 182, 183, 184, 184, 185, 186, 186, 187, 188, 188, 189, 190, 190,
-        191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 198, 198, 199, 200, 200, 201,
-        201, 202, 203, 203, 204, 205, 205, 206, 206, 207, 208, 208, 209, 210, 210, 211,
-        211, 212, 213, 213, 214, 214, 215, 216, 216, 217, 217, 218, 218, 219, 220, 220,
-        221, 221, 222, 222, 223, 224, 224, 225, 225, 226, 226, 227, 228, 228, 229, 229,
-        230, 230, 231, 231, 232, 233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238,
-        238, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246,
-        247, 247, 248, 248, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 255,
-    };
-    return gamma[v];
+static void fuxi_live_set_focus_pos(uint32_t pos) {
+    if (!gLiveConn || !gLiveCall) return;
+    if (pos > 1023u) pos = 1023u;
+    uint64_t inArgs[1] = { pos };
+    gLiveCall(gLiveConn, 2, inArgs, 1, NULL, NULL);
 }
 
-// Work in Bayer cells so the crop never changes channel phase.
-typedef struct { uint32_t x, y, width, height; } FuxiCrop;
-static FuxiCrop fuxi_center_crop(uint32_t w, uint32_t h) {
-    uint32_t cols = gLiveW / 2, rows = gLiveH / 2;
-    uint32_t cw = cols, ch = rows;
-    if ((uint64_t)cols*h > (uint64_t)rows*w) cw = (uint64_t)rows*w/h;
-    else ch = (uint64_t)cols*h/w;
-    return (FuxiCrop){(cols-cw)/2, (rows-ch)/2, cw, ch};
+/* Contrast-based Auto Focus (CDAF) state machine (modeled on ios-hyper camera_device.c) */
+typedef enum {
+    FUXI_AF_WATCH = 0,
+    FUXI_AF_SWEEP = 1,
+    FUXI_AF_FINE  = 2,
+    FUXI_AF_SETTLE = 3,
+} FuxiAfPhase;
+
+typedef struct {
+    FuxiAfPhase phase;
+    uint32_t sensor;
+    bool locked;        /* true in Manual Focus / LockAFNow */
+    bool triggerNow;
+    uint32_t pos;       /* current VCM target 0..1023 */
+    uint32_t bestPos;
+    double bestSharp;
+    double refSharp;
+    double refLuma;
+    uint32_t waitFrames;
+    uint32_t driftFrames;
+    uint32_t worseSteps;
+    int32_t stepDir;
+    uint32_t sweepEnd;
+    double roiX, roiY, roiW, roiH;
+} FuxiAfState;
+
+static FuxiAfState gLiveAf = {
+    .phase = FUXI_AF_SWEEP,
+    .sensor = UINT32_MAX,
+    .locked = false,
+    .triggerNow = true,
+    .pos = 512u,
+    .bestPos = 512u,
+    .roiX = 0.3, .roiY = 0.3, .roiW = 0.4, .roiH = 0.4,
+};
+
+static void fuxi_af_reset_for_sensor(uint32_t sensor) {
+    gLiveAf.sensor = sensor;
+    gLiveAf.pos = 512u;
+    gLiveAf.bestPos = 512u;
+    gLiveAf.bestSharp = 0.0;
+    gLiveAf.refSharp = 0.0;
+    gLiveAf.refLuma = 0.0;
+    gLiveAf.waitFrames = 2u;
+    gLiveAf.driftFrames = 0u;
+    gLiveAf.worseSteps = 0u;
+    gLiveAf.sweepEnd = 960u;
+    gLiveAf.stepDir = 1;
+    if (!gLiveAf.locked) {
+        gLiveAf.phase = FUXI_AF_SWEEP;
+        gLiveAf.triggerNow = true;
+    } else {
+        gLiveAf.phase = FUXI_AF_WATCH;
+        fuxi_live_set_focus_pos(gLiveAf.pos);
+    }
 }
 
-// Reverse both cell axes together, preserving the four RAW10 phases.
-static inline uint32_t fuxi_cell509(uint32_t start,uint32_t span,uint32_t pos,uint32_t size) {
-    uint32_t i=(uint64_t)pos*span/size;
-    return (start+((gLiveSensor==1 || gLiveSensor==2) ? i : span-1-i))*2;
-}
-typedef struct { int b,g,r; } FuxiRGB509;
-static inline FuxiRGB509 fuxi_rgb509(int a,int c,int d,int e) {
-    bool diag=gLiveSensor==3 || (gLiveSensor==2 && gLiveMode==0);
-    int b=(diag?c:a)-16, g=((diag?a+e:c+d)>>1)-16, r=(diag?d:e)-16;
-    // Q4 gains from unsaturated grid samples, black level 16.
-    static const int gain[4][3]={{58,32,62},{128,96,128},{52,32,56},{39,24,40}};
-    const int *k=gain[gLiveSensor<4?gLiveSensor:0];
-    return (FuxiRGB509){fuxi_gamma8(b*k[0]/16),fuxi_gamma8(g*k[1]/16),fuxi_gamma8(r*k[2]/16)};
+static void fuxi_af_step(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t stride,
+                         uint32_t sensor, FuxiBayerOrder order, bool flip180) {
+    if (sensor != 0u && sensor != 3u) return; /* only Wide (IMX800) & Tele (S5K3K1) have AK7314 VCM */
+    if (gLiveAf.sensor != sensor) fuxi_af_reset_for_sensor(sensor);
+    if (gLiveAf.locked) return;
+
+    if (gLiveAf.waitFrames > 0u) {
+        --gLiveAf.waitFrames;
+        return;
+    }
+
+    double luma = 0.0;
+    double sharp = fuxi_isp_sharpness(src, sw, sh, stride, order, flip180,
+                                      gLiveAf.roiX, gLiveAf.roiY, gLiveAf.roiW, gLiveAf.roiH, &luma);
+
+    if (gLiveAf.triggerNow) {
+        gLiveAf.triggerNow = false;
+        gLiveAf.phase = FUXI_AF_SWEEP;
+        gLiveAf.bestSharp = 0.0;
+        gLiveAf.bestPos = gLiveAf.pos;
+        gLiveAf.worseSteps = 0u;
+        /* Start sweep from nearer endpoint */
+        if (gLiveAf.pos <= 480u) {
+            gLiveAf.pos = 64u; gLiveAf.stepDir = 1; gLiveAf.sweepEnd = 960u;
+        } else {
+            gLiveAf.pos = 960u; gLiveAf.stepDir = -1; gLiveAf.sweepEnd = 64u;
+        }
+        fuxi_live_set_focus_pos(gLiveAf.pos);
+        gLiveAf.waitFrames = 2u;
+        return;
+    }
+
+    switch (gLiveAf.phase) {
+    case FUXI_AF_WATCH: {
+        if (gLiveAf.refSharp <= 0.0) {
+            gLiveAf.refSharp = sharp;
+            gLiveAf.refLuma = luma;
+            return;
+        }
+        bool sharpDrop = (sharp < gLiveAf.refSharp * 0.65);
+        bool lumaShift = (gLiveAf.refLuma > 10.0) &&
+                         (luma < gLiveAf.refLuma * 0.70 || luma > gLiveAf.refLuma * 1.40);
+        if (sharpDrop || lumaShift) {
+            if (++gLiveAf.driftFrames >= 18u) {
+                gLiveAf.driftFrames = 0u;
+                gLiveAf.triggerNow = true;
+            }
+        } else {
+            gLiveAf.driftFrames = 0u;
+            gLiveAf.refSharp = gLiveAf.refSharp * 0.95 + sharp * 0.05;
+            gLiveAf.refLuma  = gLiveAf.refLuma  * 0.95 + luma  * 0.05;
+        }
+        break;
+    }
+    case FUXI_AF_SWEEP: {
+        if (sharp > gLiveAf.bestSharp) {
+            gLiveAf.bestSharp = sharp;
+            gLiveAf.bestPos = gLiveAf.pos;
+            gLiveAf.worseSteps = 0u;
+        } else if (sharp < gLiveAf.bestSharp * 0.85) {
+            ++gLiveAf.worseSteps;
+        }
+        int32_t next = (int32_t)gLiveAf.pos + gLiveAf.stepDir * 64;
+        bool reachedEnd = (gLiveAf.stepDir > 0) ? (next > (int32_t)gLiveAf.sweepEnd)
+                                                : (next < (int32_t)gLiveAf.sweepEnd);
+        if (reachedEnd || gLiveAf.worseSteps >= 3u) {
+            /* Transition to fine search around bestPos +/- 64 in steps of 16 */
+            gLiveAf.phase = FUXI_AF_FINE;
+            int32_t lo = (int32_t)gLiveAf.bestPos - 64;
+            int32_t hi = (int32_t)gLiveAf.bestPos + 64;
+            if (lo < 16) lo = 16;
+            if (hi > 1008) hi = 1008;
+            gLiveAf.pos = (uint32_t)lo;
+            gLiveAf.sweepEnd = (uint32_t)hi;
+            gLiveAf.stepDir = 1;
+            gLiveAf.bestSharp = 0.0;
+            fuxi_live_set_focus_pos(gLiveAf.pos);
+            gLiveAf.waitFrames = 2u;
+        } else {
+            gLiveAf.pos = (uint32_t)next;
+            fuxi_live_set_focus_pos(gLiveAf.pos);
+            gLiveAf.waitFrames = 1u;
+        }
+        break;
+    }
+    case FUXI_AF_FINE: {
+        if (sharp > gLiveAf.bestSharp) {
+            gLiveAf.bestSharp = sharp;
+            gLiveAf.bestPos = gLiveAf.pos;
+        }
+        uint32_t next = gLiveAf.pos + 16u;
+        if (next > gLiveAf.sweepEnd) {
+            gLiveAf.pos = gLiveAf.bestPos;
+            fuxi_live_set_focus_pos(gLiveAf.pos);
+            gLiveAf.phase = FUXI_AF_SETTLE;
+            gLiveAf.waitFrames = 2u;
+        } else {
+            gLiveAf.pos = next;
+            fuxi_live_set_focus_pos(gLiveAf.pos);
+            gLiveAf.waitFrames = 1u;
+        }
+        break;
+    }
+    case FUXI_AF_SETTLE: {
+        gLiveAf.refSharp = sharp;
+        gLiveAf.refLuma = luma;
+        gLiveAf.driftFrames = 0u;
+        gLiveAf.phase = FUXI_AF_WATCH;
+        fuxi_cam_log("AF locked s=%u pos=%u sharp=%.5f luma=%.1f", sensor, gLiveAf.pos, sharp, luma);
+        break;
+    }
+    }
 }
 
-static void fuxi_live_fill_nv12(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride,
-                                uint32_t w, uint32_t h) {
+static void fuxi_live_fill_nv12_ex(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride,
+                                   uint32_t w, uint32_t h, double digitalZoom,
+                                   bool stillOnly, bool tenBit, bool videoRange) {
     const uint8_t *src = gLiveRawBuf;
-    const uint32_t sw = gLiveW, sh = gLiveH;
+    const uint32_t sw = gLiveW, sh = gLiveH, stride = gLiveStride;
+    const uint32_t sensor = gLiveSensor < 4u ? gLiveSensor : 0u;
+    const FuxiBayerOrder order = fuxi_isp_bayer_for(sensor, gLiveMode);
+    const bool flip180 = (sensor == 0u || sensor == 1u);
+
+    /* Update AWB every 8th preview frame (or on still capture) and run AF only on VCM lenses (Wide/Tele) */
     static uint32_t sLiveLog = 0;
     uint32_t n = __atomic_fetch_add(&sLiveLog, 1u, __ATOMIC_RELAXED);
-    if (n < 10u || (n % 15u) == 0u) {
-        uint32_t hash = 2166136261u, sums[4] = {0}, quad[4] = {0}, lo = 255, hi = 0;
-        for (unsigned j = 0; j < 32; ++j)
-            for (unsigned i = 0; i < 32; ++i)
-                for (unsigned k = 0; k < 4; ++k) {
-                    unsigned x = ((2*i+1)*sw/64 & ~1u) + (k&1);
-                    unsigned y = ((2*j+1)*sh/64 & ~1u) + (k>>1);
-                    unsigned v = fuxi_raw10_8(src,x,y);
-                    hash = (hash ^ v) * 16777619u;
-                    sums[k] += v;
-                    if (k == 1 || k == 2) {
-                        quad[(j/16)*2+i/16] += v;
-                        if (v < lo) lo = v;
-                        if (v > hi) hi = v;
-                    }
-                }
-        fuxi_cam_log("raw-green #%u s=%u q=%u/%u/%u/%u range=%u..%u ticks=%llu",
-                     n,gLiveSensor,quad[0]/512,quad[1]/512,quad[2]/512,quad[3]/512,
-                     lo,hi,(unsigned long long)mach_absolute_time());
-        fuxi_cam_log("raw-grid #%u sensor=%u hash=%08x means=%u/%u/%u/%u", n,gLiveSensor,
-                     hash,sums[0]/1024,sums[1]/1024,sums[2]/1024,sums[3]/1024);
+    if (stillOnly || (n & 7u) == 0u || !gLiveAwb[sensor].valid) {
+        fuxi_isp_awb_update(&gLiveAwb[sensor], src, sw, sh, stride, sensor, order);
     }
-    if (n < 5u || (n % 30u) == 0u) {
-        fuxi_cam_log("live-nv12 #%u s=%u %ux%u->%ux%u w0=0x%08x wmid=0x%08x",
-                     n, gLiveSensor, sw, sh, w, h,
-                     *(const uint32_t *)src, *(const uint32_t *)(src + (size_t)(sh/2)*gLiveStride));
+    if (!stillOnly && (sensor == 0u || sensor == 3u) && (gLiveMode != 1u || (n & 1u) == 0u)) {
+        fuxi_af_step(src, sw, sh, stride, sensor, order, flip180);
     }
-    const FuxiCrop crop = fuxi_center_crop(w,h);
-    const uint32_t step = (w > 2000u && !((w|h)&3u) && w >= 2u*sw) ? 4u : 2u;
-    for (uint32_t oy = 0; oy + step <= h; oy += step) {
-        uint32_t sy = fuxi_cell509(crop.y,crop.height,oy,h);
-        uint8_t *y0 = yPlane + (size_t)oy * yStride;
-        uint8_t *uv0 = uvPlane + (size_t)(oy >> 1) * uvStride;
-        for (uint32_t ox = 0; ox + step <= w; ox += step) {
-            uint32_t sx = fuxi_cell509(crop.x,crop.width,ox,w);
-            const int a = fuxi_raw10_8(src,sx,sy), c = fuxi_raw10_8(src,sx+1,sy);
-            const int d = fuxi_raw10_8(src,sx,sy+1), e = fuxi_raw10_8(src,sx+1,sy+1);
-            FuxiRGB509 rgb=fuxi_rgb509(a,c,d,e);
-            int b=rgb.b,g=rgb.g,r=rgb.r;
-            uint8_t yv = fuxi_clamp8((77 * r + 150 * g + 29 * b) >> 8);
-            uint8_t u8 = fuxi_clamp8(((-43 * r - 85 * g + 128 * b) >> 8) + 128);
-            uint8_t v8 = fuxi_clamp8(((128 * r - 107 * g - 21 * b) >> 8) + 128);
-            if (step == 4u) {
-                uint32_t y4 = (uint32_t)yv * 0x01010101u;
-                *(uint32_t *)(y0 + ox) = y4;
-                *(uint32_t *)(y0 + yStride + ox) = y4;
-                *(uint32_t *)(y0 + 2 * yStride + ox) = y4;
-                *(uint32_t *)(y0 + 3 * yStride + ox) = y4;
-                uint32_t uv4 = (uint32_t)u8 | ((uint32_t)v8 << 8) | ((uint32_t)u8 << 16) | ((uint32_t)v8 << 24);
-                *(uint32_t *)(uv0 + ox) = uv4;
-                *(uint32_t *)(uv0 + uvStride + ox) = uv4;
-            } else {
-                y0[ox] = yv; y0[ox + 1] = yv;
-                y0[yStride + ox] = yv; y0[yStride + ox + 1] = yv;
-                uv0[ox] = u8; uv0[ox + 1] = v8;
-            }
-        }
+    if (stillOnly || n < 5u || (n % 60u) == 0u) {
+        fuxi_cam_log("isp #%u s=%u m=%u %ux%u->%ux%u z=%.2f still=%d wb=(%.2f,%.2f) af=%u/%d",
+                     n, sensor, gLiveMode, sw, sh, w, h, digitalZoom, (int)stillOnly,
+                     gLiveAwb[sensor].wb[0], gLiveAwb[sensor].wb[2], gLiveAf.pos, (int)gLiveAf.phase);
+    }
+    if (stillOnly) {
+        fuxi_isp_render_still_nv12(src, sw, sh, stride, order, flip180, digitalZoom,
+                                   &gLiveAwb[sensor], yPlane, yStride, uvPlane, uvStride,
+                                   w, h, tenBit, videoRange);
+    } else {
+        fuxi_isp_render_preview_nv12(src, sw, sh, stride, order, flip180, digitalZoom,
+                                     &gLiveAwb[sensor], yPlane, yStride, uvPlane, uvStride,
+                                     w, h, tenBit, videoRange);
     }
 }
 
-static void fuxi_live_fill_nv12_10bit(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride,
-                                      uint32_t w, uint32_t h) {
+static void fuxi_live_fill_bgra_ex(uint8_t *base, size_t stride, uint32_t w, uint32_t h, double digitalZoom) {
     const uint8_t *src = gLiveRawBuf;
-    const FuxiCrop crop = fuxi_center_crop(w,h);
-    uint32_t offsets[4096];
-    uint32_t *map=w<=4096 ? offsets : malloc(sizeof(uint32_t)*w);
-    if(!map) return;
-    for(uint32_t x=0;x<w;++x){
-        uint32_t sx=fuxi_cell509(crop.x,crop.width,x,w);
-        map[x]=(sx>>2)*5u+(sx&3u);
+    const uint32_t sensor = gLiveSensor < 4u ? gLiveSensor : 0u;
+    const FuxiBayerOrder order = fuxi_isp_bayer_for(sensor, gLiveMode);
+    const bool flip180 = (sensor == 0u || sensor == 1u);
+    if (!gLiveAwb[sensor].valid) {
+        fuxi_isp_awb_update(&gLiveAwb[sensor], src, gLiveW, gLiveH, gLiveStride, sensor, order);
     }
-    dispatch_apply(4,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t part){
-    for (uint32_t oy = h*part/4; oy < h*(part+1)/4; ++oy) {
-        uint32_t sy = fuxi_cell509(crop.y,crop.height,oy,h);
-        uint16_t *yRow = (uint16_t *)(yPlane + (size_t)oy * yStride);
-        uint16_t *uvRow = (oy & 1u) == 0 ? (uint16_t *)(uvPlane + (size_t)(oy >> 1) * uvStride) : NULL;
-        for (uint32_t ox = 0; ox < w; ++ox) {
-            size_t offset=map[ox];
-            const uint8_t *top=src+(size_t)sy*gLiveStride+offset;
-            const uint8_t *bottom=top+gLiveStride;
-            FuxiRGB509 rgb=fuxi_rgb509(top[0],top[1],bottom[0],bottom[1]);
-            int b=rgb.b,g=rgb.g,r=rgb.r;
-            uint16_t y8 = fuxi_clamp8((77 * r + 150 * g + 29 * b) >> 8);
-            yRow[ox] = (uint16_t)(y8 << 8);
-            if (uvRow && (ox & 1u) == 0) {
-                uvRow[ox]     = (uint16_t)(fuxi_clamp8(((-43 * r - 85 * g + 128 * b) >> 8) + 128) << 8);
-                uvRow[ox + 1] = (uint16_t)(fuxi_clamp8(((128 * r - 107 * g - 21 * b) >> 8) + 128) << 8);
-            }
-        }
-    }
-    });
-    if(map!=offsets) free(map);
-}
-
-static void fuxi_live_fill_bgra(uint8_t *base, size_t stride, uint32_t w, uint32_t h) {
-    const uint8_t *src = gLiveRawBuf;
-    const FuxiCrop crop = fuxi_center_crop(w,h);
-    for (uint32_t oy = 0; oy < h; ++oy) {
-        uint32_t sy = fuxi_cell509(crop.y,crop.height,oy,h);
-        uint8_t *row = base + (size_t)oy * stride;
-        for (uint32_t ox = 0; ox < w; ++ox) {
-            uint32_t sx = fuxi_cell509(crop.x,crop.width,ox,w);
-            FuxiRGB509 rgb=fuxi_rgb509(fuxi_raw10_8(src,sx,sy),fuxi_raw10_8(src,sx+1,sy),fuxi_raw10_8(src,sx,sy+1),fuxi_raw10_8(src,sx+1,sy+1));
-            int b=rgb.b,g=rgb.g,r=rgb.r;
-            row[ox * 4 + 0] = fuxi_clamp8(b);
-            row[ox * 4 + 1] = fuxi_clamp8(g);
-            row[ox * 4 + 2] = fuxi_clamp8(r);
-            row[ox * 4 + 3] = 255;
-        }
-    }
+    fuxi_isp_render_bgra(src, gLiveW, gLiveH, gLiveStride, order, flip180, digitalZoom,
+                         &gLiveAwb[sensor], base, stride, w, h);
 }
 
 #if __has_feature(ptrauth_calls)
@@ -475,6 +529,7 @@ typedef struct {
     bool isFront;
     bool isUltra;
     bool teleActive;
+    double zoomFactor;
     bool invalidated;
     bool running;
     int32_t formatIndex;
@@ -501,6 +556,9 @@ typedef struct {
     CFTypeRef bufferPools;       /* CFDictionaryRef */
     CFTypeRef stillBufferQueue;  /* CMBufferQueueRef / CFTypeRef */
     CFTypeRef extraProps;        /* CFMutableDictionaryRef */
+    CVPixelBufferPoolRef fallbackPool[2]; /* [0]=PrimaryScaler, [1]=SecondaryScaler bounded uncompressed 420v pool */
+    uint32_t fallbackW[2];
+    uint32_t fallbackH[2];
     void *queue;                 /* retained dispatch_queue_t via CFBridgingRetain */
     void *timer;                 /* retained dispatch_source_t via CFBridgingRetain */
 } FuxiStreamStorage;
@@ -511,7 +569,7 @@ static void fuxi_retime_locked(FuxiStreamStorage *st) {
     if (st->isFront && rate > 30) rate = 30;
     uint64_t ns = (uint64_t)(1000000000.0 / rate);
     dispatch_source_set_timer((__bridge dispatch_source_t)st->timer,
-                              dispatch_time(DISPATCH_TIME_NOW, ns), ns, ns/10);
+                              dispatch_time(DISPATCH_TIME_NOW, ns), ns, ns/20);
 }
 
 
@@ -588,8 +646,8 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @(FUXI_PIXFMT_420V),
         @(FUXI_PIXFMT_BGRA),
     ];
-    if (!isFront && spec != kFuxiBackFormats && spec->maxFps <= 60)
-        videoPixfmts = [videoPixfmts arrayByAddingObject:@(FUXI_PIXFMT_X420)];
+    /* Keep 8-bit 420v/420f for SDR 1080p/4K 30/60fps so QcomIris NV12 hardware encoder matches 1:1
+     * without triggering VTPixelBlitterColorHandlingOptimized_setup x420->420v crash. */
     NSArray<NSNumber *> *rawPixfmts = @[
         @(FUXI_PIXFMT_BXC8),
         @(FUXI_PIXFMT_BGG4),
@@ -617,7 +675,7 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
             @"height": @(outH),
         },
         @"MinScaleFactor": @1.0,
-        @"MaxScaleFactor": @16.0,
+        @"MaxScaleFactor": @30.0,
         @"MaxDownscaleFactor": @16.0,
         @"SupportedPixelFormats": videoPixfmts,
         @"StabilizationSupported": @NO,
@@ -767,6 +825,15 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"MaxExposureDuration": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"ExposureMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"FocusMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"FocusPosition": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"LensPosition": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"ManualFocusNow": fuxi_prop_desc(@"Number", @"WriteOnly"),
+        @"AutoFocusNow": fuxi_prop_desc(@"Number", @"WriteOnly"),
+        @"ContinuousAutoFocusNow": fuxi_prop_desc(@"Number", @"WriteOnly"),
+        @"FocusNow": fuxi_prop_desc(@"Number", @"WriteOnly"),
+        @"PeakTrackingFocusNow": fuxi_prop_desc(@"Number", @"WriteOnly"),
+        @"LockAFNow": fuxi_prop_desc(@"Boolean", @"WriteOnly"),
+        @"AFWindowParams": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"WhiteBalanceMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"FlashMode": fuxi_prop_desc(@"String", @"ReadWrite"),
         @"AEStability": fuxi_prop_desc(@"Number", @"ReadWrite"),
@@ -797,6 +864,12 @@ static NSMutableDictionary *fuxi_make_frame_metadata(const FuxiStreamStorage *st
     size_t width = pb ? CVPixelBufferGetWidth(pb) : (size_t)(spec->fesW ?: spec->sensorW);
     size_t height = pb ? CVPixelBufferGetHeight(pb) : (size_t)(spec->fesH ?: spec->sensorH);
     NSDictionary *unitRect = @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 };
+    uint32_t afPos10 = gLiveAf.pos;
+    uint32_t afPos8 = (afPos10 >> 2) & 0xffu;
+    double lensPos = (double)afPos10 / 1023.0;
+    BOOL afStable = (gLiveAf.phase == FUXI_AF_WATCH || gLiveAf.locked) ? YES : NO;
+    int afStatus = afStable ? 4 : 1;
+    double zReport = st->zoomFactor >= 1.0 ? st->zoomFactor : 1.0;
     return [NSMutableDictionary dictionaryWithDictionary:@{
         @"PortType": (__bridge NSString *)st->portType,
         @"SensorID": isFront ? @0x0914 : (st->isUltra ? @0x0972 : @0x0904),
@@ -806,18 +879,21 @@ static NSMutableDictionary *fuxi_make_frame_metadata(const FuxiStreamStorage *st
         @"FinalCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
         @"TotalSensorCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
         @"ValidBufferRect": [@{@"X":@0, @"Y":@0, @"Width":@(width), @"Height":@(height)} mutableCopy],
-        @"ExposureTime": @(1.0 / 30.0),
+        @"ZoomFactor": @(zReport),
+        @"ExposureTime": @(1.0 / (maxFps > 0.0 ? maxFps : 30.0)),
         @"CurrentFrameRate": @(maxFps > 0.0 ? maxFps : 30.0),
         @"Gain": @1.0,
         @"NormalizedSNR": @25.0,
         @"LuxLevel": @500,
-        @"FocalLenIn35mmFilm": isFront ? @23 : (st->isUltra ? @13 : @26),
+        @"FocalLenIn35mmFilm": isFront ? @23 : (st->isUltra ? @13 : (st->teleActive ? @75 : @26)),
         @"Timestamp": @(tsNs),
         @"FrameCount": @(frameNum),
-        @"FocusPosition": @128,
-        @"CurrentFocusPosition": @128,
+        @"FocusPosition": @(afPos8),
+        @"CurrentFocusPosition": @(afPos8),
+        @"LensPosition": @(lensPos),
+        @"AFStatus": @(afStatus),
         @"AEStable": @YES,
-        @"AFStable": @YES,
+        @"AFStable": @(afStable),
         @"AWBStable": @YES,
     }];
 }
@@ -994,7 +1070,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
              * allocations so slow software BWPixelTransferNode scaling can never grow
              * cameracaptured into a Jetsam OOM storm, and NEVER fall back to unpooled
              * CVPixelBufferCreate() for preview frames. */
-            NSUInteger maxBufs = 4u;
+            NSUInteger maxBufs = 8u;
             CFDictionaryRef poolAttrs = CVPixelBufferPoolGetAttributes(pool);
             if (poolAttrs) {
                 id minObj = ((__bridge NSDictionary *)poolAttrs)[(__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey];
@@ -1003,12 +1079,65 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                     if (minCount > maxBufs) maxBufs = minCount;
                 }
             }
-            if (maxBufs > 6u) maxBufs = 6u;
+            NSUInteger capBufs = st->recordingInProgress ? 12u : 8u;
+            if (maxBufs > capBufs) maxBufs = capBufs;
             NSDictionary *aux = @{
                 (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(maxBufs),
             };
             cr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
                 kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)aux, &pb);
+            if ((cr != kCVReturnSuccess || !pb) && cr != kCVReturnWouldExceedAllocationThreshold) {
+                /* Graph pool uses compressed pixel format (e.g. '|xv0' -> -6680) unsupported on Adreno.
+                 * Fall back to a strictly bounded uncompressed 420v CVPixelBufferPool (1:1 for QcomIris). */
+                uint32_t fbW = width, fbH = height;
+                CFDictionaryRef pbAttrs = CVPixelBufferPoolGetPixelBufferAttributes(pool);
+                if (pbAttrs) {
+                    NSDictionary *pbd = (__bridge NSDictionary *)pbAttrs;
+                    id pw = pbd[(__bridge NSString *)kCVPixelBufferWidthKey];
+                    id ph = pbd[(__bridge NSString *)kCVPixelBufferHeightKey];
+                    if ([pw respondsToSelector:@selector(unsignedIntValue)] && [pw unsignedIntValue] >= 64)
+                        fbW = [pw unsignedIntValue];
+                    if ([ph respondsToSelector:@selector(unsignedIntValue)] && [ph unsignedIntValue] >= 64)
+                        fbH = [ph unsignedIntValue];
+                }
+                int slot = (outputID && [outputID isEqualToString:@"SecondaryScaler"]) ? 1 : 0;
+                os_unfair_lock_lock(&st->lock);
+                if (!st->fallbackPool[slot] || st->fallbackW[slot] != fbW || st->fallbackH[slot] != fbH) {
+                    if (st->fallbackPool[slot]) {
+                        CVPixelBufferPoolRelease(st->fallbackPool[slot]);
+                        st->fallbackPool[slot] = NULL;
+                    }
+                    NSDictionary *pAttrs = @{
+                        (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @(capBufs),
+                    };
+                    NSDictionary *bAttrs = @{
+                        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(FUXI_PIXFMT_420V),
+                        (__bridge NSString *)kCVPixelBufferWidthKey: @(fbW),
+                        (__bridge NSString *)kCVPixelBufferHeightKey: @(fbH),
+                        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+                    };
+                    CVPixelBufferPoolRef newPool = NULL;
+                    if (CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                                (__bridge CFDictionaryRef)pAttrs,
+                                                (__bridge CFDictionaryRef)bAttrs,
+                                                &newPool) == kCVReturnSuccess && newPool) {
+                        st->fallbackPool[slot] = newPool;
+                        st->fallbackW[slot] = fbW;
+                        st->fallbackH[slot] = fbH;
+                    }
+                }
+                CVPixelBufferPoolRef fbPool = st->fallbackPool[slot] ? CVPixelBufferPoolRetain(st->fallbackPool[slot]) : NULL;
+                os_unfair_lock_unlock(&st->lock);
+                if (fbPool) {
+                    NSDictionary *fbAux = @{
+                        (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(capBufs),
+                    };
+                    cr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                        kCFAllocatorDefault, fbPool, (__bridge CFDictionaryRef)fbAux, &pb);
+                    CVPixelBufferPoolRelease(fbPool);
+                }
+            }
             if (cr != kCVReturnSuccess || !pb) {
                 uint64_t drops = __atomic_add_fetch(&st->poolDrops, 1ULL, __ATOMIC_RELAXED);
                 if (drops == 1ULL || (drops % 300ULL) == 0ULL) {
@@ -1055,10 +1184,12 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
     os_unfair_lock_lock(&st->lock);
     bool active = !st->invalidated && (stillOnly || st->running);
     bool tele = st->teleActive;
+    double streamZoom = st->zoomFactor >= 1.0 ? st->zoomFactor : 1.0;
     double rate = st->maxFps < st->maxAllowedFps ? st->maxFps : st->maxAllowedFps;
     os_unfair_lock_unlock(&st->lock);
     const uint32_t sensor = st->isFront ? 1u : (st->isUltra ? 2u : (tele ? 3u : 0u));
     const uint32_t mode = (!st->isFront && rate > 30.0) ? 1u : (sensor == 2 ? 2u : 0u);
+    const double digitalZoom = tele ? ((streamZoom / 3.2 > 1.0) ? (streamZoom / 3.2) : 1.0) : streamZoom;
     if (active) fuxi_live_ensure_started(sensor, mode);
     if (!active || !gLiveRawBuf || gLiveSensor != sensor || gLiveMode != mode) {
         os_unfair_lock_unlock(&gLiveLock);
@@ -1074,18 +1205,18 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
             uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb,1);
             size_t ys=CVPixelBufferGetBytesPerRowOfPlane(pb,0), uvs=CVPixelBufferGetBytesPerRowOfPlane(pb,1);
             bool ten = fuxi_camera_is_10bit_biplanar(actualFmt);
+            bool videoRange = (actualFmt == FUXI_PIXFMT_420V || actualFmt == FUXI_PIXFMT_X420 || actualFmt == FUXI_PIXFMT_X422);
             size_t row = (size_t)actualW * (ten ? 2 : 1);
             if (y && uv && ys >= row && uvs >= row &&
                 (ten || actualFmt == FUXI_PIXFMT_420F || actualFmt == FUXI_PIXFMT_420V)) {
-                if (ten) fuxi_live_fill_nv12_10bit(y,ys,uv,uvs,actualW,actualH);
-                else fuxi_live_fill_nv12(y,ys,uv,uvs,actualW,actualH);
+                fuxi_live_fill_nv12_ex(y, ys, uv, uvs, actualW, actualH, digitalZoom, stillOnly, ten, videoRange);
                 filled = true;
             }
         } else if (actualFmt == FUXI_PIXFMT_BGRA) {
             uint8_t *base = CVPixelBufferGetBaseAddress(pb);
             size_t pitch = CVPixelBufferGetBytesPerRow(pb);
             if (base && pitch >= (size_t)actualW*4) {
-                fuxi_live_fill_bgra(base,pitch,actualW,actualH);
+                fuxi_live_fill_bgra_ex(base, pitch, actualW, actualH, digitalZoom);
                 filled = true;
             }
         }
@@ -1353,6 +1484,9 @@ static void fuxi_stream_finalize(FuxiBaseObjectRef obj) {
     if (st->bufferPools) { CFRelease(st->bufferPools); st->bufferPools = NULL; }
     if (st->stillBufferQueue) { CFRelease(st->stillBufferQueue); st->stillBufferQueue = NULL; }
     if (st->extraProps) { CFRelease(st->extraProps); st->extraProps = NULL; }
+    for (int i = 0; i < 2; ++i) {
+        if (st->fallbackPool[i]) { CVPixelBufferPoolRelease(st->fallbackPool[i]); st->fallbackPool[i] = NULL; }
+    }
     if (st->queue) {
         dispatch_queue_t q = (dispatch_queue_t)CFBridgingRelease(st->queue);
         st->queue = NULL;
@@ -1524,7 +1658,11 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             val = CFBridgingRetain(@(st->maxFps));
         }
     } else if ([k isEqualToString:@"MaxZoomFactor"]) {
-        val = CFBridgingRetain(@16.0);
+        val = CFBridgingRetain(st->isFront ? @8.0 : @30.0);
+    } else if ([k isEqualToString:@"FocusPosition"]) {
+        val = CFBridgingRetain(@((gLiveAf.pos >> 2) & 0xffu));
+    } else if ([k isEqualToString:@"LensPosition"]) {
+        val = CFBridgingRetain(@((double)gLiveAf.pos / 1023.0));
     } else if ([k isEqualToString:@"CameraChannelIndex"]) {
         val = CFBridgingRetain(st->isFront ? @1 : (st->isUltra ? @2 : @0));
     } else if ([k isEqualToString:@"MaxExposureDuration"]) {
@@ -1904,6 +2042,68 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
         if (value && [(__bridge id)value respondsToSelector:@selector(boolValue)]) {
             st->multiOutputEnabled = [(__bridge id)value boolValue];
         }
+    } else if ([k isEqualToString:@"ManualFocusNow"] ||
+               [k isEqualToString:@"FocusPosition"] ||
+               [k isEqualToString:@"LensPosition"]) {
+        double pVal = -1.0;
+        id vObj = (__bridge id)value;
+        if ([vObj isKindOfClass:NSNumber.class]) {
+            pVal = [(NSNumber *)vObj doubleValue];
+        } else if ([vObj isKindOfClass:NSDictionary.class]) {
+            NSDictionary *d = (NSDictionary *)vObj;
+            NSNumber *n = d[@"LensPosition"] ?: d[@"FocusPosition"] ?: d[@"Position"];
+            if ([n isKindOfClass:NSNumber.class]) pVal = n.doubleValue;
+        }
+        if (pVal >= 0.0) {
+            uint32_t pos10 = (pVal <= 1.0) ? (uint32_t)(pVal * 1023.0 + 0.5)
+                           : ((pVal <= 255.0) ? (uint32_t)(pVal * 4.0) : (uint32_t)pVal);
+            if (pos10 > 1023u) pos10 = 1023u;
+            gLiveAf.locked = true;
+            gLiveAf.phase = FUXI_AF_WATCH;
+            gLiveAf.pos = pos10;
+            fuxi_live_set_focus_pos(pos10);
+            fuxi_cam_log("ManualFocus(%s) val=%.3f -> pos10=%u", k.UTF8String, pVal, pos10);
+        }
+    } else if ([k isEqualToString:@"LockAFNow"]) {
+        gLiveAf.locked = true;
+        gLiveAf.phase = FUXI_AF_WATCH;
+        fuxi_cam_log("LockAFNow pos=%u", gLiveAf.pos);
+    } else if ([k isEqualToString:@"AutoFocusNow"] ||
+               [k isEqualToString:@"ContinuousAutoFocusNow"] ||
+               [k isEqualToString:@"FocusNow"] ||
+               [k isEqualToString:@"PeakTrackingFocusNow"]) {
+        gLiveAf.locked = false;
+        gLiveAf.triggerNow = true;
+        gLiveAf.phase = FUXI_AF_SWEEP;
+        fuxi_cam_log("%s -> trigger AF sweep", k.UTF8String);
+    } else if ([k isEqualToString:@"AFWindowParams"]) {
+        id vObj = (__bridge id)value;
+        NSDictionary *win = nil;
+        if ([vObj isKindOfClass:NSArray.class] && [(NSArray *)vObj count] > 0) {
+            id first = [(NSArray *)vObj objectAtIndex:0];
+            if ([first isKindOfClass:NSDictionary.class]) win = (NSDictionary *)first;
+        } else if ([vObj isKindOfClass:NSDictionary.class]) {
+            win = (NSDictionary *)vObj;
+        }
+        if (win) {
+            NSNumber *hs = win[@"hStart"] ?: win[@"X"] ?: win[@"x"];
+            NSNumber *vs = win[@"vStart"] ?: win[@"Y"] ?: win[@"y"];
+            NSNumber *ww = win[@"width"]  ?: win[@"Width"] ?: win[@"w"];
+            NSNumber *hh = win[@"height"] ?: win[@"Height"] ?: win[@"h"];
+            if (hs && vs && ww && hh) {
+                double scale = (ww.doubleValue > 1.5 || hh.doubleValue > 1.5) ? 1000.0 : 1.0;
+                double rx = hs.doubleValue / scale, ry = vs.doubleValue / scale;
+                double rw = ww.doubleValue / scale, rh = hh.doubleValue / scale;
+                if (rw < 0.1) rw = 0.1; if (rh < 0.1) rh = 0.1;
+                if (rx < 0.0) rx = 0.0; if (ry < 0.0) ry = 0.0;
+                if (rx + rw > 1.0) rx = 1.0 - rw;
+                if (ry + rh > 1.0) ry = 1.0 - rh;
+                gLiveAf.roiX = rx; gLiveAf.roiY = ry; gLiveAf.roiW = rw; gLiveAf.roiH = rh;
+                gLiveAf.locked = false;
+                gLiveAf.triggerNow = true;
+                fuxi_cam_log("AFWindowParams roi=(%.2f,%.2f %.2fx%.2f) -> AF sweep", rx, ry, rw, rh);
+            }
+        }
     } else if ([k isEqualToString:@"SensorRawOutputBufferPool"] ||
                [k isEqualToString:@"SensorRawOutputBufferPools"] ||
                [k isEqualToString:@"SensorRawOutputRetainedBufferCount"] ||
@@ -1926,11 +2126,26 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                [k isEqualToString:@"HistogramParams"] ||
                [k isEqualToString:@"VideoStabilizationStrength"] ||
                [k isEqualToString:@"FrameMetadataEnabled"]) {
-        if (!st->isFront && !st->isUltra && [k isEqualToString:@"ZoomFactor"]) {
+        if ([k isEqualToString:@"ZoomFactor"]) {
             double z = [(__bridge id)value isKindOfClass:NSNumber.class] ?
                        [(__bridge NSNumber *)value doubleValue] : 1.0;
-            // Keep the lens stable while the dial settles at the optical transition.
-            st->teleActive = z >= (st->teleActive ? 3.05 : 3.2);
+            if (z < 1.0) z = 1.0;
+            if (z > 30.0) z = 30.0;
+            st->zoomFactor = z;
+            if (!st->isFront && !st->isUltra) {
+                // Keep the lens stable while the dial settles at the 3.2x optical transition.
+                st->teleActive = z >= (st->teleActive ? 3.05 : 3.2);
+            }
+        } else if ([k isEqualToString:@"FocusMode"]) {
+            int fm = [(__bridge id)value isKindOfClass:NSNumber.class] ? [(__bridge NSNumber *)value intValue] : 2;
+            if (fm == 0) {
+                gLiveAf.locked = true;
+                gLiveAf.phase = FUXI_AF_WATCH;
+            } else {
+                gLiveAf.locked = false;
+                gLiveAf.triggerNow = true;
+            }
+            fuxi_cam_log("FocusMode=%d locked=%d", fm, (int)gLiveAf.locked);
         }
         if (!st->extraProps) {
             st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
@@ -2001,7 +2216,7 @@ static OSStatus fuxi_stream_start(FuxiBaseObjectRef obj) {
     st->running = true;
     dispatch_queue_t q = (__bridge dispatch_queue_t)st->queue;
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, intervalNs, intervalNs / 10);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, intervalNs, intervalNs / 20);
     dispatch_source_set_event_handler(timer, ^{
         fuxi_deliver_frame(st, false, nil);
     });
@@ -2589,7 +2804,186 @@ static bool fuxi_prefs_source_is_vcp(id src) {
  * CoreFoundation's internal CFPrefsSource / _CFXPreferences ObjC entrypoints in-process
  * and serve static compile-time non-tagged CFSTR("config") -> FUXI_VCP_HEVC_CFG_PATH so
  * VCPHEVC enables 8-thread WPP + fast RDO (~8.3s -> ~1s for 4032x3024 HEIC stills). */
+static bool fuxi_is_compressed_yuv_fourcc(uint32_t pf) {
+    uint8_t top = (uint8_t)((pf >> 24) & 0xffu);
+    /* Apple lossy/lossless compressed YUV pixel formats: '|xv0', '|xf0', '&8v0', '&8f0', '<8v0', etc. */
+    return (top == '|' || top == '&' || top == '<' || top == '>');
+}
+
+static void (*gOrigSetSupportedPixFmts)(id, SEL, NSArray *);
+static void fuxi_hook_set_supported_pixfmts(id self, SEL _cmd, NSArray *fmts) {
+    if ([fmts isKindOfClass:NSArray.class] && fmts.count > 0) {
+        bool hasComp = false;
+        for (id obj in fmts) {
+            if ([obj respondsToSelector:@selector(unsignedIntValue)] &&
+                fuxi_is_compressed_yuv_fourcc([obj unsignedIntValue])) {
+                hasComp = true;
+                break;
+            }
+        }
+        if (hasComp) {
+            NSMutableArray *clean = [NSMutableArray arrayWithCapacity:fmts.count];
+            for (id obj in fmts) {
+                if ([obj respondsToSelector:@selector(unsignedIntValue)] &&
+                    fuxi_is_compressed_yuv_fourcc([obj unsignedIntValue])) {
+                    continue;
+                }
+                [clean addObject:obj];
+            }
+            if (clean.count == 0) {
+                [clean addObject:@(FUXI_PIXFMT_420V)];
+            }
+            fmts = clean;
+        }
+    }
+    gOrigSetSupportedPixFmts(self, _cmd, fmts);
+}
+
+static NSDictionary *(*gOrigBWVFPixelBufferAttrs)(id, SEL);
+static NSDictionary *fuxi_hook_bwvf_pb_attrs(id self, SEL _cmd) {
+    NSDictionary *d = gOrigBWVFPixelBufferAttrs(self, _cmd);
+    if ([d isKindOfClass:NSDictionary.class]) {
+        id pfObj = d[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey];
+        if ([pfObj respondsToSelector:@selector(unsignedIntValue)] &&
+            fuxi_is_compressed_yuv_fourcc([pfObj unsignedIntValue])) {
+            NSMutableDictionary *md = [d mutableCopy];
+            md[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey] = @(FUXI_PIXFMT_420V);
+            return md;
+        }
+    }
+    return d;
+}
+
+static id (*gOrigInitWithPBAttrs)(id, SEL, NSDictionary *);
+static id fuxi_hook_init_with_pb_attrs(id self, SEL _cmd, NSDictionary *attrs) {
+    if ([attrs isKindOfClass:NSDictionary.class]) {
+        id pfObj = attrs[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey];
+        if ([pfObj respondsToSelector:@selector(unsignedIntValue)] &&
+            fuxi_is_compressed_yuv_fourcc([pfObj unsignedIntValue])) {
+            NSMutableDictionary *md = [attrs mutableCopy];
+            md[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey] = @(FUXI_PIXFMT_420V);
+            attrs = md;
+        }
+    }
+    return gOrigInitWithPBAttrs(self, _cmd, attrs);
+}
+
+static void (*gOrigPTNSetOutPixFmt)(id, SEL, uint32_t);
+static void fuxi_hook_ptn_set_out_pixfmt(id self, SEL _cmd, uint32_t pf) {
+    if (fuxi_is_compressed_yuv_fourcc(pf)) {
+        fuxi_cam_log("BWPixelTransferNode(%s) setOutputPixelFormat: 0x%08x -> 420v",
+                     ([self respondsToSelector:@selector(name)] && [[self name] isKindOfClass:NSString.class])
+                         ? ((NSString *)[self name]).UTF8String : "?",
+                     pf);
+        pf = FUXI_PIXFMT_420V;
+    }
+    gOrigPTNSetOutPixFmt(self, _cmd, pf);
+}
+
+static void (*gOrigPTNSetCropMode)(id, SEL, int);
+static void fuxi_hook_ptn_set_crop_mode(id self, SEL _cmd, int mode) {
+    if (mode == 1) {
+        NSString *nm = [self respondsToSelector:@selector(name)] ? [self name] : nil;
+        if ([nm isKindOfClass:NSString.class] && [nm containsString:@"Movie"]) {
+            fuxi_cam_log("BWPixelTransferNode(%s) setCropMode: 1 -> 0 (full frame)", nm.UTF8String);
+            mode = 0;
+        }
+    }
+    gOrigPTNSetCropMode(self, _cmd, mode);
+}
+
+static void (*gOrigPTNRender)(id, SEL, CMSampleBufferRef, id);
+static void fuxi_hook_ptn_render(id self, SEL _cmd, CMSampleBufferRef sb, id input) {
+    NSString *nm = [self respondsToSelector:@selector(name)] ? [self name] : nil;
+    if ([nm isKindOfClass:NSString.class] && [nm containsString:@"Movie"]) {
+        static uint32_t sMoviePtnCnt = 0;
+        uint32_t n = ++sMoviePtnCnt;
+        if (n <= 3 || (n % 300) == 0) {
+            CVImageBufferRef ib = sb ? CMSampleBufferGetImageBuffer(sb) : NULL;
+            uint32_t pf = ib ? (uint32_t)CVPixelBufferGetPixelFormatType(ib) : 0;
+            size_t iw = ib ? CVPixelBufferGetWidth(ib) : 0;
+            size_t ih = ib ? CVPixelBufferGetHeight(ib) : 0;
+            unsigned long ow = [self respondsToSelector:@selector(outputWidth)]
+                ? ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputWidth")) : 0;
+            unsigned long oh = [self respondsToSelector:@selector(outputHeight)]
+                ? ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputHeight")) : 0;
+            uint32_t opf = [self respondsToSelector:@selector(outputPixelFormat)]
+                ? ((uint32_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputPixelFormat")) : 0;
+            fuxi_cam_log("MOVIE-PTN(%s) #%u in=%zux%zu pf=0x%08x -> out=%lux%lu opf=0x%08x",
+                         nm.UTF8String, n, iw, ih, pf, ow, oh, opf);
+        }
+    }
+    gOrigPTNRender(self, _cmd, sb, input);
+}
+
+static void (*gOrigCompRender)(id, SEL, CMSampleBufferRef, id);
+static void fuxi_hook_comp_render(id self, SEL _cmd, CMSampleBufferRef sb, id input) {
+    static uint32_t sCompCnt = 0;
+    uint32_t n = ++sCompCnt;
+    if (n <= 3 || (n % 300) == 0) {
+        CVImageBufferRef ib = sb ? CMSampleBufferGetImageBuffer(sb) : NULL;
+        uint32_t pf = ib ? (uint32_t)CVPixelBufferGetPixelFormatType(ib) : 0;
+        size_t iw = ib ? CVPixelBufferGetWidth(ib) : 0;
+        size_t ih = ib ? CVPixelBufferGetHeight(ib) : 0;
+        fuxi_cam_log("MOVIE-COMP #%u in=%zux%zu pf=0x%08x", n, iw, ih, pf);
+    }
+    gOrigCompRender(self, _cmd, sb, input);
+}
+
+static void fuxi_install_uncompressed_format_hooks(void) {
+    unsigned hooked = 0;
+    Class reqCls = objc_getClass("BWVideoFormatRequirements");
+    if (reqCls) {
+        Method m = class_getInstanceMethod(reqCls, sel_registerName("setSupportedPixelFormats:"));
+        if (m) {
+            gOrigSetSupportedPixFmts = (void (*)(id, SEL, NSArray *))method_setImplementation(m, (IMP)fuxi_hook_set_supported_pixfmts);
+            ++hooked;
+        }
+        Method mInit = class_getInstanceMethod(reqCls, sel_registerName("initWithPixelBufferAttributes:"));
+        if (mInit) {
+            gOrigInitWithPBAttrs = (id (*)(id, SEL, NSDictionary *))method_setImplementation(mInit, (IMP)fuxi_hook_init_with_pb_attrs);
+            ++hooked;
+        }
+    }
+    Class vfCls = objc_getClass("BWVideoFormat");
+    if (vfCls) {
+        Method m = class_getInstanceMethod(vfCls, sel_registerName("pixelBufferAttributes"));
+        if (m) {
+            gOrigBWVFPixelBufferAttrs = (NSDictionary *(*)(id, SEL))method_setImplementation(m, (IMP)fuxi_hook_bwvf_pb_attrs);
+            ++hooked;
+        }
+    }
+    Class ptnCls = objc_getClass("BWPixelTransferNode");
+    if (ptnCls) {
+        Method mPf = class_getInstanceMethod(ptnCls, sel_registerName("setOutputPixelFormat:"));
+        if (mPf) {
+            gOrigPTNSetOutPixFmt = (void (*)(id, SEL, uint32_t))method_setImplementation(mPf, (IMP)fuxi_hook_ptn_set_out_pixfmt);
+            ++hooked;
+        }
+        Method mCrop = class_getInstanceMethod(ptnCls, sel_registerName("setCropMode:"));
+        if (mCrop) {
+            gOrigPTNSetCropMode = (void (*)(id, SEL, int))method_setImplementation(mCrop, (IMP)fuxi_hook_ptn_set_crop_mode);
+            ++hooked;
+        }
+        Method mRen = class_getInstanceMethod(ptnCls, sel_registerName("renderSampleBuffer:forInput:"));
+        if (mRen) {
+            gOrigPTNRender = (void (*)(id, SEL, CMSampleBufferRef, id))method_setImplementation(mRen, (IMP)fuxi_hook_ptn_render);
+            ++hooked;
+        }
+    }
+    Class compCls = objc_getClass("BWVideoCompressorNode");
+    if (compCls) {
+        Method mComp = class_getInstanceMethod(compCls, sel_registerName("renderSampleBuffer:forInput:"));
+        if (mComp) {
+            gOrigCompRender = (void (*)(id, SEL, CMSampleBufferRef, id))method_setImplementation(mComp, (IMP)fuxi_hook_comp_render);
+            ++hooked;
+        }
+    }
+    fuxi_cam_log("installed uncompressed 420v & MovieFile hooks (%u/7)", hooked);
+}
+
 static void fuxi_install_vcphevc_config_hooks(void) {
+    fuxi_install_uncompressed_format_hooks();
     if (!fuxi_vcp_cfg_ready()) {
         fuxi_cam_log("VCPHEVC config absent at %s (using slow encoder defaults)", FUXI_VCP_HEVC_CFG_PATH);
         return;

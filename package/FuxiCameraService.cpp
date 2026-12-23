@@ -17,6 +17,8 @@ volatile int32_t native_camera_service[4];
 IOBufferMemoryDescriptor *fuxi_cam_get_dma_buf(void);
 int fuxi_cam_stream_start(uint32_t sensorId, uint32_t modeId, uint32_t *outW, uint32_t *outH, uint32_t *outStride);
 int fuxi_cam_stream_stop(void);
+int fuxi_cam_set_focus(uint32_t pos);
+int fuxi_cam_get_focus(uint32_t *outTarget, uint32_t *outCurrent, uint32_t *outHall, uint32_t *outSupported);
 }
 
 class FuxiCameraUserClient : public IOUserClient {
@@ -47,6 +49,22 @@ public:
         }
         if (selector == 1) {
             fuxi_cam_stream_stop();
+            return kIOReturnSuccess;
+        }
+        if (selector == 2) {
+            uint32_t pos = (args && args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : 512u;
+            return (fuxi_cam_set_focus(pos) == 0) ? kIOReturnSuccess : kIOReturnUnsupported;
+        }
+        if (selector == 3) {
+            uint32_t tgt = 0, cur = 0, hall = 0, sup = 0;
+            fuxi_cam_get_focus(&tgt, &cur, &hall, &sup);
+            if (args && args->scalarOutput && args->scalarOutputCount >= 4) {
+                args->scalarOutput[0] = tgt;
+                args->scalarOutput[1] = cur;
+                args->scalarOutput[2] = hall;
+                args->scalarOutput[3] = sup;
+                args->scalarOutputCount = 4;
+            }
             return kIOReturnSuccess;
         }
         return kIOReturnBadArgument;

@@ -514,6 +514,14 @@ write_programs(void)
 	for (int i = 0; i < names.count && used < sizeof(text) - MAX_NAME - 3; i++) {
 		used += (size_t)snprintf(text + used, sizeof(text) - used, "%s\n", names.name[i]);
 	}
+	/* Always push kern.fuxi_tweak_procs on every boot even if LIST is unchanged on disk */
+	{
+		char sysbuf[1024];
+		size_t slen = used < sizeof(sysbuf) - 1 ? used : sizeof(sysbuf) - 1;
+		memcpy(sysbuf, text, slen);
+		sysbuf[slen] = '\0';
+		(void)sysctlbyname("kern.fuxi_tweak_procs", NULL, NULL, sysbuf, slen + 1);
+	}
 	/* the same as before: nothing written (the file is read by init only) */
 	if ((fd = open(LIST, O_RDONLY)) >= 0) {
 		had = read(fd, old, sizeof(old));
@@ -538,13 +546,6 @@ write_programs(void)
 		say("%s: %s", LIST, strerror(errno));
 		unlink(temp);
 		return;
-	}
-	{
-		char sysbuf[1024];
-		size_t slen = used < sizeof(sysbuf) - 1 ? used : sizeof(sysbuf) - 1;
-		memcpy(sysbuf, text, slen);
-		sysbuf[slen] = '\0';
-		(void)sysctlbyname("kern.fuxi_tweak_procs", NULL, NULL, sysbuf, slen + 1);
 	}
 	{
 		char shown[1024] = "";

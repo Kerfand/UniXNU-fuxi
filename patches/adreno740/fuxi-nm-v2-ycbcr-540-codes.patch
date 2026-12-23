@@ -1,0 +1,86 @@
+--- backup/cam723/NativeAdrenoMetalV2.mm	2026-12-23 02:54:52
++++ work/ref/foxnm/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-23 03:27:11
+@@ -2518,7 +2518,8 @@
+     uint64_t p1Rel, size_t p1Bpr, size_t p1Height,
+     uint8_t *dstBase, uint32_t dstBpr, uint64_t dstBufSize) {
+     if (!surfBase || !dstBase || width == 0u || height == 0u || p0Height == 0u || p1Height == 0u) return NO;
+-    const BOOL is10Bit = (mode == 3u || mode == 4u);
++    const BOOL isRawCodes = (mode == 5u || mode == 6u);
++    const BOOL is10Bit = (mode == 3u || mode == 4u || mode == 6u);
+     const BOOL isFull = (mode == 2u || mode == 4u);
+     const size_t p0RowMin = (size_t)width * (is10Bit ? 2u : 1u);
+     const uint32_t uvW = (width + 1u) >> 1u;
+@@ -2561,9 +2562,36 @@
+         const uint8_t *yRow = yPlane + (size_t)y * p0Bpr;
+         const uint8_t *uvRow = uvPlane + (size_t)(y >> 1u) * p1Bpr;
+         uint8_t *dst = dstBase + (size_t)y * (size_t)dstBpr;
+-        if (!is10Bit) {
++        if (isRawCodes && !is10Bit) {
++            // MTLPixelFormatRGB8_420_2P (540): CoreAnimation / VideoToolbox shaders sample
++            // unconverted planes as (.r=Cr, .g=Y, .b=Cb, .a=1.0) and apply their own matrix.
+             uint32_t x = 0u;
+             for (; x + 1u < width; x += 2u) {
++                const uint8_t cb = uvRow[x];
++                const uint8_t cr = uvRow[x + 1u];
++                uint8_t *p = dst + (size_t)x * 4u;
++                p[0] = cr; p[1] = yRow[x];      p[2] = cb; p[3] = 255u;
++                p[4] = cr; p[5] = yRow[x + 1u]; p[6] = cb; p[7] = 255u;
++            }
++            if (x < width) {
++                const uint8_t *uv = uvRow + ((x >> 1u) * 2u);
++                uint8_t *p = dst + (size_t)x * 4u;
++                p[0] = uv[1]; p[1] = yRow[x]; p[2] = uv[0]; p[3] = 255u;
++            }
++        } else if (isRawCodes && is10Bit) {
++            const uint16_t *yRow16 = (const uint16_t *)yRow;
++            const uint16_t *uvRow16 = (const uint16_t *)uvRow;
++            for (uint32_t x = 0u; x < width; ++x) {
++                const uint32_t uvIdx = (x >> 1u) * 2u;
++                uint8_t *p = dst + (size_t)x * 4u;
++                p[0] = (uint8_t)(uvRow16[uvIdx + 1u] >> 8);
++                p[1] = (uint8_t)(yRow16[x] >> 8);
++                p[2] = (uint8_t)(uvRow16[uvIdx] >> 8);
++                p[3] = 255u;
++            }
++        } else if (!is10Bit) {
++            uint32_t x = 0u;
++            for (; x + 1u < width; x += 2u) {
+                 const uint8_t *uv = uvRow + x;
+                 const int32_t cb = (int32_t)uv[0] - 128;
+                 const int32_t cr = (int32_t)uv[1] - 128;
+@@ -33834,16 +33862,15 @@
+                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
+     }
+     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
+-    // Distinguish unconverted YCbCr code formats (RGB8_420_2P=540, RGB10_420_2P=543 -> hardware
+-    // 2-plane TPL1 with (Cr,Y,Cb,1) swizzle) from converted RGB/sRGB YCbCr formats (Invalid=0,
+-    // YCBCR8_420_2P=500, YCBCR10_420_2P=505, YCBCR8_420_2P_sRGB=520, YCBCR10_420_2P_sRGB=525 ->
+-    // RGBA8/RGBA8_sRGB converted shadow) vs explicit single-plane R8/RG8 views.
+-    const BOOL bindYCbCrCodes =
+-        (ycbcrFmt != NM_FMT_NONE) && (rawMtlFmt == 540u || rawMtlFmt == 543u);
++    // Route all Apple private 2-plane YCbCr formats (0, 500, 505, 520, 525, 540, 543) through
++    // the BT.601/BT.709 RGBA8/RGBA8_sRGB converted shadow path so CoreAnimation Camera viewfinder
++    // and Photos video playback display true RGB instead of raw YCbCr codes (pink/cyan).
++    const BOOL bindYCbCrCodes = NO;
+     const BOOL bindYCbCrConverted =
+         (ycbcrFmt != NM_FMT_NONE) &&
+         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid ||
+-         rawMtlFmt == 500u || rawMtlFmt == 505u || rawMtlFmt == 520u || rawMtlFmt == 525u);
++         rawMtlFmt == 500u || rawMtlFmt == 505u || rawMtlFmt == 520u || rawMtlFmt == 525u ||
++         rawMtlFmt == 540u || rawMtlFmt == 543u);
+     const BOOL bindBiPlanarYCbCr = bindYCbCrCodes || bindYCbCrConverted;
+ 
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+@@ -34050,7 +34077,11 @@
+     // so convert to RGBA8_UNORM / RGBA8_UNORM_SRGB in a seed-tracked shadow root.
+     if (bindYCbCrConverted) {
+         uint8_t convMode = 1u;
+-        if (surfFourCC == 0x34323066u /* '420f' */) convMode = 2u;
++        if (rawMtlFmt == 540u || rawMtlFmt == 543u) {
++            const BOOL is10BitSurf = (surfFourCC == 0x78343230u /* 'x420' */ ||
++                                      surfFourCC == 0x78663230u /* 'xf20' */);
++            convMode = is10BitSurf ? 6u : 5u;
++        } else if (surfFourCC == 0x34323066u /* '420f' */) convMode = 2u;
+         else if (surfFourCC == 0x78343230u /* 'x420' */) convMode = 3u;
+         else if (surfFourCC == 0x78663230u /* 'xf20' */) convMode = 4u;
+         const uint8_t yuvMatrix = nm_v2_ycbcr_matrix_from_iosurface(iosurface);

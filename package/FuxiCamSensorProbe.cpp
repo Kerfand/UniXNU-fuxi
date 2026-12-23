@@ -161,7 +161,64 @@ struct StreamGuard {
 static uint32_t gActiveSensor = 0xffffffffu, gActiveMode = 0xffffffffu;
 static uint32_t gActiveW = 2104u, gActiveH = 1560u, gActiveStride = 2640u;
 static uint32_t gAecExp = 0x0600u, gAecGain = 0x0400u;
+// AK7314 VCM actuator state (7-bit I2C 0x0c -> 8-bit 0x18/0x19) for Wide (IMX800) & Tele (S5K3K1)
+static volatile uint32_t gFocusSupported = 0u;
+static volatile uint32_t gFocusTarget = 512u;
+static volatile uint32_t gFocusCurrent = 512u;
+static volatile uint32_t gFocusHall = 0u;
 static Region gLiveGcc{}, gLiveTlmm{}, gLiveCamcc{}, gLivePhy{}, gLiveCsid{}, gLiveVfe{};
+
+static bool ak7314WriteReg8(Bus &b, uint8_t reg, uint8_t val) {
+    if (!idle(b)) return false;
+    start(b);
+    bool ok = writeByte(b, 0x18) == 1 && writeByte(b, reg) == 1 && writeByte(b, val) == 1;
+    stop(b);
+    return ok;
+}
+
+static bool ak7314WriteCode(Bus &b, uint32_t pos10) {
+    if (pos10 > 1023u) pos10 = 1023u;
+    // Map userland 0..1023 -> AK7314 12-bit code 256..3325 (safe mechanical range)
+    uint32_t code = 256u + pos10 * 3u;
+    uint8_t hi = (uint8_t)((code >> 4) & 0xffu);
+    uint8_t lo = (uint8_t)((code & 0x0fu) << 4);
+    if (!idle(b)) return false;
+    start(b);
+    bool ok = writeByte(b, 0x18) == 1 && writeByte(b, 0x00) == 1 &&
+              writeByte(b, hi) == 1 && writeByte(b, lo) == 1;
+    stop(b);
+    return ok;
+}
+
+static int ak7314ReadHall(Bus &b) {
+    if (!idle(b)) return -1;
+    start(b);
+    bool ok = writeByte(b, 0x18) == 1 && writeByte(b, 0x84) == 1;
+    if (ok) { start(b); ok = writeByte(b, 0x19) == 1; }
+    int hi = ok ? readByte(b, true) : -1;
+    int lo = hi >= 0 ? readByte(b, false) : -1;
+    stop(b);
+    return lo >= 0 ? ((hi << 8) | lo) : -1;
+}
+
+static void focusStep(void) {
+    if (!__atomic_load_n(&gFocusSupported, __ATOMIC_ACQUIRE) || !gLiveTlmm.va || gActiveSensor >= 4) return;
+    uint32_t tgt = __atomic_load_n(&gFocusTarget, __ATOMIC_ACQUIRE);
+    uint32_t cur = __atomic_load_n(&gFocusCurrent, __ATOMIC_ACQUIRE);
+    if (tgt == cur) return;
+    // Smooth step (max 160 units per tick) to avoid mechanical knock
+    uint32_t next = tgt;
+    if (tgt > cur && tgt - cur > 160u) next = cur + 160u;
+    else if (cur > tgt && cur - tgt > 160u) next = cur - 160u;
+    gTlmm = gLiveTlmm.va;
+    const Sensor &s = kSensors[gActiveSensor];
+    Bus b = {s.sda, s.scl, 0};
+    if (ak7314WriteCode(b, next)) {
+        __atomic_store_n(&gFocusCurrent, next, __ATOMIC_RELEASE);
+        int hall = ak7314ReadHall(b);
+        if (hall >= 0) __atomic_store_n(&gFocusHall, (uint32_t)hall, __ATOMIC_RELEASE);
+    }
+}
 
 static bool write16_2(Bus &b, uint8_t slave, uint16_t reg, uint16_t val) {
     if (!idle(b)) return false;
@@ -446,6 +503,7 @@ static void liveStreamLoop(void *, wait_result_t) {
             lastAec = elapsed;
             aecStep();
         }
+        focusStep();
         if (tick < 4 || elapsed-lastReport >= 500000000ULL) {
             lastReport = elapsed;
             IOLog("[fuxi-cam] events tick=%u top=%x rx=%x buf=%x rdi=%x vfe=%x done=%u rup=%u exp=%x gain=%x ms=%u gap_us=%u\n",
@@ -729,6 +787,12 @@ static int stopStreamLocked() {
         gTlmm = gLiveTlmm.va;
         const Sensor &s = kSensors[gActiveSensor];
         Bus b = {s.sda, s.scl, 0};
+        if (__atomic_load_n(&gFocusSupported, __ATOMIC_ACQUIRE)) {
+            (void)ak7314WriteCode(b, 512u);
+            IOSleep(3);
+            (void)ak7314WriteReg8(b, 0x02u, 0x40u); // AK7314 standby
+            __atomic_store_n(&gFocusSupported, 0u, __ATOMIC_RELEASE);
+        }
         (void)write16(b, s.slave, 0x0100, 0x00);
         pinOut(s.reset, false);
         if (s.avdd != kNone) pinOut(s.avdd, false);
@@ -896,18 +960,25 @@ extern "C" int fuxi_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     gActiveW = w;
     gActiveH = h;
     gActiveStride = stride;
-    // Stock AK7314 readCodeSettings: 8-bit register 0x84, two bytes.
+    // Wake AK7314 VCM actuator (7-bit 0x0c) on Wide (IMX800) & Tele (S5K3K1)
+    __atomic_store_n(&gFocusSupported, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFocusHall, 0u, __ATOMIC_RELEASE);
     if ((sensorId == 0 || sensorId == 3) && idle(b)) {
-        start(b);
-        bool addr = writeByte(b, 0x18) == 1;
-        bool ok = addr && writeByte(b, 0x84) == 1;
-        if (ok) { start(b); ok = writeByte(b, 0x19) == 1; }
-        int hi = ok ? readByte(b, true) : -1;
-        int lo = hi >= 0 ? readByte(b, false) : -1;
-        stop(b);
-        IOLog("[fuxi-cam] AF511 s=%u ack=%u read=%u raw=%x\n",
-              (unsigned)sensorId, (unsigned)addr, (unsigned)(lo >= 0),
-              lo >= 0 ? (unsigned)((hi << 8) | lo) : 0u);
+        bool wakeOk = ak7314WriteReg8(b, 0x02u, 0x00u); // Active mode
+        IOSleep(5);
+        uint32_t initPos = 512u;
+        bool posOk = wakeOk && ak7314WriteCode(b, initPos);
+        IOSleep(5);
+        int hall = ak7314ReadHall(b);
+        if (wakeOk && posOk) {
+            __atomic_store_n(&gFocusCurrent, initPos, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFocusTarget, initPos, __ATOMIC_RELEASE);
+            if (hall >= 0) __atomic_store_n(&gFocusHall, (uint32_t)hall, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFocusSupported, 1u, __ATOMIC_RELEASE);
+        }
+        IOLog("[fuxi-cam] AK7314 s=%u wake=%u pos=%u hall=0x%x\n",
+              (unsigned)sensorId, (unsigned)wakeOk, (unsigned)posOk,
+              hall >= 0 ? (unsigned)hall : 0xffffu);
     }
     gAecExp = sensorId == 1 ? 0x0520u : 0x0600u;
     gAecGain = sensorId == 1 ? 0x0100u : 0x0400u;
@@ -929,5 +1000,21 @@ extern "C" int fuxi_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     IOLog("[fuxi-cam] live %s started (id=%u mode=%u %ux%u stride=%u wr=%u physt=0x%x rx=0x%x rdi0=0x%x dma=%u/4096 w0=0x%x pa=0x%llx)\n",
           s.name, sensorId, modeId, w, h, stride, wrOk,
           rd32(gLivePhy.va, 0x10b0u), rd32(gLiveCsid.va, 0x9cu), rd32(gLiveCsid.va, 0xecu), dmaChg, w0, gCamDmaPa);
+    return 0;
+}
+
+extern "C" int fuxi_cam_set_focus(uint32_t pos) {
+    if (!__atomic_load_n(&gFocusSupported, __ATOMIC_ACQUIRE)) return -1;
+    if (pos > 1023u) pos = 1023u;
+    __atomic_store_n(&gFocusTarget, pos, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int fuxi_cam_get_focus(uint32_t *outTarget, uint32_t *outCurrent,
+                                  uint32_t *outHall, uint32_t *outSupported) {
+    if (outTarget) *outTarget = __atomic_load_n(&gFocusTarget, __ATOMIC_ACQUIRE);
+    if (outCurrent) *outCurrent = __atomic_load_n(&gFocusCurrent, __ATOMIC_ACQUIRE);
+    if (outHall) *outHall = __atomic_load_n(&gFocusHall, __ATOMIC_ACQUIRE);
+    if (outSupported) *outSupported = __atomic_load_n(&gFocusSupported, __ATOMIC_ACQUIRE);
     return 0;
 }

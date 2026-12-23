@@ -157,6 +157,15 @@ def apply_path_b1(value, path="", hits=None):
             elif k == "FastSwitchingMainCaptureStreamFormat":
                 hits.append((f"{path}.{k}", v, None))
                 del value[k]
+            elif k == "Variants" and isinstance(v, dict):
+                for vk in list(v.keys()):
+                    if "10Bit" in vk:
+                        hits.append((f"{path}.{k}.{vk}", True, None))
+                        del v[vk]
+                if not v:
+                    del value[k]
+                else:
+                    apply_path_b1(v, f"{path}.{k}", hits)
             elif k == "HighResStillImageDimensions" and isinstance(v, list):
                 has_native_12mp = any(
                     isinstance(d, dict) and d.get("Width") == 4032 and d.get("Height") == 3024 and "Flavor" not in d

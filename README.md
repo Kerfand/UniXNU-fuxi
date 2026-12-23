@@ -33,21 +33,27 @@
 | Wi-Fi | ✅ | 正常上网、连接 5G Wi-Fi（下载 972.80 Mbps、上传 60.25 Mbps）；支持开机自动扫描已保存网络并连接信号最强热点（`FuxiWifiAutoJoin.m`） |
 | USB | ✅ | 工作正常、串口:日志、重启、截图、触摸 AppleUSB:连接爱思助手 |
 | CPU | ✅ | 工作正常、SM8550 3 簇动态调频 + AMP Edge 调度 + SpringBoard 主线程 Prime X3 优先调度 + 轻载降频提效（`fuxi_cpu_tune=73`） |
-| GPU | ✅ | 工作正常、SM8550 DPU INTF_1 硬件 VSync + `backboardd` GMEM + 已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES `yInvert` 横屏镜像 / Mipmap 闪退（《我的世界》正常）与 Metal `vertexAttributes` 反射（高德地图 3D 渲染正常）、最高 120 Hz、开机自动校验着色器缓存 |
+| GPU | ✅ | 工作正常、SM8550 DPU INTF_1 硬件 VSync + `backboardd` GMEM + 已合入上游 NativeMetal `24d1597` + PR #83/#92，修复 OpenGL ES `yInvert` 横屏镜像 / Mipmap 闪退（《我的世界》正常）、Metal `vertexAttributes` 反射（高德地图 3D 渲染正常）与 `MTLPixelFormatRGB8_420_2P` (`540`/`543`) 采样通道顺序（相机取景器与视频播放颜色正常）、最高 120 Hz、开机自动校验着色器缓存 |
 | GPS | ✅ | 工作正常、定位正常、卫星待测试 |
 | Rootless 根权限（`/var/jb`） | ✅ | 完整 Rootless 根权限支持：Procursus（`dpkg`/`apt`）、Sileo 商店（含 `giveMeRoot` 提权）、ElleKit 插件注入（`libfuxi-tweaks.dylib`）、`su`/`sudo`/`setuid` 与 OpenSSH |
-| 相机 | ⚠️ | 所有摄像头正常出像，前摄上下画面相反，除后摄0.5外其它摄像头颜色异常和对焦异常，拍摄视频fps低，修复ing |
-| 锁屏密码 | ❌ | 修复ing |
-| 人脸解锁 | ❌ |   |
+| 相机 | ⚠️ | 四摄 HEIC 拍照正常、后摄补全至 30× 变焦、修复取景器/视频播放偏色与长焦/前摄倒置，1080p/4K 录像仍在完善中，详见[相机进展](#相机进展) |
+| 锁屏密码 | ✅ | 工作正常、支持在「设置」中开启/更改/关闭密码与锁屏验证（`FuxiPasscode.m`，PBKDF2-HMAC-SHA512，支持 `nopin=1` 应急清除） |
+| 人脸解锁 | ✅ | 工作正常、基于前摄 OV32C 的 2D 人脸识别解锁（`FuxiFaceID.m` + `FuxiFaceUnlockd.m` + Vision Faceprint），支持原生「面容 ID 与密码」彩色实时取景录入与锁屏居中面容锁图标解锁 |
 | 双击亮屏 | ❌ |   |
 | 抬手亮屏 | ❌ |   |
 | 基带 / SIM | ❌ | 当前分支已移除实验性基带支持，具体见 https://github.com/yigezhong011-ops/ios-fuxi  |
 
 ✅ 可工作 · ⚠️ 不完全工作 · ❌ 不工作
 
-其他已知问题：卡顿掉帧，相机前摄画面相反、后摄焦段不全、无法自动/手动对焦、录制视频帧率低。
+其他已知问题：部分场景偶发掉帧，相机 1080p/4K 30/60fps 录像仍在完善中。
 
 ## 更新日志
+
+### 2026-12-23
+- **锁屏密码支持**：参考 `melvincarroz/ios-hyper` 新增 `package/jb/FuxiPasscode.m`（注入 `SpringBoard` 与 `Preferences`），实现软件 PBKDF2-HMAC-SHA512 锁屏密码存储与验证，支持在「设置」中开启、更改、关闭密码及开机 `nopin=1` 应急解锁。
+- **2D 人脸解锁支持**：新增 `package/jb/FuxiFaceID.m` 与 `package/jb/FuxiFaceUnlockd.m`，将前置取帧适配至小米 13 `AppleCamera`（前摄 OV32C RAW10），通过 `NSBundle` 重定向加载 Vision CPU 人脸权重，自动写入 `MobileGestalt` `PearlIDCapability`，新增独立线程 BGGR RAW10 彩色实时圆形录入预览与居中锁屏面容锁图标（`SBUIProudLockIconView`）。
+- **相机取景器与视频播放偏色修复**：新增 `patches/adreno740/fuxi-nm-v2-ycbcr-540-codes.patch`，修正 `NativeAdrenoMetalV2` 对 `MTLPixelFormatRGB8_420_2P`（`540`/`543`）的原始 `(R=Cr, G=Y, B=Cb, A=1)` 采样打包，彻底解决相机取景器与相册视频播放的粉红/青色偏色。
+- **相机后摄 30× 变焦、方向与 ISP 管线改进**：新增 `camera/FuxiIspPipeline.h`（高效 Bayer 去马赛克/缩放管线）与 `package/jb/FuxiCamAppZoom.m`（配合 `jbsetup.c` 每次开机同步 `kern.fuxi_tweak_procs`），实机验证后摄 0.5×–30× 变焦正常；修复长焦（>3.2×）与前摄 OV32C 画面倒置、前摄缓冲池饥饿及 VCM 镜头 CDAF 对焦逻辑，更新 `QcomIris` 编码器与 V57 相机配置净化脚本。
 
 ### 2026-12-22
 - **Rootless 根权限支持（`/private/var/jb`）**：新增内核补丁 `patches/xnu/fuxi-rootless-jb.patch`（豁免 `/var/jb` 沙盒与 `mmap`、支持 `setuid`/`setgid` 与 `FUXI_P_LCOMPAT`、`kern.fuxi_tweak_procs` 动态注入及 `notweaks=1` 安全模式），新增用户态启动/注册/注入/提权源码（`FuxiJbBoot.m`、`FuxiUicache.m`、`package/jb/{choicy.h,tweak_order.h,inject_tweaks.c,jbsetup.c,giveMeRoot.c}`），实机跑通 Root SSH、`su`/`sudo`、Procursus `dpkg`/`apt`、ElleKit `MSHookFunction` 与 Sileo。

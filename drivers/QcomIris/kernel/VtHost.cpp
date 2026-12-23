@@ -93,9 +93,8 @@ void failed(uint32_t stage, int32_t value) {
     if (vt_host_errors < 40) IOLog("vt: stage %u failed: %d\n", stage, value);
 }
 
-// The board offers no encoder device (IrisMedia.h has the decoder alone): the encoder's half is compiled out, which keeps its code
-// and strings out of the kernel's text, and an encoder session is refused as when no device answers.
-constexpr bool VtEncoder = false;
+// Enable QcomIris hardware H.264 / HEVC encoder (IrisMediaEncoder) for 1080p/4K 30/60fps video recording.
+constexpr bool VtEncoder = true;
 
 // --- V4L2 over iris media (64-bit Linux layouts) ----------------------------------------------------------------------------
 enum : uint32_t {
@@ -354,6 +353,7 @@ struct Session {
     Mapped capture[MaxCaptureBuffers];
     unsigned captureCount = 0;
     uint32_t captureWidth = 0, captureHeight = 0, captureStride = 0;
+    uint32_t encStride = 0, encScanline = 0;
     bool captureP010 = false;   // CAPTURE is P010 (16 bits a sample, the value in the top 10), not NV12: a 10-bit stream on the reference decoder
     // P3: the CAPTURE buffers are the guest's own pool surfaces, taken ahead with Dbuf (which the guest answers from the pool,
     // whatever the frame), the device decoding into them in place: a decoded frame goes over with its buffer's UUID, no copy,
@@ -1837,15 +1837,18 @@ bool feedFrame(Session *s) {
     const int64_t frame = f->frame;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
-    const uint32_t w = s->width, h = s->height, need = w * h * 3 / 2;
+    const uint32_t w = s->width, h = s->height;
+    const uint32_t stride = s->encStride >= w ? s->encStride : w;
+    const uint32_t scanline = s->encScanline >= h ? s->encScanline : h;
+    const uint32_t need = stride * scanline * 3 / 2;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
     IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (surface && need <= out.length) {
         for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)
-            memcpy(out.bytes + uint64_t(y) * w, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
+            memcpy(out.bytes + uint64_t(y) * stride, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
         for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)
-            memcpy(out.bytes + uint64_t(w) * h + uint64_t(y) * w, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);
+            memcpy(out.bytes + uint64_t(stride) * scanline + uint64_t(y) * stride, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);
     } else {
         failed(84, int32_t(need));
     }
@@ -1877,6 +1880,7 @@ void retireFrame(Session *s, Session::Frame *f) {
 
 // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
 void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags, int64_t frame) {
+    if (s->capture[index].buffer) s->capture[index].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
     const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
     uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
     if (!avcc) return;
@@ -1970,9 +1974,10 @@ void answerEncodeFinish(Session *s) {
 void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
+    const bool hasMore = (s->frameHead != s->frameTail) && !s->stopping && !s->finished;
     s->draining = false;
     IOLockUnlock(s->lock);
-    if (draining) {
+    if (draining && hasMore) {
         const int r = encoderCommand(s, EncCmdStart);
         if (r) failed(88, r);
     }
@@ -2073,6 +2078,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     f.planes[0].sizeimage = width * height * 3 / 2;
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
+    s->encStride = f.planes[0].bytesperline >= width ? f.planes[0].bytesperline : width;
+    s->encScanline = f.height >= height ? f.height : height;
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
