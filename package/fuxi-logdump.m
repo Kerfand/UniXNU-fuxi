@@ -43,8 +43,8 @@ static const char *const kDefaultProcesses[] = {
     "akd", "Preferences", "accountsd", "appleaccountd", "familycircled", "Family", "cdpd",
     "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
     "locationd", "fuxi-sensord", "Measure", "GeneralMapsWidget", "Maps",
-    "wifid", "wifip2pd", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
-    "audioaccessoryd", "SharingViewService",
+    "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
+    "audioaccessoryd", "SharingViewService", "AirDrop",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[64][48];
@@ -104,8 +104,28 @@ static bool wanted(const char *path)
 
 static bool urgent(const char *text)
 {
-    static const char *const words[] = {"rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1"};
+    static const char *const words[] = {
+        "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
+        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported",
+        "EXCEPTION", "Exception", "Terminating", "unrecognized", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
+        "Could not", "Unknown product", "Initial route", "SubPort", "ssrc",
+        "ShengAudio:", "19.2MHz", "AHSFirmwareReadyNotifier",
+        "AQMEIO", "AudioQueue", "-66681", "StartIO", "StartInput",
+        "DigitalMic", "PlayAndRecord", "ClientEntry.mm:921", "SynthOutput.mm:725",
+        "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
+        "[fuxi-metal-refuse]", "native-metal:", "protection", "[fuxi-sensord]", "GeneralMaps", "MKMapSnapshot", "VectorKit",
+        "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
+        "FuxiAppleID", "FuxiStore", "FuxiMescal", "FuxiInstalld", "FuxiAutoLock", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
+        "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "fuxi-sapd", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
+        "AKAuthentication", "authkit", "fairplay",
+        "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
+        "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
+        "AppStore", "appstored", "itunesstored", "jetpackassetd", "Music", "amsengagementd", "storekitd", "itunescloudd", "Weather", "weatherd", "kbsync", "Mescal", "FairPlay",
+        "AutoJoin", "autojoin", "auto-join", "Auto-Join", "KnownNetwork", "WiFiAutoJoin", "FirstAutoJoin",
+        "AppleSmartBattery", "BatteryHealth", "PLBatteryAgent", "AirPods",
+        "awdl0", "AWDL", "AirDrop", "wifip2pd", "Bonjour", "8770", "[Prox]", "ProxCard",
+        "SharingViewService", "[fuxi-buddy]", "RemoteAlert",
+    };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
 }
@@ -195,6 +215,12 @@ int main(void)
             ++kept;
             const char *name = strrchr(path, '/');
             name = name ? name + 1 : path;
+            if (!strcmp(name, "audiomxd") &&
+                (strstr(text, "failed to do a bootstrap look-up") ||
+                 strstr(text, "invalidated after a failed init"))) {
+                free(text);
+                return true;
+            }
             const double at = now() - started;
             if (gFile && gFileBytes < kFileCap) {
                 const int n = fprintf(gFile, "%9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
