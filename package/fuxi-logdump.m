@@ -33,12 +33,19 @@ typedef struct fx_stream_entry {
 typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
-    "wifid", "WiFiPolicy", "wifianalyticsd", "wifip2pd", "configd", "ipconfig", "Preferences", "symptomsd",
-    "appstored", "AppStore", "storekitd", "itunesstored", "akd", "adid", "fairplayd", "fairplayd.H2", "fairplaydeviceidentityd", "MobileGestaltHelper", "mobilegestalt-helper", "mobileactivationd", "apsd",
-    "identityservicesd", "accountsd", "appattestd", "devicecheckd", "DeviceCheck", "trustd", "weatherd", "Weather",
-    "WeatherKit", "WeatherWidget", "geod", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
-    "gamed", "cloudd", "itunescloudd", "searchpartyd", "softwareupdated", "mobileassetd", "nehelper", "nesessionmanager",
-    "dmd", "remotemanagementd", "Setup", "lockdownd", "absd", "keybagd", "securityd", "coreauthd",
+    "audiomxd", "VirtualAudio", "mediaserverd",
+    "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
+    "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd", "SpringBoard",
+    "AppStore", "appstored", "itunesstored", "jetpackassetd",
+    "Music", "amsengagementd", "storekitd", "itunescloudd",
+    "Journal", "Podcasts", "MobileStore", "Freeform", "Translate", "translationd", "mobileassetd",
+    "Setup", "budd", "mobileactivationd", "purplebuddy",
+    "akd", "Preferences", "accountsd", "appleaccountd", "familycircled", "Family", "cdpd",
+    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
+    "locationd", "fuxi-sensord", "Measure", "GeneralMapsWidget", "Maps",
+    "wifid", "wifip2pd", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
+    "audioaccessoryd", "SharingViewService",
+    "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;

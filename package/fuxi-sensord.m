@@ -11,6 +11,8 @@
 #include <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <math.h>
+#include <notify.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
@@ -353,8 +355,11 @@ static void gnssBridgeStart(void)
     dispatch_activate(gGnssTimer);
 }
 
+static void ensurePurpleBuddyComplete(void);
+
 void fxSensorsStart(void)
 {
+    ensurePurpleBuddyComplete();
     gnssBridgeStart();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{@autoreleasepool {askBrightness();}});
     void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
@@ -377,3 +382,68 @@ void fxSensorsStart(void)
     setPeriod(1000);
     dispatch_activate(gTimer);
 }
+
+/* Ensure bluetoothd / sharingd do not stay stuck in buddyHasNotCompleted=true on
+ * persistent Data volumes seeded with older SetupVersion=11 (missing SetupLastExit). */
+static void ensurePurpleBuddyComplete(void)
+{
+    NSString *mobilePath = @"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:mobilePath];
+    if (!d || ![d[@"SetupDone"] boolValue]) return;
+    NSNumber *ver = d[@"SetupVersion"];
+    BOOL needsUpdate = (!ver || [ver integerValue] < 27 || !d[@"SetupLastExit"] ||
+                        ![d[@"SetupFinishedAllSteps"] boolValue]);
+    if (needsUpdate) {
+        d[@"SetupDone"] = @YES;
+        d[@"SetupFinishedAllSteps"] = @YES;
+        d[@"SetupVersion"] = @27;
+        d[@"SetupState"] = @4;
+        d[@"UserChoseLanguage"] = @YES;
+        d[@"SetupLastExit"] = [NSDate date];
+        d[@"daemonizeNeedsToRun"] = @NO;
+        NSData *bin = [NSPropertyListSerialization dataWithPropertyList:d
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0
+                                                                  error:nil];
+        if (bin) {
+            if ([bin writeToFile:mobilePath atomically:YES]) {
+                (void)chown([mobilePath fileSystemRepresentation], 501, 501);
+            }
+            NSString *rootPath = @"/private/var/root/Library/Preferences/com.apple.purplebuddy.plist";
+            [bin writeToFile:rootPath atomically:YES];
+        }
+        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
+                              CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
+                              CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, CFSTR("com.apple.purplebuddy"),
+                              CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)d[@"SetupLastExit"],
+                              CFSTR("com.apple.purplebuddy"), CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(CFSTR("com.apple.purplebuddy"), CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, CFSTR("com.apple.purplebuddy"),
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)d[@"SetupLastExit"],
+                              CFSTR("com.apple.purplebuddy"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(CFSTR("com.apple.purplebuddy"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        notify_post("com.apple.purplebuddy.setupdone");
+        printf("[fuxi-buddy] upgraded com.apple.purplebuddy SetupVersion=27 + SetupLastExit\n");
+    }
+}
+
+#ifdef FUXI_SENSORD_STANDALONE
+int main(void)
+{
+    @autoreleasepool {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        ensurePurpleBuddyComplete();
+        fxSensorsStart();
+        dispatch_main();
+    }
+    return 0;
+}
+#endif
