@@ -249,6 +249,7 @@ def main() -> None:
     main_src.write_text(main)
 
     defines = [
+        '-Oz',
         '-I' + str(staged),
         '-I' + str(staged / 'kernel'),
         '-I' + str(staged / 'include'),

@@ -20,7 +20,7 @@ resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_ou
 flags = ['-target', TRIPLE, '-mkernel', '-Oz', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
          f'-fmacro-prefix-map={module}=Ath12kWifi',
-         '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+         '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
          '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
@@ -56,6 +56,11 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
     if tree == 'crypto' and name == 'aes-siv.c':
         extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
+    # nw_wifi.c hardcodes ath12k_debug_mask = 0 at runtime, so keep CONFIG_ATH12K_DEBUG only on
+    # nw_debug.c (symbol definitions) and ath12k:core.c (ath12k_debug_mask) while compiling out
+    # ~380 dead ath12k_dbg / ath12k_dbg_dump call sites and format strings from the other units.
+    if name == 'src/nw_debug.c' or (tree == 'ath12k' and name == 'core.c'):
+        extra = [*extra, '-DCONFIG_ATH12K_DEBUG']
     jobs.append((src, obj, extra))
 
 def build(job):
