@@ -33,18 +33,12 @@ typedef struct fx_stream_entry {
 typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
-    "audiomxd", "VirtualAudio", "mediaserverd",
-    "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
-    "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd", "SpringBoard",
-    "AppStore", "appstored", "itunesstored", "jetpackassetd",
-    "Music", "amsengagementd", "storekitd", "itunescloudd",
-    "Journal", "Podcasts", "MobileStore", "Freeform", "Translate", "translationd", "mobileassetd",
+    "SpringBoard", "Preferences",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
-    "akd", "Preferences", "accountsd", "appleaccountd", "familycircled", "Family", "cdpd",
-    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
-    "locationd", "fuxi-sensord", "Measure", "GeneralMapsWidget", "Maps",
-    "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
-    "audioaccessoryd", "SharingViewService", "AirDrop",
+    "AppStore", "appstored", "itunesstored", "familycircled",
+    "fuxi-anisetted", "fuxi-sapd", "installd", "fuxi-sensord", "cameracaptured",
+    "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd",
+    "bluetoothd", "sharingd", "audioaccessoryd", "SharingViewService", "AirDrop",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[64][48];
@@ -125,6 +119,8 @@ static bool urgent(const char *text)
         "AppleSmartBattery", "BatteryHealth", "PLBatteryAgent", "AirPods",
         "awdl0", "AWDL", "AirDrop", "wifip2pd", "Bonjour", "8770", "[Prox]", "ProxCard",
         "SharingViewService", "[fuxi-buddy]", "RemoteAlert",
+        "BLE Prox", "SFBLEDevice", "ProximityEstimator", "Bubble", "Type 5", "type 5",
+        "Bonjour Server", "Removing up ticks", "CBAdvertiser", "Identities resolve",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -215,9 +211,11 @@ int main(void)
             ++kept;
             const char *name = strrchr(path, '/');
             name = name ? name + 1 : path;
-            if (!strcmp(name, "audiomxd") &&
-                (strstr(text, "failed to do a bootstrap look-up") ||
-                 strstr(text, "invalidated after a failed init"))) {
+            if (!strcmp(name, "mDNSResponder") &&
+                !strstr(text, "awdl0") && !strstr(text, "AWDL") &&
+                !strstr(text, "DNSServiceRegister") && !strstr(text, "DNSServiceResolve") &&
+                !strstr(text, "8770") && !strstr(text, "error") && !strstr(text, "Error") &&
+                !strstr(text, "fail") && !strstr(text, "Fail")) {
                 free(text);
                 return true;
             }
