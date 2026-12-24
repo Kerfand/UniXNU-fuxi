@@ -19,6 +19,8 @@ extern "C" uint32_t fuxi_compass_ring_read(uint32_t *cursor, struct fuxi_compass
 extern "C" void fuxi_sensors_compass_demand(uint32_t interval_us);
 extern "C" void fuxi_sensors_light(uint32_t out[2]);
 extern "C" uid_t kauth_getuid(void);
+extern "C" volatile uint32_t fuxi_ttw_enabled __attribute__((weak_import));
+extern "C" volatile uint32_t fuxi_rtw_enabled __attribute__((weak_import));
 
 class FuxiSpuClient : public IOUserClient {
     OSDeclareDefaultStructors(FuxiSpuClient)
@@ -33,6 +35,23 @@ public:
         uint32_t word = 0;
         if (args->structureInput) memcpy(&word, args->structureInput, args->structureInputSize < 4 ? args->structureInputSize : 4);
         const uint32_t room = args->structureOutput ? args->structureOutputSize : 0;
+        if (selector == 9) {
+            if (args->scalarInputCount >= 1 && &fuxi_ttw_enabled && args->scalarInput[0] <= 1ull) {
+                __atomic_store_n(&fuxi_ttw_enabled, (uint32_t)args->scalarInput[0], __ATOMIC_RELEASE);
+            }
+            if (args->scalarInputCount >= 2 && &fuxi_rtw_enabled && args->scalarInput[1] <= 1ull) {
+                __atomic_store_n(&fuxi_rtw_enabled, (uint32_t)args->scalarInput[1], __ATOMIC_RELEASE);
+            }
+            if (args->scalarOutput && args->scalarOutputCount >= 2) {
+                args->scalarOutput[0] = &fuxi_ttw_enabled ? __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE) : 0u;
+                args->scalarOutput[1] = &fuxi_rtw_enabled ? __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE) : 0u;
+                args->scalarOutputCount = 2;
+            } else {
+                args->scalarOutputCount = 0;
+            }
+            args->structureOutputSize = 0;
+            return kIOReturnSuccess;
+        }
         if (selector == 7) {
             args->scalarOutputCount = 0;
             if (kauth_getuid() != 0) return kIOReturnNotPrivileged;

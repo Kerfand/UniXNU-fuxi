@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Bind the owned GOP framebuffer and AppleKeyStore backends to the V57AP iOS 27 (24A446) fileset.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Bind the owned GOP framebuffer, AppleKeyStore, SoftwareAES, RTC, Thermal, CPUFreq, and GPU probes
+to the V57AP iOS 27 (24A446) fileset.
 
 The IOMobileFramebufferLegacy and IOSurface ABI (vtable targets and PAC diversities, instance size,
 field offsets, original bindings) comes from the verified V57AP fixture legacy-display-24A446-v57ap.json.
 Original code is bound at its fixed collection address plus the collection slide; no original
-instruction or vtable is modified.
+instruction or vtable is modified. DPU 9.0 locked-120Hz scanout and UBWC 4.0 register through
+upstream GopFramebuffer's NativeDpuBackendOps hook (drivers/QcomDsiDcsDisplay).
 """
+import argparse
 import hashlib
 import json
 import os
@@ -20,6 +24,13 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+_parser = argparse.ArgumentParser(add_help=False)
+_parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '4096')
+_cli_args, _ = _parser.parse_known_args()
+PAGE_SIZE = int(_cli_args.pagesize)
+if PAGE_SIZE not in (4096, 16384):
+    raise SystemExit(f'Unsupported --pagesize {PAGE_SIZE} (expected 4096 or 16384)')
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
@@ -86,13 +97,10 @@ PROTOTYPES = {
     'validateSwap': 'bool validateSwap(const OriginalLegacySwapRequest *)',
     'getRefreshAttributes': 'bool getRefreshAttributes(uint64_t *,bool)',
     'collectCompletionReports': 'IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0',
-    'setNotifyTagMaskGated': 'IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0',
-    'setFrameInfoNotificationState': 'IOReturn setFrameInfoNotificationState(void *,bool)=0',
-    'doSwapInfoNotify': 'IOReturn doSwapInfoNotify(void *,const void *)=0',
-    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()',
     'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
+    'protectionBits': 'uint64_t protectionBits()',
 }
 
 by_slot = {slot: name for name, slot in abi['methods'].items()}
@@ -105,6 +113,7 @@ for base, (name, suffix) in abi['names'].items():
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
+PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
 
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original V57AP iOS 27 (24A446) class, generated from {ABI_PATH.name}.
@@ -119,9 +128,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-#define NATIVE_LEGACY_FRAME_INFO 1
-extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
-static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{PROTECTION_DEFINE}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -186,677 +193,15 @@ for i in range(BASE, len(slots)):
     else:
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
-def adapt_fuxi_legacy_display(source):
-    """Generalize SM8550 DPU 9.2 direct scanout in NativeLegacyDisplay.cpp for auto-discovery
-    (single/multi-pipe VIG/DMA, CTL 0..3, dynamic boot IOVA/stride, video and command-mode
-    CTL_FLUSH / CTL_START self-test) without modifying the upstream GopFramebuffer submodule.
-    """
-    replacements = [
-        (
-            'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
-            'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}\n'
-            '// Auto-discovered SM8550 DPU 9.2 direct-scanout hardware state for diagnostics:\n'
-            '// [0] status (0=off, 1=active flush-only, 2=active ctl-start, 0xdead000n=refused),\n'
-            '// [1] mdpVersion, [2] pipeCount, [3] pipe0Base, [4] pipe1Base, [5] flushMask,\n'
-            '// [6] ctlBase, [7] ctlTop, [8] ctlIntfActive, [9] ctlPipeActive,\n'
-            '// [10] bootIova, [11] bootStride, [12] pipe0SrcSize, [13] pipe0Format,\n'
-            '// [14] (intf1TimingEn&1) | ((intf1TearEn&1)<<8) | ((intf1AutoRef>>31)<<16) | ((intf2TimingEn&1)<<24),\n'
-            '// [15] selfTestLatchUs.\n'
-            'extern "C" {volatile uint32_t native_dpu_direct_info[16];}',
-        ),
-        (
-            '        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)\n'
-            '            return "VIG0 active IOVA scans the page";',
-            '        if(!directBoot && mdp && directPipeCount && directSlots[entry].iova &&\n'
-            '           mdp[(directPipes[0]+0x14)/4]==directSlots[entry].iova+directPipeOffsets[0])\n'
-            '            return "active pipe IOVA scans the page";',
-        ),
-        (
-            '    bool directOn=false,directBoot=true;',
-            '    bool directOn=false,directBoot=true,directNeedStart=false,directScaleNeeded=false,directScaledActive=false;',
-        ),
-        (
-            '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;',
-            '    static constexpr unsigned kMaxDirectPipes=4;\n'
-            '    uint32_t directPipes[kMaxDirectPipes]={0x4000,0x6000,0,0};\n'
-            '    uint32_t directPipeOffsets[kMaxDirectPipes]={0,0,0,0};\n'
-            '    unsigned directPipeCount=0;\n'
-            '    uint32_t directCtlBase=0x15000,directCtlFlush=0x15018,directCtlStart=0x1501c,directFlushMask=0x3;\n'
-            '    uint32_t directBootIova=0xb8000000U,directBootStride=0x2fa0;\n'
-            '    uint32_t directBootW,directBootH,directCanvasW,directCanvasH,directPipe0Fmt,directScalerVer;\n'
-            '    uint32_t directBootSrcSize,directBootSrcXy,directBootOutSize,directBootOutXy,directBootOpMode,directBootScalerOpMode;\n'
-            '    uint32_t directBootPe[9];\n'
-            '    void programDirectScale(bool enable) {\n'
-            '        if(!directScaleNeeded || !mdp || directPipeCount!=1 || directPipes[0]<0x4000u || directPipes[0]>0x0a000u)return;\n'
-            '        if(enable==directScaledActive)return;\n'
-            '        const uint32_t p0=directPipes[0];\n'
-            '        const uint32_t sOff=p0+0xa00u;\n'
-            '        static constexpr uint32_t kPeOff[9]={0x100u,0x104u,0x108u,0x110u,0x114u,0x118u,0x120u,0x124u,0x128u};\n'
-            '        if(enable) {\n'
-            '            const uint32_t srcPacked=(directCanvasH<<16)|directCanvasW;\n'
-            '            const uint32_t dstPacked=(directBootH<<16)|directBootW;\n'
-            '            const uint32_t stepX=uint32_t(((uint64_t)directCanvasW<<21)/directBootW)&0xffffffu;\n'
-            '            const uint32_t stepY=uint32_t(((uint64_t)directCanvasH<<21)/directBootH)&0xffffffu;\n'
-            '            // SM8550 DPU 9.0 VIG QSEED3 v3.2 (QSEED4): preload H=4 V=2, bilinear filter (DPU_SCALE_BIL=3),\n'
-            '            // alpha bilinear (DPU_SCALE_ALPHA_BIL=1), 8-bit non-DX flag (BIT 14 when fmt bit 14 is 0).\n'
-            '            const uint32_t preload=(4u<<0)|(2u<<8)|(4u<<16)|(2u<<24);\n'
-            '            uint32_t qOp=1u|(3u<<16)|(1u<<31);\n'
-            '            if(!(directPipe0Fmt&(1u<<14)))qOp|=(1u<<14);\n'
-            '            if(directPipe0Fmt&(1u<<8))qOp|=(1u<<10)|(1u<<29);\n'
-            '            mdp[(p0+0x00u)/4]=srcPacked;\n'
-            '            mdp[(p0+0x08u)/4]=0u;\n'
-            '            mdp[(p0+0x0cu)/4]=dstPacked;\n'
-            '            mdp[(p0+0x10u)/4]=0u;\n'
-            '            mdp[(p0+0x38u)/4]=directBootOpMode|(1u<<31);\n'
-            '            mdp[(p0+0x100u)/4]=0u;mdp[(p0+0x104u)/4]=0u;mdp[(p0+0x108u)/4]=srcPacked;\n'
-            '            mdp[(p0+0x110u)/4]=0u;mdp[(p0+0x114u)/4]=0u;mdp[(p0+0x118u)/4]=srcPacked;\n'
-            '            mdp[(p0+0x120u)/4]=0u;mdp[(p0+0x124u)/4]=0u;mdp[(p0+0x128u)/4]=srcPacked;\n'
-            '            mdp[(sOff+0x90u)/4]=0u;mdp[(sOff+0x94u)/4]=0u;\n'
-            '            mdp[(sOff+0x98u)/4]=0u;mdp[(sOff+0x9cu)/4]=0u;\n'
-            '            mdp[(sOff+0x10u)/4]=stepX;mdp[(sOff+0x14u)/4]=stepY;\n'
-            '            mdp[(sOff+0x18u)/4]=stepX;mdp[(sOff+0x1cu)/4]=stepY;\n'
-            '            mdp[(sOff+0x20u)/4]=preload;\n'
-            '            mdp[(sOff+0x40u)/4]=srcPacked;\n'
-            '            mdp[(sOff+0x44u)/4]=srcPacked;\n'
-            '            mdp[(sOff+0x48u)/4]=dstPacked;\n'
-            '            mdp[(sOff+0x04u)/4]=qOp;\n'
-            '            directScaledActive=true;\n'
-            '        } else {\n'
-            '            mdp[(p0+0x00u)/4]=directBootSrcSize;\n'
-            '            mdp[(p0+0x08u)/4]=directBootSrcXy;\n'
-            '            mdp[(p0+0x0cu)/4]=directBootOutSize;\n'
-            '            mdp[(p0+0x10u)/4]=directBootOutXy;\n'
-            '            mdp[(p0+0x38u)/4]=directBootOpMode;\n'
-            '            for(unsigned k=0;k<9;++k)mdp[(p0+kPeOff[k])/4]=directBootPe[k];\n'
-            '            mdp[(sOff+0x04u)/4]=directBootScalerOpMode;\n'
-            '            directScaledActive=false;\n'
-            '        }\n'
-            '    }',
-        ),
-        (
-            '    void startDirect() {\n'
-            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
-            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
-            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
-            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
-            '        if(memory)memory->release();\n'
-            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
-            '        IOWorkLoop *loop=getWorkLoop();\n'
-            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
-            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
-            '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
-            '        if(!mdpMap || !directPages || !addedLatch) {\n'
-            '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
-            '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
-            '            return;\n'
-            '        }\n'
-            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());',
-            '    void startDirect() {\n'
-            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
-            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
-            '        PE_Video video={};\n'
-            '        if(PE_current_console(&video) || !video.v_baseAddr || video.v_baseAddr>0xffffffffull ||\n'
-            '           !video.v_rowBytes || video.v_rowBytes>0xffffull || !video.v_height) {\n'
-            '            native_dpu_direct_info[0]=0xdead0001u;\n'
-            '            return;\n'
-            '        }\n'
-            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
-            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
-            '        if(memory)memory->release();\n'
-            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
-            '        IOWorkLoop *loop=getWorkLoop();\n'
-            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
-            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
-            '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
-            '        if(!mdpMap || !directPages || !addedLatch) {\n'
-            '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
-            '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
-            '            native_dpu_direct_info[0]=0xdead0002u;\n'
-            '            return;\n'
-            '        }\n'
-            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
-            '        directBootIova=uint32_t(video.v_baseAddr);\n'
-            '        directBootStride=uint32_t(video.v_rowBytes);\n'
-            '        const uint64_t bootBytes=video.v_rowBytes*video.v_height;\n'
-            '        struct PipeDesc { uint32_t base, flushBit; };\n'
-            '        static constexpr PipeDesc kAllPipes[10]={\n'
-            '            {0x04000u, 1u<<0}, {0x06000u, 1u<<1}, {0x08000u, 1u<<2}, {0x0a000u, 1u<<3},\n'
-            '            {0x24000u, 1u<<11}, {0x26000u, 1u<<12}, {0x28000u, 1u<<24}, {0x2a000u, 1u<<25},\n'
-            '            {0x2c000u, 1u<<13}, {0x2e000u, 1u<<14},\n'
-            '        };\n'
-            '        directPipeCount=0;\n'
-            '        directFlushMask=0;\n'
-            '        uint32_t pipe0SrcSize=0,pipe0Fmt=0;\n'
-            '        for(const PipeDesc &p:kAllPipes) {\n'
-            '            const uint32_t srcSize=mdp[(p.base+0x00u)/4];\n'
-            '            const uint32_t src0=mdp[(p.base+0x14u)/4];\n'
-            '            const uint32_t fmt=mdp[(p.base+0x30u)/4];\n'
-            '            if(!srcSize || src0<directBootIova || uint64_t(src0-directBootIova)>=bootBytes)continue;\n'
-            '            if(directPipeCount<kMaxDirectPipes) {\n'
-            '                directPipes[directPipeCount]=p.base;\n'
-            '                directPipeOffsets[directPipeCount]=src0-directBootIova;\n'
-            '                if(directPipeCount==0){pipe0SrcSize=srcSize;pipe0Fmt=fmt;}\n'
-            '                ++directPipeCount;\n'
-            '                directFlushMask|=p.flushBit;\n'
-            '            }\n'
-            '        }\n'
-            '        directCtlBase=0x15000u;\n'
-            '        uint32_t ctlTop=0,ctlIntfActive=0,ctlPipeActive=0;\n'
-            '        for(unsigned c=0;c<4;++c) {\n'
-            '            const uint32_t base=0x15000u+c*0x1000u;\n'
-            '            const uint32_t intfActive=mdp[(base+0xf4u)/4];\n'
-            '            if(intfActive) {\n'
-            '                directCtlBase=base;\n'
-            '                ctlTop=mdp[(base+0x14u)/4];\n'
-            '                ctlIntfActive=intfActive;\n'
-            '                ctlPipeActive=mdp[(base+0x12cu)/4];\n'
-            '                break;\n'
-            '            }\n'
-            '        }\n'
-            '        if(!ctlIntfActive) {\n'
-            '            ctlTop=mdp[(directCtlBase+0x14u)/4];\n'
-            '            ctlPipeActive=mdp[(directCtlBase+0x12cu)/4];\n'
-            '        }\n'
-            '        directCtlFlush=directCtlBase+0x18u;\n'
-            '        directCtlStart=directCtlBase+0x1cu;\n'
-            '        const uint32_t intf1Timing=mdp[(0x35000u+0x00u)/4];\n'
-            '        const uint32_t intf1Tear=mdp[(0x35000u+0x284u)/4];\n'
-            '        const uint32_t intf1Auto=mdp[(0x35000u+0x2b4u)/4];\n'
-            '        const uint32_t intf2Timing=mdp[(0x36000u+0x00u)/4];\n'
-            '        native_dpu_direct_info[1]=mdp[0];\n'
-            '        native_dpu_direct_info[2]=directPipeCount;\n'
-            '        native_dpu_direct_info[3]=directPipeCount>0?directPipes[0]:0;\n'
-            '        native_dpu_direct_info[4]=directPipeCount>1?directPipes[1]:0;\n'
-            '        native_dpu_direct_info[5]=directFlushMask;\n'
-            '        native_dpu_direct_info[6]=directCtlBase;\n'
-            '        native_dpu_direct_info[7]=ctlTop;\n'
-            '        native_dpu_direct_info[8]=ctlIntfActive;\n'
-            '        native_dpu_direct_info[9]=ctlPipeActive;\n'
-            '        native_dpu_direct_info[10]=directBootIova;\n'
-            '        native_dpu_direct_info[11]=directBootStride;\n'
-            '        native_dpu_direct_info[12]=pipe0SrcSize;\n'
-            '        native_dpu_direct_info[13]=pipe0Fmt;\n'
-            '        native_dpu_direct_info[14]=(intf1Timing&1u)|((intf1Tear&1u)<<8)|((intf1Auto>>31)<<16)|((intf2Timing&1u)<<24);\n'
-            '        if(!directPipeCount || !directFlushMask) {\n'
-            '            IOLog("NativeLegacyDisplay: dpu-direct refused (no active pipe scanning 0x%x, mdp=0x%x ctl=0x%x top=0x%x intf=0x%x)\\n",\n'
-            '                  directBootIova,mdp[0],directCtlBase,ctlTop,ctlIntfActive);\n'
-            '            loop->removeEventSource(fenceTimer);loop->removeEventSource(latchTimer);\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;mdp=nullptr;\n'
-            '            native_dpu_direct_info[0]=0xdead0003u;\n'
-            '            return;\n'
-            '        }\n'
-            '        directNeedStart=false;\n'
-            '        for(unsigned i=0;i<directPipeCount;++i) {\n'
-            '            mdp[(directPipes[i]+0x14u)/4]=directBootIova+directPipeOffsets[i];\n'
-            '            mdp[(directPipes[i]+0x24u)/4]=directBootStride&0xffffu;\n'
-            '        }\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        mdp[directCtlFlush/4]=directFlushMask;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        auto waitFlushClear=[&]() -> uint32_t {\n'
-            '            const uint64_t t0=mach_absolute_time();\n'
-            '            for(unsigned spin=0;spin<800;++spin) {\n'
-            '                if(!(mdp[directCtlFlush/4]&directFlushMask)) {\n'
-            '                    uint64_t ns=0;\n'
-            '                    absolutetime_to_nanoseconds(mach_absolute_time()-t0,&ns);\n'
-            '                    return uint32_t(ns/1000);\n'
-            '                }\n'
-            '                IODelay(50);\n'
-            '            }\n'
-            '            return 0xffffffffu;\n'
-            '        };\n'
-            '        uint32_t latchedUs=waitFlushClear();\n'
-            '        if(latchedUs==0xffffffffu) {\n'
-            '            mdp[directCtlStart/4]=1u;\n'
-            '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '            latchedUs=waitFlushClear();\n'
-            '            if(latchedUs!=0xffffffffu)directNeedStart=true;\n'
-            '        }\n'
-            '        native_dpu_direct_info[15]=latchedUs;\n'
-            '        if(latchedUs==0xffffffffu) {\n'
-            '            IOLog("NativeLegacyDisplay: dpu-direct refused (latch timeout, pipes=%u mask=0x%x ctl=0x%x top=0x%x flush=0x%x intf=0x%x tear=%u auto=0x%x)\\n",\n'
-            '                  directPipeCount,directFlushMask,directCtlBase,ctlTop,mdp[directCtlFlush/4],ctlIntfActive,intf1Tear&1u,intf1Auto);\n'
-            '            loop->removeEventSource(fenceTimer);loop->removeEventSource(latchTimer);\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;mdp=nullptr;\n'
-            '            native_dpu_direct_info[0]=0xdead0004u;\n'
-            '            return;\n'
-            '        }\n'
-            '        directBootW=uint32_t(video.v_width);\n'
-            '        directBootH=uint32_t(video.v_height);\n'
-            '        directCanvasW=directBootW;directCanvasH=directBootH;\n'
-            '        getDisplayDimensions(&directCanvasW,&directCanvasH);\n'
-            '        directPipe0Fmt=pipe0Fmt;\n'
-            '        directScaleNeeded=(directCanvasW!=directBootW || directCanvasH!=directBootH);\n'
-            '        directScaledActive=false;\n'
-            '        directScalerVer=0;\n'
-            '        const bool pipe0IsVig=(directPipeCount==1 && directPipes[0]>=0x4000u && directPipes[0]<=0x0a000u);\n'
-            '        if(pipe0IsVig) {\n'
-            '            const uint32_t p0=directPipes[0];\n'
-            '            directBootSrcSize=mdp[(p0+0x00u)/4];\n'
-            '            directBootSrcXy=mdp[(p0+0x08u)/4];\n'
-            '            directBootOutSize=mdp[(p0+0x0cu)/4];\n'
-            '            directBootOutXy=mdp[(p0+0x10u)/4];\n'
-            '            directBootOpMode=mdp[(p0+0x38u)/4];\n'
-            '            static constexpr uint32_t kPeOff[9]={0x100u,0x104u,0x108u,0x110u,0x114u,0x118u,0x120u,0x124u,0x128u};\n'
-            '            for(unsigned k=0;k<9;++k)directBootPe[k]=mdp[(p0+kPeOff[k])/4];\n'
-            '            directScalerVer=mdp[(p0+0xa00u)/4];\n'
-            '            directBootScalerOpMode=mdp[(p0+0xa04u)/4];\n'
-            '        }\n'
-            '        if(directScaleNeeded && !pipe0IsVig) {\n'
-            '            IOLog("NativeLegacyDisplay: dpu-direct refused (scale %ux%u->%ux%u requires single VIG pipe, got %u/0x%x)\\n",\n'
-            '                  directCanvasW,directCanvasH,directBootW,directBootH,directPipeCount,directPipes[0]);\n'
-            '            loop->removeEventSource(fenceTimer);loop->removeEventSource(latchTimer);\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;mdp=nullptr;\n'
-            '            native_dpu_direct_info[0]=0xdead0005u;\n'
-            '            return;\n'
-            '        }\n'
-            '        native_dpu_direct_info[0]=directNeedStart?2u:1u;\n'
-            '        IOLog("NativeLegacyDisplay: dpu-direct active (%s, latch=%uus, pipes=%u[0x%x,0x%x] mask=0x%x ctl=0x%x top=0x%x boot=0x%x/%u intf1=%u/%u/%u scale=%ux%u->%ux%u qseed=0x%x op=0x%x/%x)\\n",\n'
-            '              directNeedStart?"cmd-start":"flush-only",latchedUs,directPipeCount,directPipes[0],\n'
-            '              directPipeCount>1?directPipes[1]:0,directFlushMask,directCtlBase,ctlTop,directBootIova,directBootStride,\n'
-            '              intf1Timing&1u,intf1Tear&1u,intf1Auto>>31,directCanvasW,directCanvasH,directBootW,directBootH,\n'
-            '              directScalerVer,directBootOpMode,directBootScalerOpMode);',
-        ),
-        (
-            '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        mdp[kCtlFlush/4]=0x3;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");',
-            '        programDirectScale(iova!=directBootIova);\n'
-            '        for(unsigned i=0;i<directPipeCount;++i) {\n'
-            '            mdp[(directPipes[i]+0x14u)/4]=iova+directPipeOffsets[i];\n'
-            '            mdp[(directPipes[i]+0x24u)/4]=stride&0xffffu;\n'
-            '        }\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        mdp[directCtlFlush/4]=directFlushMask;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        if(directNeedStart) {\n'
-            '            mdp[directCtlStart/4]=1u;\n'
-            '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '        }',
-        ),
-        (
-            '        const uint32_t flush=mdp[kCtlFlush/4];\n'
-            '        bool pending=(flush&0x3)!=0;',
-            '        const uint32_t flush=mdp[directCtlFlush/4];\n'
-            '        bool pending=(flush&directFlushMask)!=0;',
-        ),
-        (
-            '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
-            '        flip(directBootIova,directBootStride);directBoot=true;shownSlot=-1;',
-        ),
-        (
-            '        struct BeginArgs {\n'
-            '            NativeLegacyDisplay *display;\n'
-            '            IOMemoryDescriptor *source;\n'
-            '            IOMemoryMap *bootMap;\n'
-            '            uint32_t width,height,srcStride,dstRowBytes;\n'
-            '            bool ok;\n'
-            '        } args={this,nullptr,nullptr,0,0,0,0,false};\n'
-            '        auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {\n'
-            '            auto *a=static_cast<BeginArgs *>(a0);\n'
-            '            NativeLegacyDisplay *d=a->display;\n'
-            '            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;\n'
-            '            IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;\n'
-            '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
-            '            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||\n'
-            '               video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;\n'
-            '            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;\n'
-            '            source->retain();\n'
-            '            d->bootMapping->retain();\n'
-            '            a->source=source;\n'
-            '            a->bootMap=d->bootMapping;\n'
-            '            a->width=width;\n'
-            '            a->height=height;\n'
-            '            a->srcStride=d->shownStride;\n'
-            '            a->dstRowBytes=uint32_t(video.v_rowBytes);\n'
-            '            a->ok=true;\n'
-            '            return kIOReturnSuccess;\n'
-            '        };\n'
-            '        loop->runAction(beginAction,this,&args);\n'
-            '        if(!args.ok)return;\n'
-            '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());\n'
-            '        const uint64_t outLen=args.bootMap->getLength();\n'
-            '        const uint64_t rowBytes=uint64_t(args.width)*4;\n'
-            '        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)\n'
-            '            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;',
-            '        struct BeginArgs {\n'
-            '            NativeLegacyDisplay *display;\n'
-            '            IOMemoryDescriptor *source;\n'
-            '            IOMemoryMap *bootMap;\n'
-            '            uint32_t width,height,dstWidth,dstHeight,srcStride,dstRowBytes;\n'
-            '            bool ok;\n'
-            '        } args={this,nullptr,nullptr,0,0,0,0,0,0,false};\n'
-            '        auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {\n'
-            '            auto *a=static_cast<BeginArgs *>(a0);\n'
-            '            NativeLegacyDisplay *d=a->display;\n'
-            '            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;\n'
-            '            IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;\n'
-            '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
-            '            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||\n'
-            '               !width || !height || !video.v_width || !video.v_height || video.v_rowBytes<uint64_t(video.v_width)*4)return kIOReturnSuccess;\n'
-            '            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;\n'
-            '            source->retain();\n'
-            '            d->bootMapping->retain();\n'
-            '            a->source=source;\n'
-            '            a->bootMap=d->bootMapping;\n'
-            '            a->width=width;\n'
-            '            a->height=height;\n'
-            '            a->dstWidth=uint32_t(video.v_width);\n'
-            '            a->dstHeight=uint32_t(video.v_height);\n'
-            '            a->srcStride=d->shownStride;\n'
-            '            a->dstRowBytes=uint32_t(video.v_rowBytes);\n'
-            '            a->ok=true;\n'
-            '            return kIOReturnSuccess;\n'
-            '        };\n'
-            '        loop->runAction(beginAction,this,&args);\n'
-            '        if(!args.ok)return;\n'
-            '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());\n'
-            '        const uint64_t outLen=args.bootMap->getLength();\n'
-            '        if(args.width==args.dstWidth && args.height==args.dstHeight) {\n'
-            '            const uint64_t rowBytes=uint64_t(args.width)*4;\n'
-            '            for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)\n'
-            '                if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;\n'
-            '        } else if(args.width<=2048) {\n'
-            '            static uint32_t snapRow[2048];\n'
-            '            const uint64_t srcRowBytes=uint64_t(args.width)*4;\n'
-            '            for(uint32_t y=0;y<args.dstHeight && uint64_t(y+1)*args.dstRowBytes<=outLen;++y) {\n'
-            '                const uint32_t sy=uint32_t((uint64_t)y*args.height/args.dstHeight);\n'
-            '                if(args.source->readBytes(uint64_t(sy)*args.srcStride,snapRow,srcRowBytes)!=srcRowBytes)break;\n'
-            '                volatile uint32_t *dst=reinterpret_cast<volatile uint32_t *>(out+uint64_t(y)*args.dstRowBytes);\n'
-            '                for(uint32_t x=0;x<args.dstWidth;++x)dst[x]=snapRow[(uint64_t)x*args.width/args.dstWidth];\n'
-            '            }\n'
-            '        }',
-        ),
-        (
-            '        if(!surface) {\n'
-            '            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.\n'
-            '            PE_Video blank={};\n'
-            '            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n'
-            '            uint64_t blankLength=(uint64_t)bw*bh*4;\n'
-            '            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||\n'
-            '               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '            }\n'
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            directToBoot();\n'
-            '            noteScanTaken(request,&scanBlank);\n'
-            '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
-            '        if(!surface) {\n'
-            '            // Validated blank swap (all layers disabled over black): solid-fill the actual physical GOP.\n'
-            '            PE_Video blank={};\n'
-            '            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '               !blank.v_width || !blank.v_height || blank.v_depth!=32 || blank.v_rotate ||\n'
-            '               !native_legacy_surface_bounds((uint32_t)blank.v_width,(uint32_t)blank.v_height,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '            }\n'
-            '            const uint32_t bw=(uint32_t)blank.v_width,bh=(uint32_t)blank.v_height;\n'
-            '            const uint64_t blankLength=(uint64_t)bw*bh*4;\n'
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            directToBoot();\n'
-            '            noteScanTaken(request,&scanBlank);\n'
-            '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
-        ),
-        ('           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n        }',
-            '           !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||\n           !native_legacy_surface_bounds((uint32_t)video.v_width,(uint32_t)video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n        }'),
-        ('        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-            '        if(nativeFull && !gpuBypass && video.v_width==width && video.v_height==height && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {'),
-        (
-            '        if(half) {\n'
-            '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
-            '            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
-            '                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {\n'
-            '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-            '            }\n'
-            '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
-            '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);\n'
-            '            obsPath(5);\n'
-            '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
-            '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            return;\n'
-            '        }\n'
-            '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
-            '            source->getLength(),sourceStride,width,height)) {\n'
-            '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-            '        }',
-            '        if(half) {\n'
-            '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
-            '            if(video.v_width==width && video.v_height==height) {\n'
-            '                if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
-            '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {\n'
-            '                    OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-            '                }\n'
-            '            } else {\n'
-            '                const uint8_t *table=halfTable();\n'
-            '                const uint32_t dstW=(uint32_t)video.v_width,dstH=(uint32_t)video.v_height;\n'
-            '                if(!table || sourceStride<(uint64_t)width*8 || sourceStride*(height-1)+(uint64_t)width*8>source->getLength()) {\n'
-            '                    OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-            '                }\n'
-            '                const uint8_t *srcBase=reinterpret_cast<const uint8_t *>(source->getVirtualAddress());\n'
-            '                volatile uint8_t *dstBase=reinterpret_cast<volatile uint8_t *>(bootMapping->getVirtualAddress());\n'
-            '                for(uint32_t y=0;y<dstH;++y) {\n'
-            '                    const uint32_t sy=uint32_t((uint64_t)y*height/dstH);\n'
-            '                    const uint64_t *in=reinterpret_cast<const uint64_t *>(srcBase+sourceStride*sy);\n'
-            '                    volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(dstBase+video.v_rowBytes*y);\n'
-            '                    for(uint32_t x=0;x<dstW;++x) {\n'
-            '                        const uint64_t p=in[(uint64_t)x*width/dstW];\n'
-            '                        const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;\n'
-            '                        const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];\n'
-            '                        out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;\n'
-            '                    }\n'
-            '                }\n'
-            '            }\n'
-            '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
-            '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);\n'
-            '            obsPath(5);\n'
-            '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
-            '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            return;\n'
-            '        }\n'
-            '        if(video.v_width!=width || video.v_height!=height) {\n'
-            '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            const uint32_t dstW=(uint32_t)video.v_width,dstH=(uint32_t)video.v_height;\n'
-            '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
-            '            const uint8_t *srcBase=reinterpret_cast<const uint8_t *>(source->getVirtualAddress());\n'
-            '            volatile uint8_t *dstBase=reinterpret_cast<volatile uint8_t *>(bootMapping->getVirtualAddress());\n'
-            '            for(uint32_t y=0;y<dstH;++y) {\n'
-            '                const uint32_t sy=uint32_t((uint64_t)y*height/dstH);\n'
-            '                const uint32_t *in=reinterpret_cast<const uint32_t *>(srcBase+sourceStride*sy);\n'
-            '                volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(dstBase+video.v_rowBytes*y);\n'
-            '                for(uint32_t x=0;x<dstW;++x)out[x]=in[(uint64_t)x*width/dstW];\n'
-            '            }\n'
-            '            __asm__ volatile("dsb sy" ::: "memory");\n'
-            '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,(uint64_t)dstW*dstH*4);}\n'
-            '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);\n'
-            '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
-            '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            return;\n'
-            '        }\n'
-            '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
-            '            source->getLength(),sourceStride,width,height)) {\n'
-            '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-            '        }',
-        ),
-        (
-            '            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);\n'
-            '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
-            '            valid=width==video.v_width && height==video.v_height;\n'
-            '            if(valid) {\n'
-            '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
-            '                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);',
-            '            // Logical canvas for Xiaomi 13 1080x2400 @3x panel: default 1125x2496 (375x832 pt, exact @3x multiples,\n'
-            '            // 1.0417x isotropic hardware downscale on SM8550 DPU 9.0 VIG0 QSEED4). Override via fuxi-canvas=1080/1125/1170/1206.\n'
-            '            uint32_t canvasW=(uint32_t)video.v_width,canvasH=(uint32_t)video.v_height;\n'
-            '            if(video.v_width==1080u && video.v_height==2400u) {\n'
-            '                unsigned canvasArg=1125u;PE_parse_boot_argn("fuxi-canvas",&canvasArg,sizeof(canvasArg));\n'
-            '                if(canvasArg==1125u){canvasW=1125u;canvasH=2436u;}\n'
-            '                else if(canvasArg==1170u){canvasW=1170u;canvasH=2598u;}\n'
-            '                else if(canvasArg==1206u){canvasW=1206u;canvasH=2622u;}\n'
-            '            }\n'
-            '            installBootDimensions(canvasW,canvasH);\n'
-            '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
-            '            valid=width==canvasW && height==canvasH;\n'
-            '            if(valid) {\n'
-            '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
-            '                IOLog("NativeLegacyDisplay: canvas=%ux%u physical=%ux%u\\n",width,height,(unsigned)video.v_width,(unsigned)video.v_height);\n'
-            '                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);',
-        ),
-    ]
-    for old, new in replacements:
-        require(source.count(old) == 1, f'Cannot locate NativeLegacyDisplay DPU anchor: {old[:80]!r}')
-        source = source.replace(old, new, 1)
-    return source
-
 
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-legacy_cpp = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-legacy_original = legacy_cpp.read_text()
-try:
-    # Use the measured panel period for wake deadlines only. Keep the nominal
-    # refresh properties, presentation reports and latch timestamps intact.
-    display = adapt_fuxi_legacy_display(legacy_original)
-    # Both the immediate and staged paths call noteSurface. Its only outputs
-    # are diagnostic counters; preparing and walking the first four surfaces
-    # again is redundant with directSlot's pinned IOVA mapping.
-    note_surface = '        noteSurface(surface,memory);'
-    require(display.count(note_surface) == 2, 'fuxi direct surface observation sites')
-    display = display.replace(note_surface, '        if(phase1)noteSurface(surface,memory);')
-    # A prepared descriptor has a stable length. Query it once for the page
-    # walk rather than making a virtual call for each 4 KiB page.
-    walk_start = display.index('        unsigned count=0;bool ok=true;', display.index('    int directSlot('))
-    walk_end = display.index('        const uint32_t iova=ok?', walk_start)
-    walk = display[walk_start:walk_end]
-    require(walk.count('memory->getLength()') == 2, 'fuxi direct page walk bounds')
-    display = (display[:walk_start] + '        const IOByteCount mapLength=memory->getLength();\n'
-               + walk.replace('memory->getLength()', 'mapLength') + display[walk_end:])
-    notify628 = "else native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;"
-    assert display.count(notify628)==1
-    display=display.replace(notify628, """else {
-            uint64_t ns628=0;
-            absolutetime_to_nanoseconds(mach_absolute_time(),&ns628);
-            __atomic_store_n(&fuxi_notify628,uint32_t(ns628/1000),__ATOMIC_RELEASE);
-            native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;
-        }""")
-    anchor630 = "addValidated(request);stat(0);noteCadence(1);"
-    assert display.count(anchor630)==1
-    display=display.replace(anchor630, """addValidated(request);stat(0);
-        if (__atomic_load_n(&fuxi_req_enabled630,__ATOMIC_RELAXED)) {
-            auto dest=fuxi_req630[__atomic_load_n(&fuxi_seq626,__ATOMIC_RELAXED)&255];
-            dest[0]=validatedCount();
-            for(unsigned j=1;j<7;j++) dest[j]=0;
-            uint64_t now=mach_absolute_time(), ns=0, span=0;
-            absolutetime_to_nanoseconds(now,&ns);
-            nanoseconds_to_absolutetime(100000000ull,&span);
-            unsigned j=1;
-            // Log only relative timing candidates within the known request extent.
-            for(unsigned off=0;off+8<=kRequestDims+8 && j<7;off+=4) {
-                uint64_t v=0; memcpy(&v,bytes+off,8);
-                if(!v) continue;
-                if(v+span>=now && v<=now+span) {
-                    uint64_t t=0; absolutetime_to_nanoseconds(v,&t);
-                    dest[j++]=off+1; dest[j++]=uint32_t(t/1000-ns/1000);
-                } else if(v+100000000ull>=ns && v<=ns+100000000ull) {
-                    dest[j++]=off+65537; dest[j++]=uint32_t(v/1000-ns/1000);
-                }
-            }
-        }
-        noteCadence(1);""")
-    marker626 = "static inline void noteCadence(unsigned k) {"
-    assert display.count(marker626) == 1
-    display = display.replace(marker626, """extern "C" {
-volatile uint32_t fuxi_req630[256][7], fuxi_req_enabled630;
-volatile uint32_t fuxi_trace626[256][5], fuxi_seq626, fuxi_notify628;
-extern volatile uint32_t native_legacy_frame_info[8];
-}
-static inline void noteCadence(unsigned k) {
- if(k==1) {
-    uint64_t stamp=0;
-    absolutetime_to_nanoseconds(mach_absolute_time(),&stamp);
-    unsigned seq=__atomic_load_n(&fuxi_seq626,__ATOMIC_RELAXED);
-    auto r=fuxi_trace626[seq&255];
-    r[0]=uint32_t(stamp/1000);
-    r[1]=native_legacy_frame_info[2];
-    r[2]=native_legacy_frame_info[3];
-    r[3]=native_legacy_cadence_n[0];
-    r[4]=r[0]-__atomic_load_n(&fuxi_notify628,__ATOMIC_ACQUIRE);
-    __atomic_store_n(&fuxi_seq626,seq+1,__ATOMIC_RELEASE);
- }""")
-    for old, new in (
-        ('void armLatchTimer(bool initial) {', """uint64_t panelWakePeriod() const {
-#if defined(NATIVE_LEGACY_FRAME_INFO)
-        if (latchClock.period && latchClock.period > vsyncInterval - vsyncInterval/64 &&
-            latchClock.period < vsyncInterval + vsyncInterval/64)
-            return latchClock.period;
-#endif
-        return vsyncInterval;
-    }
-    void armLatchTimer(bool initial) {
-        // INTF_1 wakes the work loop and checks CTL_FLUSH itself. Avoid
-        // polling ahead of a fresh hardware edge; keep a one-poll grace
-        // period for IRQ dispatch. A missed edge or still-pending flush
-        // resumes the normal polling path, including its timeout.
-        if(initial && gopHwVblank && gopVsyncPll && gopLatch2Stage && latchTimer &&
-           latchPollAbs && &sheng_dpu_vblank_last_abs && &sheng_dpu_vblank_arm) {
-            const uint64_t edge=sheng_dpu_vblank_last_abs();
-            const uint64_t now=mach_absolute_time(), period=panelWakePeriod();
-            if(edge && now>=edge && now-edge<period) {
-                latchCoarseWake=false;
-                latchTimer->wakeAtTime(edge+period+latchPollAbs);
-                return;
-            }
-        }"""),
-        # The 300 us lead frequently missed the panel edge, discarding the
-        # anchor and forcing a full refresh of 150 us polling on the next frame.
-        ('nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);',
-         'nanoseconds_to_absolutetime(1200000ull,&latchLeadAbs);'),
-        ('nanoseconds_to_absolutetime(150000ull,&latchPollAbs);',
-         'nanoseconds_to_absolutetime(300000ull,&latchPollAbs);'),
-        ('const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};',
-         '''uint64_t lead=latchLeadAbs, poll=latchPollAbs;
-        const uint32_t setting=__atomic_load_n(&fuxi_wake565,__ATOMIC_RELAXED);
-        const uint32_t early=setting>>16, fine=setting&65535u;
-        if(early>=300 && early<=2000 && fine>=100 && fine<=500) {
-            nanoseconds_to_absolutetime(early*1000ull,&lead);
-            nanoseconds_to_absolutetime(fine*1000ull,&poll);
-        }
-        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,panelWakePeriod(),lead,poll};'''),
-        ('volatile uint64_t native_legacy_latch_stats[3];', 'volatile uint64_t native_legacy_latch_stats[3]; volatile uint32_t fuxi_ticks563, fuxi_wake565, fuxi_sync572[4];'),
-        ('void armVsync() {', 'void armVsync() { __atomic_fetch_add(&fuxi_sync572[0],1u,__ATOMIC_RELAXED); if(vsyncWanted()) __atomic_fetch_add(&fuxi_sync572[1],1u,__ATOMIC_RELAXED);'),
-        ('            native_legacy_vsync_notify(this,now,', '            __atomic_fetch_add(&fuxi_sync572[2],1u,__ATOMIC_RELAXED); native_legacy_vsync_notify(this,now,'),
-        ("noteEv('V');native_legacy_vsync_notify", "__atomic_fetch_add(&fuxi_sync572[3],1u,__ATOMIC_RELAXED);__atomic_fetch_add(&fuxi_ticks563,1u,__ATOMIC_RELAXED);noteEv('V');native_legacy_vsync_notify"),
-    ):
-        require(display.count(old) == 1, 'fuxi panel timing: ' + old)
-        display = display.replace(old, new)
-    legacy_cpp.write_text(display)
-    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
-finally:
-    legacy_cpp.write_text(legacy_original)
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
 def macho(data):
     """Load commands, segments and sections of an arm64e relocatable object."""
     magic, cpu, _, _, count = struct.unpack_from('<5I', data)
-    require(magic == 0xfeedfacf and cpu == 0x100000c, 'arm64 Mach-O object')
+    require(magic == 0xfeedfacf and cpu == 0x100000c, 'arm64e Mach-O object')
     commands, segments, offset = [], [], 32
     for _ in range(count):
         command, size = struct.unpack_from('<2I', data, offset)
@@ -874,35 +219,45 @@ def macho(data):
     return {'commands': commands, 'segments': segments}
 
 
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, name, count):
+    va = next(v for n, v, _ in found if n == name)
+    entries = {}
+    for segment in macho(data)['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0],
+                                                       struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0])
+    return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+
 obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
-image = macho(raw)
-st = next(p for c, p, _ in image['commands'] if c == 2)
-sy, count, strings, _ = struct.unpack_from('<4I', raw, st + 8)
-symbols = []
-for i in range(count):
-    ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
-    symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
-vtable = next(va for name, va, _ in symbols if name == '__ZTV19NativeLegacyDisplay')
-entries = {}
-for segment in image['segments']:
-    for sec in segment['sections']:
-        if sec['va'] <= vtable < sec['va'] + sec['size']:
-            ro, rc = struct.unpack_from('<2I', raw, sec['command_offset'] + 56)
-            for i in range(rc):
-                offset, bits = struct.unpack_from('<2I', raw, ro + i * 8)
-                if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
-                    word = struct.unpack_from('<Q', raw, sec['fileoff'] + offset)[0]
-                    entries[sec['va'] + offset] = (symbols[bits & 0xffffff][0], word)
-compiled = [entries.get(vtable + 16 + i * 8) for i in range(len(slots))]
-require(all(compiled) and vtable + 16 + len(slots) * 8 not in entries, f'Exact owned {len(slots)}-entry vtable')
-for i, (name, word) in enumerate(compiled):
+symbols = object_symbols(raw)
+compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots) + 1)
+require(all(compiled[:len(slots)]) and not compiled[len(slots)], f'Exact owned {len(slots)}-entry vtable')
+for i, (name, word) in enumerate(compiled[:len(slots)]):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
             f'Slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
+
 family = range(*(int(x, 16) for x in abi['family_text']))
 bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
 owned, native = [], []
-for i, (name, _) in enumerate(compiled):
+for i, (name, _) in enumerate(compiled[:len(slots)]):
     if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
         owned.append(i)
     elif '25IOMobileFramebufferLegacy' in name:
@@ -920,11 +275,10 @@ asm = OUT / 'original-bindings.S'
 DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
 text, addresses = '.text\n.p2align 2\n', ''
 for name, va in sorted(bindings.items()):
-    target = f'{va:#x}'
     if name in DATA:
         addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
     else:
-        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
+        addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
         text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
 asm.write_text(text)
 (OUT / 'original-addresses.S').write_text(addresses)
@@ -933,7 +287,8 @@ run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
 r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 
@@ -954,23 +309,30 @@ def compile_cpp(src, dst, extra=()):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
     run(cmd, cwd=r['directory'])
 
 
-source = DEVICE / 'package/LegacyDisplayProbe.cpp'
-keystore_source = DEVICE / 'package/KeyStoreProbe.cpp'
-gpu_probe_source = DEVICE / 'package/GpuPowerProbe.cpp'
-thermal_probe_source = DEVICE / 'package/ThermalProbe.cpp'
-cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
-compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
+pkg = DEVICE / 'package'
+plat = ROOT / 'kits/Sm8550Platform'
+source = pkg / 'LegacyDisplayProbe.cpp'
+keystore_source = pkg / 'KeyStoreProbe.cpp'
+gpu_probe_source = pkg / 'GpuPowerProbe.cpp'
+thermal_probe_source = pkg / 'ThermalProbe.cpp'
+thermal_level_source = pkg / 'ThermalLevel.cpp'
+cpufreq_probe_source = pkg / 'CpuFreqProbe.cpp'
+
+compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(pkg)])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
 adreno_stubs = '' if native_adreno else '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
-extern "C" volatile uint32_t native_adreno_method_stats[20][4];
+extern "C" volatile uint32_t native_adreno_method_stats[22][4];
+extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
+extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,void *) {return false;}
@@ -981,18 +343,10 @@ extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''
 
-# Older Adreno740 has only the legacy fence API. Report unavailable so
-# gpuWrote uses the existing fences_detail path, never a fabricated completion.
-if native_adreno and not (ROOT / 'drivers/Adreno740/NativeAdrenoScanoutSync.h').exists():
-    adreno_stubs += '''
-extern "C" bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
-extern "C" bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
-extern "C" void native_adreno_scanout_released(void) {}
-'''
-
+page_align_mask = PAGE_SIZE - 1
 support = OUT / 'LegacyDisplaySupport27.cpp'
 support.write_text(f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Generated by build-fuxi-legacy-display-27.py.
+// Generated by build-fuxi-legacy-display-27.py (PAGE_SIZE={PAGE_SIZE}).
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSDictionary.h>
@@ -1003,10 +357,58 @@ extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
+extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
+extern "C" volatile uint32_t sheng_power_mode;
+// Bridge GopFramebuffer IOMFBBrightnessLevel and QcomDsiBacklight LPM policy hooks (arm64e.kernel
+// static link rejects undefined weak_import function pointers).
+extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) {{
+    return qcom_dsi_backlight_set_level(level_q16) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+}}
+extern "C" uint32_t sheng_power_read_mode(void) {{
+    return __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE);
+}}
+extern "C" uint32_t sheng_backlight_lpm_scale(uint32_t level) {{
+    if (level == 0u || sheng_power_read_mode() != 1u) return level;
+    const uint32_t scaled = (level * 4u + 2u) / 5u;
+    return scaled ? scaled : 1u;
+}}
+// Safe zero/null fallbacks for optional planar IOSurface/attribute shims not yet bound in V57AP fixture;
+// 4-layer RGB/UBWC/10-bit/FP16 direct scanout runs natively and planar YUV falls back cleanly to GPU.
+extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) {{return 0;}}
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) {{return 0;}}
+extern "C" uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) {{return 0;}}
+extern "C" uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) {{return 0;}}
+extern "C" uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) {{return 0;}}
+extern "C" uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) {{return 0;}}
+extern "C" OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) {{return nullptr;}}
+// Safe fallbacks for optional diag / weak_import symbols rejected by arm64e.kernel static link.
+extern "C" volatile unsigned native_legacy_present_lead_us = 0;
+extern "C" volatile uint8_t native_legacy_cadence[2][1024] = {{}};
+extern "C" volatile uint32_t native_legacy_cadence_n[2] = {{}};
+extern "C" volatile uint32_t native_legacy_frame_info[8] = {{}};
+extern "C" volatile uint32_t sheng_sched_low_power = 0;
+extern "C" volatile uint32_t native_external_display_active = 0;
+extern "C" volatile uint32_t fuxi_cpu_tune = 0;
+extern "C" uint32_t fuxi_latch_count = 0, fuxi_latch_us[256] = {{}};
+extern "C" volatile uint32_t fuxi_submit_us567[256] = {{}}, fuxi_submit_n567 = 0;
+extern "C" volatile uint32_t fuxi_phase_us = 0, fuxi_ticks563 = 0, fuxi_wake565 = 0;
+extern "C" volatile uint32_t fuxi_sync572[4] = {{}}, fuxi_idle626 = 0;
+extern "C" volatile uint32_t fuxi_req630[256][7] = {{}}, fuxi_req_enabled630 = 0;
+extern "C" volatile uint32_t fuxi_trace626[256][5] = {{}}, fuxi_seq626 = 0;
+extern "C" void fuxi_bench_dark(bool) {{}}
+extern "C" void fuxi_cpufreq_touch_wake(void) {{}}
+extern "C" void fuxi_gpu_touch_wake(void) {{}}
+extern "C" void fuxi_touch_display_power(bool) {{}}
+extern "C" void fuxi_sensors_display_power(int) {{}}
+extern "C" bool qcom_dwc3_usb_host_attached(void) {{return false;}}
+extern "C" void sheng_touch_charger_changed(int) {{}}
+extern "C" void sheng_wifi_awdl_panel_power(int) {{}}
+extern "C" void fuxi_uvc_start(void) {{}}
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {{
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
-    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    const uint64_t bytes=(stride*height+{page_align_mask}ULL)&~uint64_t({page_align_mask}ULL);
     OSDictionary *properties=OSDictionary::withCapacity(6);
     if(!properties)return nullptr;
     const char *keys[]={{"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
@@ -1056,31 +458,35 @@ extern "C" bool sm8550_apps_smmu_lock(void) {{
     return true;
 }}
 extern "C" void sm8550_apps_smmu_unlock(void) {{IOLockUnlock(fuxi_apps_smmu_lock);}}
+extern "C" void sheng_display_standby_notify(bool off) {{
+    if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(!off);
+}}
+extern "C" void sheng_display_standby_wait_awake(void) {{}}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {{return 0;}}
-// Optional Adreno weak-import hooks not enabled on fuxi: supply strong definitions so the
-// arm64e.kernel link resolves PAC auth pointers cleanly (equivalent to absent weak hooks).
 extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {{return -1;}}
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) {{return KERN_NOT_SUPPORTED;}}
-// sheng_dpu_vblank_register/arm/last_abs are implemented in LegacyDisplayProbe.cpp (SM8550 INTF_1 hardware VBlank).
-extern "C" void sheng_display_standby_notify(bool) {{}}
-extern "C" void sheng_display_standby_wait_awake(void) {{}}
-extern "C" void sheng_gpu_note_display_wait(void) {{}}
 {adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', extra=['-Oz', '-I', str(ROOT / 'drivers/AppleKeyStoreState')])
-compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-Oz', '-I', str(DEVICE / 'package')])
-compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(DEVICE / 'package')])
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o',
+            extra=['-I', str(pkg), '-I', str(ROOT / 'drivers/AppleKeyStoreState')])
+compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-I', str(pkg)])
+compile_cpp(thermal_level_source, OUT / 'ThermalLevel.o', extra=['-I', str(pkg)])
+thermal_level_late = OUT / 'ThermalLevel.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_ThermalLevel.cpp',
+     OUT / 'ThermalLevel.o', thermal_level_late])
+compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(pkg)])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
-    '-Oz',
-    '-I', str(DEVICE / 'package'),
+    '-I', str(pkg),
     '-I', str(ROOT / 'drivers/Adreno740'),
     '-I', str(ROOT / 'kits/AdrenoPM4'),
     '-I', str(ROOT / 'kits/AdrenoFirmware'),
     '-I', str(ROOT / 'kits/ArmSmmu4K'),
-    '-I', str(ROOT / 'kits/Sm8550Platform'),
+    '-I', str(plat),
+    '-I', str(plat / 'gpu'),
     '-I', str(ROOT / 'build/sheng-gmu'),
     '-I', str(ROOT / 'build/sheng-gpu-smmu'),
     '-I', str(ROOT / 'build/adreno740/include'),
@@ -1089,48 +495,36 @@ compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
 
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
 
-# round 80: SoftwareAES (NativeAES, an IOAESAccelerator of IOCryptoAcceleratorFamily) for FairPlay 0x899 & nonce 0x8a4
+# Build NativeAES (UniXNU drivers/SoftwareAES) against V57AP 24A446 IOCryptoAcceleratorFamily ABI
+# so AppleImage4 finishes matching /defaults and IOKit goes quiet for configd/InterfaceNamer/Preferences.
 AES_OUT = OUT / 'software-aes'
 AES_OUT.mkdir(parents=True, exist_ok=True)
-aes_abi = json.loads((Path(__file__).resolve().parent / f'software-aes-{BUILD}.json').read_text())
+AES_ABI_PATH = Path(__file__).resolve().with_name('software-aes-24A446.json')
+aes_abi = json.loads(AES_ABI_PATH.read_text())
 require(aes_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'AES fixture of the same collection')
 require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size of OriginalAESABI.h')
 compile_cpp(ROOT / 'drivers/SoftwareAES/NativeAES.cpp', AES_OUT / 'NativeAES.o', extra=['-DNATIVE_AES_DARWIN26=1'])
 aes_raw = (AES_OUT / 'NativeAES.o').read_bytes()
-aes_img = macho(aes_raw)
-aes_st = next(p for c, p, _ in aes_img['commands'] if c == 2)
-aes_sy, aes_cnt, aes_strs, _ = struct.unpack_from('<4I', aes_raw, aes_st + 8)
-aes_found = []
-for i in range(aes_cnt):
-    ix, kind, _, _, va = struct.unpack_from('<IBBHQ', aes_raw, aes_sy + i * 16)
-    aes_found.append((aes_raw[aes_strs + ix:aes_raw.index(b'\0', aes_strs + ix)].decode(), va, kind))
+aes_found = object_symbols(aes_raw)
 aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
 aes_pure = int(aes_abi['pure_target'], 16)
 aes_bindings = {n: int(v, 16) + slide for n, v in aes_abi['bindings'].items()}
 aes_vt = '__ZTV9NativeAES'
-aes_vt_va = next(va for name, va, _ in aes_found if name == aes_vt)
-aes_map = {}
-for segment in aes_img['segments']:
-    for sec in segment['sections']:
-        if sec['va'] <= aes_vt_va < sec['va'] + sec['size']:
-            ro, rc = struct.unpack_from('<2I', aes_raw, sec['command_offset'] + 56)
-            for i in range(rc):
-                off_, bits_ = struct.unpack_from('<2I', aes_raw, ro + i * 8)
-                if bits_ >> 27 & 1 and bits_ >> 25 & 3 == 3 and bits_ >> 28 == 11:
-                    w_ = struct.unpack_from('<Q', aes_raw, sec['fileoff'] + off_)[0]
-                    aes_map[sec['va'] + off_] = (aes_found[bits_ & 0xffffff][0], w_)
 aes_family = ('19IOCryptoAccelerator', '16IOAESAccelerator')
-aes_entries = [aes_map.get(aes_vt_va + 16 + i * 8) for i in range(len(aes_slots) + 1)]
-require(all(aes_entries[:len(aes_slots)]) and not aes_entries[len(aes_slots)], f'{aes_vt}: exactly the {len(aes_slots)} IOAESAccelerator entries')
+aes_entries = object_vtable(aes_raw, aes_found, aes_vt, len(aes_slots) + 1)
+require(all(aes_entries[:len(aes_slots)]) and not aes_entries[len(aes_slots)],
+        f'{aes_vt}: exactly the {len(aes_slots)} IOAESAccelerator entries')
 aes_own = ('__ZN9NativeAES', '__ZNK9NativeAES')
 for i, (name, word) in enumerate(aes_entries[:len(aes_slots)]):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == aes_slots[i][1],
@@ -1141,6 +535,8 @@ for i, (name, word) in enumerate(aes_entries[:len(aes_slots)]):
         require(aes_slots[i][0] != aes_pure, f'{aes_vt} slot {i}: the abstract original slot is implemented')
         require(aes_bindings.setdefault(name, aes_slots[i][0] + slide) == aes_slots[i][0] + slide,
                 f'{aes_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{aes_vt} slot {i} ({name}) is a kernel method within the IOService slots')
 aes_used = {n for n, _, k in aes_found if k == 1 and any(c in n for c in aes_family)}
 require(not (aes_used - set(aes_bindings)), f'AES imports bound to the collection: {sorted(aes_used - set(aes_bindings))}')
 aes_used |= {e[0] for e in aes_entries[:len(aes_slots)] if not e[0].startswith(aes_own) and any(c in e[0] for c in aes_family)}
@@ -1157,54 +553,17 @@ for name in sorted(aes_used):
 for stem in ('aes-bindings', 'aes-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', AES_OUT / (stem + '.S'), '-o', AES_OUT / (stem + '.o')])
 aes_late = AES_OUT / 'NativeAES.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',
-     AES_OUT / 'NativeAES.o', aes_late])
-compile_cpp(DEVICE / 'package/SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp', AES_OUT / 'NativeAES.o', aes_late])
+aes_probe_source = pkg / 'SoftwareAesProbe.cpp'
+compile_cpp(aes_probe_source, AES_OUT / 'SoftwareAesProbe.o')
 print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
 
-# round 87: USB device/host mode (QcomDwc3: SM8550 DWC3 behind AppleUSBXDCI + AppleUSBXHCI)
-def _pac_discriminator(name):
-    mask = (1 << 64) - 1
-    rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask
-    k0, k1 = struct.unpack('<2Q', bytes([0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79, 0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4]))
-    v = [0x736f6d6570736575 ^ k0, 0x646f72616e646f6d ^ k1, 0x6c7967656e657261 ^ k0, 0x7465646279746573 ^ k1]
-    def rounds(n):
-        for _ in range(n):
-            v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
-            v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
-            v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
-            v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
-    data = name.encode()
-    full = len(data) & ~7
-    for i in range(0, full, 8):
-        m = struct.unpack_from('<Q', data, i)[0]
-        v[3] ^= m; rounds(2); v[0] ^= m
-    b = (len(data) << 56) & mask
-    for i, c in enumerate(data[full:]):
-        b |= c << (8 * i)
-    v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xff; rounds(4)
-    return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xffff + 1
 
-def _obj_symbols_and_vtable(raw_bytes, vt_name, count):
-    img_ = macho(raw_bytes)
-    st_ = next(p for c, p, _ in img_['commands'] if c == 2)
-    sy_, cnt_, strs_, _ = struct.unpack_from('<4I', raw_bytes, st_ + 8)
-    found_ = []
-    for i in range(cnt_):
-        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', raw_bytes, sy_ + i * 16)
-        found_.append((raw_bytes[strs_ + ix:raw_bytes.index(b'\0', strs_ + ix)].decode(), va, kind))
-    vt_va = next(va for name, va, _ in found_ if name == vt_name)
-    rmap = {}
-    for segment in img_['segments']:
-        for sec in segment['sections']:
-            if sec['va'] <= vt_va < sec['va'] + sec['size']:
-                ro, rc = struct.unpack_from('<2I', raw_bytes, sec['command_offset'] + 56)
-                for i in range(rc):
-                    off_, bits_ = struct.unpack_from('<2I', raw_bytes, ro + i * 8)
-                    if bits_ >> 27 & 1 and bits_ >> 25 & 3 == 3 and bits_ >> 28 == 11:
-                        w_ = struct.unpack_from('<Q', raw_bytes, sec['fileoff'] + off_)[0]
-                        rmap[sec['va'] + off_] = (found_[bits_ & 0xffffff][0], w_)
-    return found_, [rmap.get(vt_va + 16 + i * 8) for i in range(count)]
+
+def _usb_obj_symbols_and_vtable(raw, vt, count):
+    found = object_symbols(raw)
+    return found, object_vtable(raw, found, vt, count)
 
 USB = DEVICE / 'drivers/QcomDwc3'
 require((USB / 'QcomDwc3.cpp').exists(), 'QcomDwc3 module directory')
@@ -1294,7 +653,7 @@ compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', extra=usb_flags)
 compile_cpp(DEVICE / 'package/UsbProbe.cpp', USB_OUT / 'UsbProbe.o', extra=usb_flags)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_vt = '__ZTV12QcomDwc3Xdci'
-usb_found, usb_entries = _obj_symbols_and_vtable(usb_raw, usb_vt, len(usb_slots))
+usb_found, usb_entries = _usb_obj_symbols_and_vtable(usb_raw, usb_vt, len(usb_slots))
 usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
 require(all(usb_entries), f'{usb_vt}: at least the {len(usb_slots)} AppleUSBXDCI entries')
 for i, (name, word) in enumerate(usb_entries):
@@ -1307,7 +666,7 @@ for i, (name, word) in enumerate(usb_entries):
         require(i < usb_abi.get('base_slots', 168), f'{usb_vt} slot {i} ({name}) is inherited from IOService')
 usb_slot_by_diversity = {d: i for i, (_, d) in enumerate(usb_slots)}
 for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXDCI' in n} - set(usb_bindings)):
-    slot = usb_slot_by_diversity.get(_pac_discriminator(name[1:]))
+    slot = usb_slot_by_diversity.get(discriminator(name[1:]))
     require(slot is not None and slot not in usb_pure, f'{name}: an original concrete AppleUSBXDCI slot')
     usb_bindings[name] = usb_slots[slot][0] + slide
 
@@ -1331,31 +690,51 @@ print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} matches the origina
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
+     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o',
+     OUT / 'ThermalProbe.o', thermal_level_late, OUT / 'CpuFreqProbe.o', OUT / 'GpuPowerProbe.o',
+     gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o'])
 
+gop_dir = DEVICE / 'drivers/GopFramebuffer'
+if not (gop_dir / 'NativeLegacyDisplay.cpp').is_file():
+    gop_dir = ROOT / 'drivers/GopFramebuffer'
+
 sources = [
-    ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
-    ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
-    ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
-    ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
-    ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
-    ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
-    ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
-    ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
-    ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h',
-    ROOT / 'drivers/GopFramebuffer/NativeGpuTrace.h',
+    gop_dir / 'NativeLegacyDisplay.cpp',
+    gop_dir / 'NativeLegacyRequest.h',
+    gop_dir / 'NativeDpuBackend.h',
+    gop_dir / 'NativeLatchSchedule.h',
+    gop_dir / 'NativeScanReturn.h',
+    gop_dir / 'NativeSnapshotPin.h',
+    gop_dir / 'NativeTimedPresent.h',
+    gop_dir / 'NativeGOPPresenter.cpp',
+    gop_dir / 'NativeGOPWire.h',
+    gop_dir / 'NativeHalfCodes.h',
+    gop_dir / 'NativeGpuTrace.h',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
+    ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     source,
     keystore_source,
+    pkg / 'AksDiagExport.h',
+    aes_probe_source,
     thermal_probe_source,
+    thermal_level_source,
+    pkg / 'ThermalProbe.h',
+    pkg / 'ThermalLevel.h',
+    pkg / 'ThermalPolicy.h',
+    pkg / 'CpuFreqSnapshot.h',
+    pkg / 'ShengPowerPolicy.h',
     cpufreq_probe_source,
     gpu_probe_source,
-    DEVICE / 'package/GpuPowerBoard.h',
-    DEVICE / 'package/BootLatencyTrace.h',
+    pkg / 'GpuPowerBoard.h',
+    pkg / 'GpuDcvsPolicy.h',
+    pkg / 'GpuIfpc.h',
+    pkg / 'GpuLlcc.h',
+    pkg / 'BootLatencyTrace.h',
     ABI_PATH,
+    AES_ABI_PATH,
     Path(__file__).resolve(),
 ]
 
@@ -1368,7 +747,8 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    source_sha256={source_name(p): sha(p) for p in sources},
+    page_size=PAGE_SIZE,
+    source_sha256={source_name(p): sha(p) for p in sources if p.is_file()},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'],
     compiled_object_sha256=sha(obj),
@@ -1380,4 +760,5 @@ def source_name(path):
     original_bindings='fixed-collection-addresses',
     original_instructions_modified=False,
 ), indent=2) + '\n')
-print(f'Built fuxi Legacy display + KeyStore archive on V57AP {BUILD}: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')
+print(f'Built fuxi Legacy display + KeyStore archive on V57AP {BUILD} ({PAGE_SIZE}B pages): '
+      f'{len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

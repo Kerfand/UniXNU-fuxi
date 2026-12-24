@@ -150,6 +150,10 @@ def main():
         verb = 'SWP-7ffe-%04x-0000-0000-0000' % o.args[0]
     elif o.cmd == 'cpu' and len(o.args) == 1:
         verb = 'SWP-7ffd-%04x-0000-0000-0000' % o.args[0]
+    elif o.cmd == 'bl' and len(o.args) == 1:
+        verb = 'SWP-7ff7-%04x-0000-0000-0000' % o.args[0]
+    elif o.cmd == 'wake' and len(o.args) == 2:
+        verb = 'SWP-7ff6-%04x-%04x-0000-0000' % (o.args[0], o.args[1])
     elif o.cmd == 'tap' and len(o.args) == 2:
         verb = 'TAP-%04x-%04x' % tuple(o.args)
     elif o.cmd == 'swipe' and len(o.args) in (4, 5):

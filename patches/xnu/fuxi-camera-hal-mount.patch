@@ -2,7 +2,7 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8600,11 +8600,57 @@
+@@ -8600,11 +8600,61 @@
  volatile int native_audio_hal_stage = -1;
  volatile int native_audio_hal_status = -1;
 +volatile int native_camera_hal_stage = -1;
@@ -23,7 +23,7 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
 +	 * /System/Library before submounts (/System/Library/Extensions, LaunchDaemons, Audio/Plug-Ins/HAL). */
 +	{
 +		uint32_t cam_enabled = 1;
-+		PE_parse_boot_argn("camera", &cam_enabled, sizeof(cam_enabled));
++		PE_parse_boot_argn("camera-hal", &cam_enabled, sizeof(cam_enabled));
 +		if (cam_enabled != 0) {
 +			vnode_t mc_probe = NULLVP;
 +			int mc_exists = (vnode_lookup("/System/Library/MediaCapture", 0, &mc_probe, vfs_context_current()) == 0);
@@ -48,6 +48,10 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
 +			}
 +			printf("camera: hal mount stage %d status %d (mc_dir=%d)\n",
 +			    native_camera_hal_stage, native_camera_hal_status, mc_exists);
++		}
++		uint32_t v57_enabled = 1;
++		PE_parse_boot_argn("camera-v57", &v57_enabled, sizeof(v57_enabled));
++		if (v57_enabled != 0) {
 +			static const char cam_v57_source[] = "/private/var/ngpu/camera-v57",
 +			    cam_v57_point[] = "/System/Library/PrivateFrameworks/CMCapture.framework/V57";
 +			native_gpu_addon_mount(p, scratch, 0x400, cam_v57_source, sizeof(cam_v57_source),

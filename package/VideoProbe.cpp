@@ -19,6 +19,7 @@ extern "C" {
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
+#include "ShengScm.h"
 #include "Sm8550AppsSmmu.h"
 #include "Sm8550VideoCc.h"
 #include "ArmSmmu4KLive.h"
@@ -49,6 +50,9 @@ volatile uint32_t native_video_fw_errors;
 namespace {
 constexpr uint64_t kVpu = QCOM_IRIS_BASE, kRsc = 0x17a20000, kCmdDb = 0x81c60000, kCarveout = 0x9bb00000;
 constexpr uint64_t kCarveoutSize = 0x700000, kCmdDbSize = 0x20000;
+/* Fixed < 4 GiB PAS metadata slot immediately after FUXI_MODEM_LOW_META (0x81480000..0x81485000),
+ * well below xbl_dt_log_merged (0x81a00000) and outside XNU DRAM (>= 0x8c0000000). */
+constexpr uint64_t kVpuLowMetaBase = 0x81485000ull, kVpuLowMetaSpan = 0x10000ull;
 constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kMvs0Hz = 1332000000u, kRscTcs = 0xd00;
 constexpr unsigned kOwnedTcs = 2;                 // shared with USB and the microphone rail, under the apps SMMU lock
 constexpr uint32_t kLevelNominal = 256;           // RPMH_REGULATOR_LEVEL_NOM
@@ -70,24 +74,6 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIO
 }
 void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
-// fuxi round 203: the VPU power-up froze the board twice ([fuxi-vstep] ended at "vote" / "pas init"); the USB serial loses whatever
-// is still queued at a hard hang, so each step waits for the line to drain before going on: the last line is then the step that hung.
-#define VSTEP(...) do {printf("[fuxi-vstep] " __VA_ARGS__); IOSleep(150);} while (0)
-// fuxi round 203: the carveout is mapped write-combined; memcpy/bzero there (DC ZVA, unaligned pairs) are what HANDOFF rule 7 forbids.
-void copyWc(volatile uint8_t *to, const uint8_t *from, size_t n)
-{
-    size_t i = 0;
-    if (!((uintptr_t)to & 7))
-        for (; i + 8 <= n; i += 8) {uint64_t w; memcpy(&w, from + i, 8); *reinterpret_cast<volatile uint64_t *>(to + i) = w;}
-    for (; i < n; ++i) to[i] = from[i];
-}
-void zeroWc(volatile uint8_t *to, size_t n)
-{
-    size_t i = 0;
-    for (; i < n && ((uintptr_t)(to + i) & 7); ++i) to[i] = 0;
-    for (; i + 8 <= n; i += 8) *reinterpret_cast<volatile uint64_t *>(to + i) = 0;
-    for (; i < n; ++i) to[i] = 0;
-}
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; barrier();}
 uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
@@ -99,6 +85,24 @@ void cleanToPoc(const volatile void *start, size_t length)
     for (uintptr_t a = reinterpret_cast<uintptr_t>(start) & ~(line - 1); a < reinterpret_cast<uintptr_t>(start) + length; a += line)
         __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     barrier();
+}
+// On fuxi, gDramBase is 0x8c0000000 so low DRAM / PIL carveouts (0x81485000, 0x9bb00000) map as
+// Device-GRE where DC ZVA (bzero) and unaligned overlapping STP/STR (memcpy) fault on ARMv8.
+void copyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t len)
+{
+    for (; len && (reinterpret_cast<uintptr_t>(dst) & 7u); --len) *dst++ = *src++;
+    for (; len >= 8u; len -= 8u, dst += 8u, src += 8u) {
+        uint64_t word = 0;
+        memcpy(&word, src, sizeof(word));
+        *reinterpret_cast<volatile uint64_t *>(dst) = word;
+    }
+    for (; len; --len) *dst++ = *src++;
+}
+void zeroDevice(volatile uint8_t *dst, size_t len)
+{
+    for (; len && (reinterpret_cast<uintptr_t>(dst) & 7u); --len) *dst++ = 0;
+    for (; len >= 8u; len -= 8u, dst += 8u) *reinterpret_cast<volatile uint64_t *>(dst) = 0;
+    for (; len; --len) *dst++ = 0;
 }
 void fail(int step, int error) {native_video_stats[1] = error; native_video_stats[0] = -step;}
 
@@ -204,24 +208,40 @@ int kitWrite64(void *, size_t at, uint64_t value)
 }
 int kitBarrier(void *) {barrier(); return 0;}
 
-// ---- secure world calls: SMCCC with up to four value arguments, interrupted calls resumed, busy ones retried ----
+// ---- secure world calls: SMCCC with up to four value arguments, interrupted/waitq calls resumed, busy ones retried ----
 struct ScmResult {int64_t x0; uint64_t x1;};
 ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64_t b, uint64_t c, uint64_t d, unsigned rwSecond = 0)
 {
     ScmResult result = {-1, 0};
-    const uint32_t arginfo = qcom_scm_args(count, 0, rwSecond ? QCOM_SCM_RW : 0, 0);
+    const uint32_t baseArginfo = qcom_scm_args(count, 0, rwSecond ? QCOM_SCM_RW : 0, 0);
+    const uint64_t baseFn = qcom_scm_fn(svc, command);
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t function = qcom_scm_fn(svc, command), session = 0;
+        uint64_t function = baseFn, session = 0;
+        uint32_t curArginfo = baseArginfo;
+        uint64_t curA = a, curB = b, curC = c, curD = d;
+        sheng_scm_lock();
         for (unsigned resumes = 0;;) {
-            register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
-                              x4 __asm__("x4") = c, x5 __asm__("x5") = d, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
+            register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = curArginfo, x2 __asm__("x2") = curA, x3 __asm__("x3") = curB,
+                              x4 __asm__("x4") = curC, x5 __asm__("x5") = curD, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
             __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                              :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
             result = {(int64_t)x0, x1};
-            if ((int64_t)x0 != QCOM_SCM_INTERRUPTED || ++resumes > 100000) break;
-            function = QCOM_SCM_INTERRUPTED;
-            session = x6;
+            if ((int64_t)x0 == QCOM_SCM_INTERRUPTED && ++resumes <= 100000) {
+                function = QCOM_SCM_INTERRUPTED;
+                session = x6;
+                continue;
+            }
+            if ((int64_t)x0 == 3 /* QCOM_SCM_WAITQ_WAKE */ && ++resumes <= 100000) {
+                function = (1u << 30) | (2u << 24) | (0x24u << 8) | 0x01u;
+                curArginfo = 1u;
+                curA = x2 & 0xffffffffu;
+                curB = curC = curD = 0;
+                session = 0;
+                continue;
+            }
+            break;
         }
+        sheng_scm_unlock();
         if (result.x0 != QCOM_SCM_V2_EBUSY) break;
         IOSleep(30);
     }
@@ -249,24 +269,28 @@ bool vote()
             native_video_stats[14] |= 2;
         if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
         ok = native_video_stats[14] == 7;
-        VSTEP("vote db res=%d lock\n", native_video_stats[14]);
         AppsSmmuLock guard;
-        VSTEP("vote locked\n");
-        auto send = [&](uint32_t address, uint32_t value) {
+        if (!guard.ready()) ok = false;
+        auto send = [&](uint32_t address, uint32_t value) -> bool {
             QcomRpmhWrite writes[16];
             const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
+            if (!n) return false;
             for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            IOSleep(2);
+            const uint32_t bit = 1u << kOwnedTcs;
+            bool done = false;
+            for (unsigned ms = 0; ms < 50; ++ms) {
+                if (rd(v.rsc, kRscTcs + layout.irq_status) & bit) { done = true; break; }
+                IOSleep(1);
+            }
             const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
             for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
+            return done;
         };
         if (ok) {
-            send(mxc.address, mxcLevel);
-            VSTEP("vote mxc %x=%u\n", mxc.address, mxcLevel);
-            send(mmcx.address, mmcxLevel);
-            VSTEP("vote mmcx %x=%u\n", mmcx.address, mmcxLevel);
-            // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
-            send(mm1.address, 1u << 30 | 1u << 29 | 1u);
+            ok = send(mxc.address, mxcLevel) &&
+                 send(mmcx.address, mmcxLevel) &&
+                 // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
+                 send(mm1.address, 1u << 30 | 1u << 29 | 1u);
         }
     }
     unmap(dbw);
@@ -278,9 +302,9 @@ bool vote()
 // ---- the core's platform ops ----
 int powerOnController(void *)
 {
-    VSTEP("vote\n");
+    printf("[fuxi-vstep] vote\n");
     if (!vote()) return -EIO;
-    VSTEP("cc on\n");
+    printf("[fuxi-vstep] cc on\n");
     if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {
         native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
         return -EIO;
@@ -289,8 +313,8 @@ int powerOnController(void *)
 }
 int powerOnHardware(void *)
 {
-    VSTEP("hw on\n");
-    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {VSTEP("hw on ok\n"); return 0;}
+    printf("[fuxi-vstep] hw on\n");
+    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {printf("[fuxi-vstep] hw on ok\n"); return 0;}
     native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
     return -EIO;
 }
@@ -309,36 +333,50 @@ int loadFirmwareImage()
     if (native_gpu_addon_stage < 1) return -EAGAIN;
     void *file = nullptr;
     uint64_t size = 0;
-    VSTEP("fw open\n");
+    printf("[fuxi-vstep] fw open\n");
     int rc = sheng_fw_open(kFirmware, &file, &size);
     if (rc) return -rc;
     QcomMdtImage *image = IOMallocType(QcomMdtImage);
-    IOBufferMemoryDescriptor *meta = nullptr;
+    Window metaWin = {};
     Window region = {};
     rc = qcom_mdt_parse(image, size, fileRead, file) ? -EINVAL : 0;
     if (!rc && qcom_mdt_span(image) > kCarveoutSize) rc = -EINVAL;
-    uint64_t bytes = rc ? 0 : qcom_mdt_metadata_size(image);
+    const uint64_t bytes = rc ? 0 : qcom_mdt_metadata_size(image);
+    const uint64_t occupied = (bytes + 4095ull) & ~4095ull;
+    if (!rc && (!bytes || occupied > kVpuLowMetaSpan)) rc = -EINVAL;
+    if (!rc && !mapWindow(metaWin, kVpuLowMetaBase, occupied, kIOMapWriteCombineCache)) rc = -ENOMEM;
     if (!rc) {
-        meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut |
-            (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes, 0xfffffffffffff000ull);
-        if (!meta || meta->prepare() != kIOReturnSuccess) rc = -ENOMEM;
+        uint8_t *tmp = static_cast<uint8_t *>(IOMallocData(size_t(bytes)));
+        if (!tmp) {
+            rc = -ENOMEM;
+        } else {
+            if (qcom_mdt_metadata(image, fileRead, file, tmp, bytes)) {
+                rc = -EIO;
+            } else {
+                zeroDevice(metaWin.va, size_t(occupied));
+                copyToDevice(metaWin.va, tmp, size_t(bytes));
+                cleanToPoc(metaWin.va, size_t(occupied));
+            }
+            IOFreeData(tmp, size_t(bytes));
+        }
     }
+    printf("[fuxi-vstep] pas init rc=%d bytes=%llu pa=%#llx\n", rc, (unsigned long long)bytes,
+           (unsigned long long)kVpuLowMetaBase);
     if (!rc) {
-        uint8_t *va = static_cast<uint8_t *>(meta->getBytesNoCopy());
-        if (qcom_mdt_metadata(image, fileRead, file, va, bytes)) rc = -EIO;
-        else cleanToPoc(va, bytes);
+        const ScmResult initRes = scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_INIT_IMAGE, 2,
+                                      QCOM_IRIS_PAS_ID, kVpuLowMetaBase, 0, 0, 1);
+        printf("[fuxi-vstep] pas init done x0=%lld x1=%llu\n", (long long)initRes.x0,
+               (unsigned long long)initRes.x1);
+        if (!scmOk(initRes)) rc = -EIO;
     }
-    VSTEP("pas init rc=%d\n", rc);
-    if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_INIT_IMAGE, 2, QCOM_IRIS_PAS_ID,
-                          meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), 0, 0, 1)))
-        rc = -EIO;
-    VSTEP("pas init done rc=%d x0=%d reloc=%d span=%llx\n", rc, native_video_stats[12], image->relocatable,
-          (unsigned long long)qcom_mdt_span(image));
-    if (!rc && image->relocatable &&
-        !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_MEM_SETUP, 3, QCOM_IRIS_PAS_ID, kCarveout, qcom_mdt_span(image), 0)))
-        rc = -EIO;
+    if (!rc && image->relocatable) {
+        const ScmResult memRes = scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_MEM_SETUP, 3,
+                                     QCOM_IRIS_PAS_ID, kCarveout, qcom_mdt_span(image), 0);
+        printf("[fuxi-vstep] mem setup x0=%lld x1=%llu\n", (long long)memRes.x0,
+               (unsigned long long)memRes.x1);
+        if (!scmOk(memRes)) rc = -EIO;
+    }
     bool initialized = !rc;
-    VSTEP("mem setup rc=%d segs=%u\n", rc, image->count);
     if (!rc && !mapWindow(region, kCarveout, kCarveoutSize, kIOMapWriteCombineCache)) rc = -ENOMEM;
     constexpr size_t kChunk = 256 * 1024;
     uint8_t *bounce = rc ? nullptr : static_cast<uint8_t *>(IOMallocData(kChunk));
@@ -352,19 +390,17 @@ int loadFirmwareImage()
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sheng_fw_read(file, s.file_offset + done, bounce, n)) {rc = -EIO; break;}
-            copyWc(to + done, bounce, n);
+            copyToDevice(to + done, bounce, n);
             done += n;
         }
-        if (!rc && s.memory_size > s.file_size) zeroWc(to + s.file_size, (size_t)(s.memory_size - s.file_size));
-        VSTEP("seg %u at %llx file %llx mem %llx rc=%d\n", i, (unsigned long long)at, (unsigned long long)s.file_size,
-              (unsigned long long)s.memory_size, rc);
+        if (!rc && s.memory_size > s.file_size) zeroDevice(to + s.file_size, (size_t)(s.memory_size - s.file_size));
     }
     barrier();
     if (bounce) IOFreeData(bounce, kChunk);
     unmap(region);
-    VSTEP("auth rc=%d\n", rc);
+    printf("[fuxi-vstep] auth rc=%d\n", rc);
     if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;
-    VSTEP("cp rc=%d\n", rc);
+    printf("[fuxi-vstep] cp rc=%d\n", rc);
     // tz_cp_config_vpu3
     if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {
         scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);
@@ -372,7 +408,7 @@ int loadFirmwareImage()
     } else if (rc && initialized) {
         scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);
     }
-    if (meta) {meta->complete(); meta->release();}
+    unmap(metaWin);
     IOFreeType(image, QcomMdtImage);
     sheng_fw_close(file);
     return rc;
@@ -382,7 +418,7 @@ int loadFirmware(void *)
 {
     const int rc = loadFirmwareImage();
     native_video_stats[10] = rc;
-    VSTEP("fw done rc=%d\n", rc);
+    printf("[fuxi-vstep] fw done rc=%d\n", rc);
     return rc;
 }
 void unloadFirmware(void *) {scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);}
@@ -410,13 +446,13 @@ void primary(void *)
 }
 bool waitInit(void *, unsigned ms)
 {
-    VSTEP("wait init %u ms\n", ms);
+    printf("[fuxi-vstep] wait init %u ms\n", ms);
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     while (!v.initSignalled && mach_absolute_time() < deadline) IOLockSleepDeadline(v.lock, &v.initSignalled, deadline, THREAD_UNINT);
     const bool signalled = v.initSignalled;
     v.initSignalled = false;
-    VSTEP("wait init -> %d irq=%d\n", signalled, native_video_stats[3]);
+    printf("[fuxi-vstep] wait init -> %d irq=%d\n", signalled, native_video_stats[3]);
     return signalled;
 }
 void signalInit(void *) {v.initSignalled = true; IOLockWakeup(v.lock, &v.initSignalled, false);}
@@ -564,6 +600,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     if (!memory) {refused(1, 0); return -ENOMEM;}
     if (const IOReturn wired = memory->prepare(); wired != kIOReturnSuccess) {refused(2, (int)wired); memory->release(); return -ENOMEM;}
     bzero(memory->getBytesNoCopy(), (size_t)bytes);
+    cleanToPoc(memory->getBytesNoCopy(), (size_t)bytes);
     uint32_t iova = 0;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) {refused(3, rc); memory->complete(); memory->release(); return rc;}
@@ -671,6 +708,7 @@ bool start()
             region, ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~UINT64_C(4095));
         if (!memory || memory->prepare() != kIOReturnSuccess) {if (memory) memory->release(); fail(StQueues, -ENOMEM); return false;}
         bzero(memory->getBytesNoCopy(), region);
+        cleanToPoc(memory->getBytesNoCopy(), region);
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
         if (rc) {memory->complete(); memory->release(); fail(StQueues, rc); return false;}
@@ -700,16 +738,24 @@ bool start()
     thread_deallocate(thread);
     __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);
     native_video_stats[0] = StReady;
+    printf("[fuxi-video] ready stage=%d bank=%u asid=%u oas=%u uc=%#x/%u\n",
+           (int)native_video_stats[0], v.domain.bank, v.domain.asid,
+           v.mmu.arena.config.output_bits, v.uc.iova, region);
     return true;
 }
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
-
 extern "C" void sheng_video_probe(void)
 {
     unsigned enabled = 1;   /* sheng-video=0 leaves the VPU off and VideoToolbox its own codecs */
     PE_parse_boot_argn("sheng-video", &enabled, sizeof enabled);
     if (!enabled) return;
-    if (start() && qcom_iris_video_publish) qcom_iris_video_publish();
+    if (start()) {
+        if (qcom_iris_video_publish) qcom_iris_video_publish();
+    } else {
+        printf("[fuxi-video] failed stage=%d err=%d dom=%#x mmu=%#x\n",
+               (int)native_video_stats[0], (int)native_video_stats[1],
+               (unsigned)native_video_stats[2], (unsigned)native_video_stats[15]);
+    }
 }

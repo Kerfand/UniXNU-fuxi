@@ -86,10 +86,9 @@ static inline int fuxi_raw10_bl(const uint8_t *src, uint32_t stride, uint32_t x,
 }
 
 static inline FuxiBayerOrder fuxi_isp_bayer_for(uint32_t sensor, uint32_t mode) {
-    if (sensor == 0u) return FUXI_BAYER_RGGB;                      /* IMX800 Wide */
+    (void)mode;
     if (sensor == 3u) return FUXI_BAYER_GBRG;                      /* S5K3K1 Telephoto */
-    if (sensor == 2u && mode == 0u) return FUXI_BAYER_GBRG;        /* OV13B10 legacy 2104x1560 */
-    return FUXI_BAYER_BGGR;                                        /* OV13B10 mode 1/2, OV32C */
+    return FUXI_BAYER_BGGR;                                        /* IMX800, OV13B10, OV32C (UniXNU/FuxiCamera) */
 }
 
 /* Ultra-fast 2x2 Bayer cell -> sRGB (R8, G8, B8) directly via 768-byte L1 LUTs (zero CCM multiplies) */

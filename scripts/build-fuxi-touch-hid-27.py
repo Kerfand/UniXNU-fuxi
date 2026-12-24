@@ -134,11 +134,13 @@ def object_vtable(data, found, name, count):
     return [entries.get(va + 16 + i * 8) for i in range(count)]
 
 
-def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
+def compile_from_record(rec, src, dst, extra=(), is_cpp=True, force_cxx=False):
     cmd, args, i = [], rec['arguments'], 0
     while i < len(args):
         value = args[i]
         if value == rec['file']:
+            if force_cxx:
+                cmd += ['-x', 'c++']
             cmd.append(str(src))
         elif value == '-o':
             cmd += ['-o', str(dst)]
@@ -423,12 +425,51 @@ def main():
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiButtonProbe.cpp', OUT / 'FuxiButtonProbe.o', extra=['-I', pkg], is_cpp=True)
-    # Panel brightness (DSI DCS, boot-arg backlight=1): the service's static initializer runs from FuxiBacklightProbe between
-    # preModLoad and postModLoad, so it is taken out of __mod_init_func and made global, as for NativeHidInput.
-    compile_from_record(cxx_rec, pkg / 'FuxiBacklight.cpp', OUT / 'FuxiBacklight.o', extra=['-I', pkg], is_cpp=True)
-    compile_from_record(cxx_rec, pkg / 'FuxiBacklightProbe.cpp', OUT / 'FuxiBacklightProbe.o', extra=['-I', pkg], is_cpp=True)
+    # QcomDsiDcsDisplay: Samsung E6 locked 120 Hz + DPU 9.0 UBWC 4.0 + QSEED4 + HW TE VBlank + Backlight.
+    dsi_dir = ROOT / 'drivers/QcomDsiDcsDisplay'
+    if not (dsi_dir / 'src/QcomDpu9FuxiScanout.cpp').is_file():
+        dsi_dir = (ROOT / 'components.toml').resolve().parent / 'drivers/QcomDsiDcsDisplay'
+    require((dsi_dir / 'src/QcomDpu9FuxiScanout.cpp').is_file(), f'missing {dsi_dir}/src/QcomDpu9FuxiScanout.cpp')
+    dsi_out = OUT / 'qcom-dsi-dcs'
+    dsi_out.mkdir(parents=True, exist_ok=True)
+    dsi_inc = ['-I', dsi_dir / 'include', '-I', ROOT / 'drivers/GopFramebuffer', '-I', ROOT / 'kits/Sm8550Platform', '-I', pkg]
+    compile_from_record(cxx_rec, dsi_dir / 'src/QcomDpu9FuxiScanout.cpp', dsi_out / 'QcomDpu9FuxiScanout.o',
+                        extra=dsi_inc, is_cpp=True)
+    compile_from_record(cxx_rec, dsi_dir / 'src/QcomDsiBacklight.cpp', dsi_out / 'QcomDsiBacklight.o',
+                        extra=dsi_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=__GLOBAL__sub_I_FuxiBacklight.cpp', OUT / 'FuxiBacklight.o', OUT / 'FuxiBacklight.late.o'])
+         '--globalize-symbol=__GLOBAL__sub_I_QcomDsiBacklight.cpp',
+         dsi_out / 'QcomDsiBacklight.o', dsi_out / 'QcomDsiBacklight.late.o'])
+    compile_from_record(cxx_rec, dsi_dir / 'src/QcomDsiCmdDma.c', dsi_out / 'QcomDsiCmdDma.o',
+                        extra=dsi_inc, is_cpp=True, force_cxx=True)
+    compile_from_record(cxx_rec, dsi_dir / 'src/QcomDpu9CmdVblank.c', dsi_out / 'QcomDpu9CmdVblank.o',
+                        extra=dsi_inc, is_cpp=True, force_cxx=True)
+    compile_from_record(c_rec, dsi_dir / 'src/QcomSamsungE6Panel.c', dsi_out / 'QcomSamsungE6Panel.o',
+                        extra=['-I', dsi_dir / 'include'], is_cpp=False)
+    dsi_objects = [
+        dsi_out / 'QcomDpu9FuxiScanout.o',
+        dsi_out / 'QcomDsiBacklight.late.o',
+        dsi_out / 'QcomDsiCmdDma.o',
+        dsi_out / 'QcomDpu9CmdVblank.o',
+        dsi_out / 'QcomSamsungE6Panel.o',
+    ]
+    compile_from_record(cxx_rec, pkg / 'ShengPowerPolicy.cpp', OUT / 'ShengPowerPolicy.o', extra=['-I', pkg], is_cpp=True)
+    compile_from_record(c_rec, pkg / 'ShengScm.c', OUT / 'ShengScm.o', extra=['-I', pkg], is_cpp=False)
+    # QcomPmicFlash: PM8550 4-ch MVFLASH rear flashlight/torch + Camera UI strobe.
+    flash_dir = ROOT / 'drivers/QcomPmicFlash'
+    if not (flash_dir / 'FuxiFlashProbe.cpp').is_file():
+        flash_dir = (ROOT / 'components.toml').resolve().parent / 'drivers/QcomPmicFlash'
+    require((flash_dir / 'FuxiFlashProbe.cpp').is_file(), f'missing {flash_dir}/FuxiFlashProbe.cpp')
+    pmic_inc = ['-I', pkg, '-I', ROOT / 'kits/Sm8550Platform', '-I', ROOT / 'kits/Sm8550Platform/pmic', '-I', flash_dir]
+    compile_from_record(cxx_rec, flash_dir / 'FuxiFlashProbe.cpp', OUT / 'FuxiFlashProbe.o', extra=pmic_inc, is_cpp=True)
+    compile_from_record(cxx_rec, flash_dir / 'QcomPmicFlashService.cpp', OUT / 'QcomPmicFlashService.o', extra=pmic_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_QcomPmicFlashService.cpp',
+         OUT / 'QcomPmicFlashService.o', OUT / 'QcomPmicFlashService.late.o'])
+    bsd_rec_early = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+    compile_from_record(bsd_rec_early, flash_dir / 'QcomPmicFlashSysctl.c', OUT / 'QcomPmicFlashSysctl.o',
+                        extra=['-I', flash_dir], is_cpp=False)
+    flash_objects = [OUT / 'FuxiFlashProbe.o', OUT / 'QcomPmicFlashService.late.o', OUT / 'QcomPmicFlashSysctl.o']
 
     # WiFi (Ath12kWifi + the sheng UniXNU-sheng@1dea4c6 board code, boot-arg wifi=5): WifiProbe drives PCIe0, the WCN7850 power and
     # MHI; WifiNet is the iOS network interface, registered late like the brightness service. Ported sources keep sheng's warnings.
@@ -450,8 +491,8 @@ def main():
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     adsp_objects = []
-    for stem in ('AdspProbe', 'BatteryProbe', 'FuxiSleep', 'AudioProbe', 'FuxiHaptics', 'FuxiCamSensorProbe', 'FuxiSensorsRpc'):
-        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem in ('FuxiCamSensorProbe', 'FuxiSensorsRpc', 'AdspProbe', 'FuxiSleep') else []), is_cpp=True)
+    for stem in ('AdspProbe', 'BatteryProbe', 'FuxiSleep', 'AudioProbe', 'FuxiHaptics', 'FuxiSensorsRpc'):
+        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc + (['-Oz'] if stem in ('FuxiSensorsRpc', 'AdspProbe', 'FuxiSleep') else []), is_cpp=True)
         adsp_objects.append(OUT / (stem + '.o'))
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -472,15 +513,38 @@ def main():
     bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
     adsp_objects.append(OUT / 'AdspFirmware.o')
-    # GNSS transport shares the ADSP IPCC handler. Keep modem MDT symbols separate.
-    for stem in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp',
-                 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'ModemGlink.c',
-                 'modem_qrtr.c', 'fuxi_modem.c', 'QcomMdt.c'):
-        cpp = stem.endswith('.cpp')
-        obj = OUT / ('gnss_' + Path(stem).stem + '.o')
-        compile_from_record(cxx_rec if cpp else bsd_rec, pkg / 'gnss' / stem, obj,
-                            extra=adsp_inc + ['-fsanitize-trap=signed-integer-overflow'], is_cpp=cpp)
-        adsp_objects.append(obj)
+    # Baseband (SM8550 MPSS + IPA v5.5 + iOS 27 CommCenter/Mav25 bridge from yigezhong011-ops/ios-fuxi + DSDS).
+    bb_dir = pkg / 'baseband'
+    FUXI_MODEM_CONST_TO_DATA = {
+        'FuxiModemProbe', 'FuxiModemRmtfs', 'FuxiModemTftp', 'ModemGlink', 'modem_qrtr',
+        'fuxi_modem', 'fuxi_ipa', 'FuxiModemFirmware', 'FuxiRpmhCorner', 'FuxiModemStubs', 'coachz_baseband',
+    }
+    def modem_const_to_data(stem, obj):
+        if stem in FUXI_MODEM_CONST_TO_DATA:
+            tmp = Path(str(obj) + '.r.o')
+            run(['xcrun', 'ld', '-r', '-arch', 'arm64e',
+                 '-rename_section', '__DATA', '__const', '__DATA', '__data', str(obj), '-o', str(tmp)])
+            tmp.replace(obj)
+    plat_dir = ROOT / 'kits/Sm8550Platform'
+    modem_inc = ['-I', bb_dir, '-I', pkg, '-I', plat_dir, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-Wno-error', '-w']
+    for src_name in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp', 'coachz_baseband.cpp'):
+        src_p = bb_dir / src_name
+        dst = OUT / ('bb_' + src_p.stem + '.o')
+        compile_from_record(cxx_rec, src_p, dst, extra=modem_inc, is_cpp=True)
+        modem_const_to_data(src_p.stem, dst)
+        if src_p.stem == 'coachz_baseband':
+            late = OUT / 'bb_coachz_baseband.late.o'
+            run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp', dst, late])
+            dst = late
+        adsp_objects.append(dst)
+    for src_name in ('ModemGlink.c', 'modem_qrtr.c', 'fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'FuxiModemStubs.c'):
+        src_p = bb_dir / src_name
+        dst = OUT / ('bb_' + src_p.stem + '.o')
+        rec = bsd_rec if src_name in ('fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c') else c_rec
+        compile_from_record(rec, src_p, dst, extra=modem_inc, is_cpp=False)
+        modem_const_to_data(src_p.stem, dst)
+        adsp_objects.append(dst)
     # fuxi r351: the SSC sensors manager (scyx2611/fuxi-ios fuxi_sensors.c) goes through the VFS and the BSD headers as well
     compile_from_record(bsd_rec, pkg / 'fuxi_sensors.c', OUT / 'fuxi_sensors.o', extra=adsp_inc + ['-Oz'], is_cpp=False)
     adsp_objects.append(OUT / 'fuxi_sensors.o')
@@ -488,16 +552,48 @@ def main():
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_FuxiSpuClient.cpp', OUT / 'FuxiSpuClient.o', OUT / 'FuxiSpuClient.late.o'])
     adsp_objects.append(OUT / 'FuxiSpuClient.late.o')
-    compile_from_record(cxx_rec, pkg / 'FuxiCameraProbe.cpp', OUT / 'FuxiCameraProbe.o', extra=adsp_inc + ['-Oz'], is_cpp=True)
-    adsp_objects.append(OUT / 'FuxiCameraProbe.o')
-    compile_from_record(cxx_rec, pkg / 'FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', extra=adsp_inc + ['-Oz'], is_cpp=True)
+    # Pure-kernel Camera: UniXNU/FuxiCamera (Titan 780 CAMSS + 4 sensors + VCM/OIS/EEPROM + Chromatix ISP + AppleH16CamIn)
+    # plus FuxiFaceCamera RAW10 bridge (FuxiCameraService.cpp) for FuxiFaceUnlockd 2D Face Unlock.
+    cam_dir = ROOT / 'drivers/FuxiCamera'
+    if not (cam_dir / 'kernel/FuxiAppleH16CamIn.cpp').is_file():
+        cam_dir = (ROOT / 'components.toml').resolve().parent / 'drivers/FuxiCamera'
+    require((cam_dir / 'kernel/FuxiAppleH16CamIn.cpp').is_file(), f'missing {cam_dir}/kernel/FuxiAppleH16CamIn.cpp')
+    cam_out = OUT / 'fuxi-camera'
+    cam_out.mkdir(parents=True, exist_ok=True)
+    cam_objects = [
+        Path(line.split(' ', 1)[1])
+        for line in subprocess.check_output(
+            [sys.executable, str(DEVICE / 'scripts/build-fuxi-camera.py'),
+             str(cam_dir), str(cam_out / 'c'), '--tree', str(ROOT)],
+            timeout=3600, text=True).splitlines()
+        if line.startswith('OBJ ')
+    ]
+    cam_inc = ['-I', pkg, '-I', cam_dir / 'include', '-I', cam_dir / 'kernel', '-Oz', '-Wno-error', '-w']
+    compile_from_record(cxx_rec, cam_dir / 'kernel/QcomCameraDarwin.cpp', cam_out / 'QcomCameraDarwin.o',
+                        extra=cam_inc, is_cpp=True)
+    compile_from_record(cxx_rec, cam_dir / 'kernel/FuxiAppleH16CamIn.cpp', cam_out / 'FuxiAppleH16CamIn.o',
+                        extra=cam_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiAppleH16CamIn.cpp',
+         cam_out / 'FuxiAppleH16CamIn.o', cam_out / 'FuxiAppleH16CamIn.late.o'])
+    compile_from_record(cxx_rec, pkg / 'CameraProbe.cpp', cam_out / 'CameraProbe.o', extra=cam_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', extra=cam_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', OUT / 'FuxiCameraService.late.o'])
-    adsp_objects.append(OUT / 'FuxiCameraService.late.o')
+    adsp_objects += [
+        *cam_objects,
+        cam_out / 'QcomCameraDarwin.o',
+        cam_out / 'FuxiAppleH16CamIn.late.o',
+        cam_out / 'CameraProbe.o',
+        OUT / 'FuxiCameraService.late.o',
+    ]
 
-    # Video (round 70): sheng's QcomIris (the SM8550 iris VPU, the same block on fuxi), its decoder device and VideoToolbox's
-    # paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.
-    iris = DEVICE / 'drivers/QcomIris'
+    # Video (round 70 / round753): official UniXNU/QcomIris (SM8550 iris VPU decoder + H.264/HEVC encoder)
+    # and VideoToolbox's paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.
+    iris = ROOT / 'drivers/QcomIris'
+    if not (iris / 'kernel/IrisMedia.cpp').is_file():
+        iris = (ROOT / 'components.toml').resolve().parent / 'drivers/QcomIris'
+    require((iris / 'kernel/IrisMedia.cpp').is_file(), f'missing {iris}/kernel/IrisMedia.cpp')
     video_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qcom-iris.py'),
         str(iris), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
     plat = ROOT / 'kits/Sm8550Platform'
@@ -505,7 +601,7 @@ def main():
         compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'), extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz'], is_cpp=False)
         video_objects.append(OUT / (stem + '.o'))
     iris_inc = ['-I', pkg, '-I', iris / 'include', '-I', iris / 'kernel', '-I', iris / 'shim', '-I', iris / 'deps/linux/drivers/media/platform/qcom/iris',
-                '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz']
+                '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-DQCOM_IRIS_ENABLE_ENCODER=1', '-DQCOM_IRIS_HEAP_TABLES=1']
     for src in (pkg / 'VideoProbe.cpp', pkg / 'VideoToolboxProbe.cpp', iris / 'kernel/IrisMedia.cpp', iris / 'kernel/VtHost.cpp', iris / 'kernel/VtParavirt.cpp'):
         compile_from_record(cxx_rec, src, OUT / (src.stem + '.o'), extra=iris_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -543,8 +639,10 @@ def main():
         OUT / 'HidInputProbe.o',
         OUT / 'FuxiTouchProbe.o',
         OUT / 'FuxiButtonProbe.o',
-        OUT / 'FuxiBacklight.late.o',
-        OUT / 'FuxiBacklightProbe.o',
+        OUT / 'ShengPowerPolicy.o',
+        OUT / 'ShengScm.o',
+        *flash_objects,
+        *dsi_objects,
         *c_objects,
         *wifi_objects,
         *adsp_objects,

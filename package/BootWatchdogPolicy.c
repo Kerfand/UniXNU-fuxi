@@ -20,7 +20,8 @@ static const char policy_head[] =
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 static const char lite_jobs[] =
- "com.apple.CommCenter,"   /* fuxi: CommCenter stays disabled (no cellular); locationd enabled for GNSS */
+ "com.apple.CommCenter,"   /* fuxi: skipped when fuxi-modem != 0 */
+ "com.apple.nfcd,com.apple.locationd," /* fuxi r763: prevent CommCenter/SpringBoard sync XPC deadlock */
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
@@ -104,7 +105,17 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  policy[0] = 0;
  strlcat(policy, policy_head, sizeof(policy));
  if (enabled) strlcat(policy, policy_watchdogd, sizeof(policy));
- if (lite) for (const char *c = lite_jobs; *c;) { if ((error = append_job(&c))) return error; }
+ unsigned modem = 15;
+ PE_parse_boot_argn("fuxi-modem", &modem, sizeof(modem));
+ if (lite) for (const char *c = lite_jobs; *c;) {
+  static const char commcenter[] = "com.apple.CommCenter";
+  if (modem && !strncmp(c, commcenter, sizeof(commcenter) - 1) && (c[sizeof(commcenter) - 1] == ',' || !c[sizeof(commcenter) - 1])) {
+   c += sizeof(commcenter) - 1;
+   if (*c == ',') ++c;
+   continue;
+  }
+  if ((error = append_job(&c))) return error;
+ }
  if (lite == 2) {
   const char *icon_agent = "com.apple.iconservices.iconservicesagent";
   if ((error = append_job(&icon_agent))) return error;

@@ -761,9 +761,10 @@ camera_open(struct camera *c)
 		say("camera: missing IOKit symbols");
 		return NO;
 	}
-	uint32_t svc = pGet(0, pMatch("AppleCamera"));
+	uint32_t svc = pGet(0, pMatch("FuxiFaceCamera"));
+	if (!svc) svc = pGet(0, pMatch("AppleCamera"));
 	if (!svc) {
-		say("camera: AppleCamera service not found");
+		say("camera: FuxiFaceCamera/AppleCamera service not found");
 		return NO;
 	}
 	int err = pOpen(svc, mach_task_self(), 0, &c->conn);

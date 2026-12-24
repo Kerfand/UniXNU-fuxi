@@ -1537,17 +1537,16 @@
   "validateSwap": 313,
   "getRefreshAttributes": 319,
   "collectCompletionReports": 358,
-  "setNotifyTagMaskGated": 214,
-  "setFrameInfoNotificationState": 324,
-  "doSwapInfoNotify": 325,
-  "finfoSupportIOSharedQueue": 357,
   "applyStateRequest": 375,
   "create_default_fb_surface": 316,
   "cancelSwapsAfterTimeout": 366
  },
  "leaves": [
+  214,
   257,
   258,
+  324,
+  325,
   359
  ],
  "bindings": {
@@ -1562,10 +1561,10 @@
   "_native_legacy_surface_format": "0xfffffe000a332bf0",
   "_native_legacy_surface_planes": "0xfffffe000a332c5c",
   "_native_legacy_vsync_notify": "0xfffffe000a190d94",
-  "_native_legacy_swap_info_dispatch": "0xfffffe000a190fb4",
   "_native_legacy_set_refresh_properties": "0xfffffe000a194f68",
   "_native_legacy_surface_create": "0xfffffe000a3444c8",
-  "_native_legacy_surface_allocate": "0xfffffe000a32eec4"
+  "_native_legacy_surface_allocate": "0xfffffe000a32eec4",
+  "_native_legacy_surface_lookup": "0xfffffe000a344130"
  },
  "checks": [
   [
@@ -1599,6 +1598,10 @@
   [
    "0xfffffe000a32eec4",
    "5f2403d57f2303d5ff8302d1"
+  ],
+  [
+   "0xfffffe000a344130",
+   "5f2403d57f2303d5f657bda9"
   ],
   [
    "0xfffffe000a187abc",
@@ -1814,9 +1817,9 @@
    "opaque213_229343",
    "Ev"
   ],
-  "setNotifyTagMaskGated": [
-   "setNotifyTagMaskGated_151201",
-   "EjPvj"
+  "opaque214": [
+   "opaque214_170871",
+   "Ev"
   ],
   "opaque215": [
    "opaque215_385862",
@@ -2250,13 +2253,13 @@
    "opaque323_100991",
    "Ev"
   ],
-  "setFrameInfoNotificationState": [
-   "setFrameInfoNotificationState_111731",
-   "EPvb"
+  "opaque324": [
+   "opaque324_212633",
+   "Ev"
   ],
-  "doSwapInfoNotify": [
-   "doSwapInfoNotify_187104",
-   "EPvPKv"
+  "opaque325": [
+   "opaque325_104689",
+   "Ev"
   ],
   "opaque326": [
    "opaque326_144138",
@@ -2382,7 +2385,7 @@
    "opaque356_313714",
    "Ev"
   ],
-  "finfoSupportIOSharedQueue": [
+  "opaque357": [
    "opaque357_105345",
    "Ev"
   ],

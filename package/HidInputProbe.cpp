@@ -28,9 +28,11 @@ extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_sensor_allocate(int kind);   // NativeHidInput sensor mode (fuxi r353)
 extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
-extern "C" void fuxi_backlight_probe(void);
+extern "C" void fuxi_flash_probe(void);
+extern "C" void qcom_dsi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);
 extern "C" void fuxi_camera_probe(void);
+extern "C" void native_fuxi_modem_probe(void);
 extern "C" void sheng_bluetooth_probe(void) __attribute__((weak_import));   // BluetoothProbe.cpp, boot-arg bluetooth=1 (round 72)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
 extern "C" void fuxi_sensor_probe(void);  // FuxiSensorProbe.cpp
@@ -211,7 +213,8 @@ void native_hid_input_probe(void) {
     if (native_hid_stage) return;
     native_hid_stage = 1;
     fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
-    fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
+    fuxi_flash_probe();    // PM8550 4-ch MVFLASH rear flashlight/torch (default flash=1), see FuxiFlashProbe.cpp
+    qcom_dsi_backlight_probe();  // QcomDsiDcsDisplay Samsung E6 locked 120 Hz + DCS brightness (backlight=1)
     sheng_wifi_probe();
     fuxi_camera_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
@@ -220,6 +223,16 @@ void native_hid_input_probe(void) {
     // fuxi_sensor_probe(); // round 214: off again (hangs on the first reverse-RPC reply, see round 212/213)
     sheng_battery_probe();
     sheng_audio_probe();
+    {
+        unsigned modemMode = 15;
+        (void)PE_parse_boot_argn("fuxi-modem", &modemMode, sizeof modemMode);
+        if (modemMode != 0) {
+            thread_t modemThread = THREAD_NULL;
+            if (kernel_thread_start([](void *, wait_result_t) { native_fuxi_modem_probe(); }, nullptr, &modemThread) == KERN_SUCCESS && modemThread) {
+                thread_deallocate(modemThread);
+            }
+        }
+    }
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",

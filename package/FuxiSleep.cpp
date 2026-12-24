@@ -48,10 +48,16 @@ extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));
+extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
+extern "C" void qcom_pmic_flash_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" void fuxi_cpufreq_display_power(bool on) __attribute__((weak_import));
 extern "C" void fuxi_gpu_display_power(bool on) __attribute__((weak_import));
 extern "C" void fuxi_gnss_display_power(bool on) __attribute__((weak_import));
 extern "C" void fuxi_touch_sleep_quiesce(void) __attribute__((weak_import));
+extern "C" int fuxi_touch_sleep_should_wake(void) __attribute__((weak_import));
+extern "C" int fuxi_sensors_sleep_should_wake(void) __attribute__((weak_import));
+extern "C" volatile uint32_t fuxi_ttw_enabled;
+extern "C" volatile uint32_t fuxi_rtw_enabled;
 extern "C" volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 
 extern "C" {
@@ -67,7 +73,10 @@ IOMemoryMap *gTlmmMap;
 uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gSource;
-const uint32_t kWakeSpis[] = {SHENG_SLEEP_POWER_INTID};
+constexpr uint32_t kTouchWakeIntid = 32u + 208u;   // ST FTM5 touch TLMM GPIO 25 (GIC SPI 208)
+constexpr uint32_t kTouchGpio = 25u;
+constexpr uint32_t kSensorsWakeIntid = 32u + 229u; // ADSP/SSC IPCC (GIC SPI 229) for Raise to Wake
+const uint32_t kWakeSpis[] = {SHENG_SLEEP_POWER_INTID, kTouchWakeIntid, kSensorsWakeIntid};
 
 volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
     return reinterpret_cast<volatile uint32_t *>(gTlmm + static_cast<uintptr_t>(gpio) * TB_GPIO_STRIDE + offset);
@@ -76,12 +85,14 @@ void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 
 void prepare() {
     gSource = ShengWakeNone;
+    const bool keepTouch = (__atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE) != 0);
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (!sheng_sleep_pin_usable(i)) {gSaved[i] = gAsleep[i] = 0; continue;}
         const uint32_t cfg = *reg(i, kIntrCfg);
         gSaved[i] = cfg;
         const bool ours = SHENG_SLEEP_INTR_TARGET(cfg) == SHENG_SLEEP_TARGET_AP;
-        gAsleep[i] = ours ? (cfg & ~SHENG_SLEEP_INTR_ENABLE) : cfg;
+        const bool keep = (keepTouch && i == kTouchGpio);
+        gAsleep[i] = (ours && !keep) ? (cfg & ~SHENG_SLEEP_INTR_ENABLE) : cfg;
         if (gAsleep[i] != cfg) *reg(i, kIntrCfg) = gAsleep[i];
     }
     barrier();
@@ -91,6 +102,16 @@ void prepare() {
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_POWER_INTID && sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {
         gSource = ShengWakePower;
+        return 1;
+    }
+    if (intid == kTouchWakeIntid && fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
+        gSource = ShengWakePower;
+        sheng_sleep_stats[2] = sheng_sleep_stats[2] + 1;
+        return 1;
+    }
+    if (intid == kSensorsWakeIntid && fuxi_sensors_sleep_should_wake && fuxi_sensors_sleep_should_wake()) {
+        gSource = ShengWakePower;
+        sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
         return 1;
     }
     return 0;
@@ -111,7 +132,7 @@ void tick() {
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
 void tickResume() {if (boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();}
 
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, 1, tick, 10};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, (uint32_t)(sizeof(kWakeSpis) / sizeof(kWakeSpis[0])), tick, 10};
 
 uint64_t counterMs(uint64_t ticks) {
     uint64_t hz;
@@ -125,6 +146,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillSleep:
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         if (fuxi_touch_sleep_quiesce) fuxi_touch_sleep_quiesce();
+        if (&qcom_pmic_flash_sleep_quiesce) qcom_pmic_flash_sleep_quiesce();
+        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(false);
         if (fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(false);
         if (fuxi_gpu_display_power) fuxi_gpu_display_power(false);
         if (fuxi_gnss_display_power) fuxi_gnss_display_power(false);
@@ -135,6 +158,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
         if (fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(true);
         if (fuxi_gpu_display_power) fuxi_gpu_display_power(true);
         if (fuxi_gnss_display_power) fuxi_gnss_display_power(true);
@@ -144,6 +168,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
         if (fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(true);
         if (fuxi_gpu_display_power) fuxi_gpu_display_power(true);
         if (fuxi_gnss_display_power) fuxi_gnss_display_power(true);

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Pure-C ACK/SM8550-aligned thermal and DCVS policy helpers shared by CpuFreqProbe.cpp and GpuPowerProbe.cpp
- * and exercised directly by host ASan/UBSan tests. Nothing here touches hardware registers. */
+/* Pure-C Xiaomi 13 (fuxi, SM8550) thermal & DCVS policy helpers aligned with MiCode fuxi
+ * hardware limits and full UniXNU SM8550 render/game-knee/anti-LMh/charging-bypass parity. */
 #ifndef SHENG_THERMAL_POLICY_H
 #define SHENG_THERMAL_POLICY_H
 #include <stdint.h>
@@ -14,8 +14,25 @@
 #endif
 #endif
 
-/* Check thermal snapshot freshness, tolerating <= 100 ms forward clock skew if samplerThread published
- * concurrently after a reader sampled its own timestamp. */
+/* Official MiCode Xiaomi 13 (fuxi, kalama-thermal.dtsi / sm8550.dtsi) thermal ceilings (millidegrees C). */
+enum {
+    FUXI_THERM_BOOST_MAX_MC      = 95000,  /* SM8550 cpu-*-step / turbo ceiling (matches UniXNU-sheng) */
+    FUXI_THERM_XO_WARN_MC        = 78000,  /* pmk8550_xo_therm passive throttle (hyst 8 C -> clears < 70 C) */
+    FUXI_THERM_XO_WARN_HYST_MC   = 8000,
+    FUXI_THERM_XO_CRIT_MC        = 80000,  /* pmk8550_xo_therm critical hotplug/clamp (hyst 10 C -> clears < 70 C) */
+    FUXI_THERM_XO_CRIT_HYST_MC   = 10000,
+    FUXI_THERM_DDR_TRIP_MC       = 90000,  /* kalama-thermal.dtsi ddr0-config trip (hyst 5 C -> clears < 85 C) */
+    FUXI_THERM_DDR_CLEAR_MC      = 85000,
+    FUXI_THERM_GPU_CRIT_MC       = 95000,  /* kalama-thermal.dtsi gpuss-0..7 (hyst 5 C; enforced by GpuDcvsPolicy.h) */
+    FUXI_THERM_MODEM_WARN_MC     = 102000, /* SDX70 MPSS passive ceiling (modem-only, does not clamp CPU/GPU) */
+    FUXI_THERM_MODEM_CRIT_MC     = 105000, /* SDX70 MPSS critical ceiling (modem-only, does not clamp CPU/GPU) */
+    FUXI_THERM_GOLD_WARN_MC      = 108000, /* Gold/Prime passive emergency */
+    FUXI_THERM_GOLD_CRIT_MC      = 110000, /* Gold/Prime critical shutdown */
+    FUXI_THERM_SILVER_WARN_MC    = 110000, /* Silver passive emergency */
+    FUXI_THERM_SILVER_CRIT_MC    = 112000  /* Silver critical shutdown */
+};
+
+/* Check thermal snapshot freshness, tolerating <= 100 ms forward clock skew. */
 static inline int sheng_thermal_snapshot_fresh(
     uint32_t sample_count,
     uint64_t sample_ns,
@@ -27,23 +44,81 @@ static inline int sheng_thermal_snapshot_fresh(
     return (sample_ns - now_ns) <= 100000000ull;
 }
 
-/* Update DDR/mem-thermal hysteresis state (ACK kalama-thermal.dtsi ddr0-config: trip 90 C, clear < 85 C). */
+/* Update DDR/mem-thermal hysteresis state (MiCode kalama-thermal.dtsi ddr0-config: trip 90 C, clear < 85 C). */
 static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
 {
     if (!active) return;
     if (mem_mc == THERMAL_NONE) {
         *active = 0;
-    } else if (mem_mc >= 90000) {
+    } else if (mem_mc >= FUXI_THERM_DDR_TRIP_MC) {
         *active = 1;
-    } else if (mem_mc < 85000) {
+    } else if (mem_mc < FUXI_THERM_DDR_CLEAR_MC) {
         *active = 0;
     }
 }
 
-/* Domain-aware active thermal cap (% of non-turbo max):
- * - PR #171 board safety overrides always win: SLEEPING (4) -> E floor / P 50%; TRAPPING (3) -> E floor / P 65%.
- * - E-cluster (d0, 3xA510) sheds power FIRST when P clusters are warm (>= 85 C) or under HW LMh, freeing SoC power
- *   budget for Gold (d1) and Prime X3 (d2) instead of letting A510 stay pinned at 2.016 GHz while P throttles.
+/* Update stateful pmk8550_xo_therm hysteresis tier (MiCode kalama-thermal.dtsi xo-therm):
+ *   tier 0: nominal
+ *   tier 1: passive (trip 78 C, hyst 8 C -> clears < 70 C; maps to pressure >= 3 / APC1 + msm_gpu clamp)
+ *   tier 2: critical (trip 80 C, hyst 10 C -> clears < 70 C; maps to pressure >= 4 / APC1 hotplug clamp)
+ * An unreadable sensor (THERMAL_NONE) clears immediately so sleep/fault cannot hold a stale latch. */
+static inline uint32_t fuxi_thermal_xo_update(uint8_t *tier, int32_t xo_mc)
+{
+    if (!tier) return 0u;
+    if (xo_mc == THERMAL_NONE) {
+        *tier = 0u;
+        return 0u;
+    }
+    const int32_t crit_thr = (*tier >= 2u)
+        ? (FUXI_THERM_XO_CRIT_MC - FUXI_THERM_XO_CRIT_HYST_MC)
+        : FUXI_THERM_XO_CRIT_MC;
+    const int32_t warn_thr = (*tier >= 1u)
+        ? (FUXI_THERM_XO_WARN_MC - FUXI_THERM_XO_WARN_HYST_MC)
+        : FUXI_THERM_XO_WARN_MC;
+    if (xo_mc >= crit_thr) {
+        *tier = 2u;
+    } else if (xo_mc >= warn_thr) {
+        *tier = 1u;
+    } else {
+        *tier = 0u;
+    }
+    return *tier;
+}
+
+/* Distinguish genuine heavy rendering from light 60/120 Hz compositor/spinner redraws. */
+static inline int sheng_cpufreq_heavy_framing(
+    int framing,
+    int boost,
+    uint32_t d1_busy_pm,
+    uint32_t d2_busy_pm,
+    uint32_t sum_busy_pm)
+{
+    if (!framing) return 0;
+    if (d2_busy_pm >= 350u || d1_busy_pm >= 400u || sum_busy_pm >= 1800u) return 1;
+    if (boost && (d2_busy_pm >= 150u || d1_busy_pm >= 200u)) return 1;
+    return 0;
+}
+
+/* Decide shared L3 + LPDDR5X/ACV memory BCM tier (0=min, 1=mid, 2=max). */
+static inline uint32_t sheng_cpufreq_mem_tier(
+    int display_on,
+    int heavy_framing,
+    int boost,
+    uint32_t d0_busy_pm,
+    uint32_t d1_busy_pm,
+    uint32_t d2_busy_pm,
+    uint32_t sum_busy_pm)
+{
+    if (!display_on) return 0u;
+    if (heavy_framing || d2_busy_pm >= 550u || d1_busy_pm >= 550u || sum_busy_pm >= 3000u) return 2u;
+    if (boost || d2_busy_pm >= 250u || d1_busy_pm >= 300u || d0_busy_pm >= 500u || sum_busy_pm >= 1500u) return 1u;
+    return 0u;
+}
+
+/* Domain-aware active thermal cap (% of non-turbo max), aligned with SM8550 silicon / MiCode kalama-thermal.dtsi
+ * and UniXNU-sheng:
+ * - Board safety overrides always win: SLEEPING (4) -> E floor / P 50%; TRAPPING (3) -> E floor / P 65%.
+ * - E-cluster (d0, 3xA510 on separate VDD_APC0 rail) sheds progressively at d0 90/94/98 C or P 95/98/102 C.
  * - Gold (d1) stays 100% below 98 C and ramps smoothly 100% -> 65% across 98..106 C (HW LMh regulates sub-ms).
  * - Prime (d2) stays 100% below 100 C and ramps smoothly 100% -> 65% across 100..107 C.
  * - DDR mem-thermal active (>= 90 C, clears < 85 C) bounds d1/d2 to <= 85% and d0 to <= 66%. */
@@ -62,20 +137,16 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
     uint32_t pct = 100u;
     if (domain == 0u) {
         if (e_shed_enabled) {
-            /* R10: A510 (d0) sits on separate VDD_APC0 rail: decouple from VDD_APC1 p_lmh_active and mild
-             * p_hot_mc (85-94 C) so spilled GC/C2/Sound/chunk workers run at 1785-2016 MHz instead of 1344-1459 MHz.
-             * Shed progressively at high d0/package soak; PR #171 TRAPPING/SLEEPING (-> gEFloorKHz >= 768 MHz)
-             * and DDR mem_thermal_active (<= 66%) remain unchanged. */
             (void)p_lmh_active;
             if ((domain_mc != THERMAL_NONE && domain_mc >= 98000) ||
                 (p_hot_mc != THERMAL_NONE && p_hot_mc >= 102000)) {
-                pct = 73u; /* >= 1459.2 MHz on 2016 MHz LUT */
+                pct = 73u;
             } else if ((domain_mc != THERMAL_NONE && domain_mc >= 94000) ||
                        (p_hot_mc != THERMAL_NONE && p_hot_mc >= 98000)) {
-                pct = 83u; /* >= 1670.4 MHz on 2016 MHz LUT */
+                pct = 83u;
             } else if ((domain_mc != THERMAL_NONE && domain_mc >= 90000) ||
                        (p_hot_mc != THERMAL_NONE && p_hot_mc >= 95000)) {
-                pct = 89u; /* >= 1785.6 MHz on 2016 MHz LUT */
+                pct = 89u;
             }
         } else if (domain_mc != THERMAL_NONE && domain_mc >= 98000) {
             if (domain_mc >= 106000) pct = 65u;
@@ -101,7 +172,6 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
     return pct;
 }
 
-/* Convert domain thermal cap percentage to kHz, always preserving the spinlock-safe E-cluster floor. */
 static inline uint32_t sheng_thermal_domain_cap_khz(
     unsigned domain,
     uint32_t non_turbo_max_khz,
@@ -123,15 +193,302 @@ static inline uint32_t sheng_thermal_domain_cap_khz(
     return (uint32_t)cap;
 }
 
-/* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
- * During active framing when Prime X3 (d2) is loaded (>= 750 pm), 4 busy Gold cores voting 2.80 GHz
- * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down
- * to 2227-2592 MHz). Capping d1 to a healthy 2188.8-2457.6 MHz ceiling (strict floor >= 2188.8 MHz)
- * avoids the 2.80 GHz over-voltage cliff without ever starving Server/C2/WindowServer. */
-/* R11: Efficiency-knee cap for A510 (d0) during active framing/gold_shed so 3xA510 never hits the
- * 1785-2016 MHz V^2*f cliff that steals 365-614 MHz from Prime X3 (d2) via SM8550 package power LMh.
- * Normal framing caps d0 <= 1344 MHz; active d2 clipping sheds d0 immediately to 1017.6 MHz (or 902.4 MHz
- * on severe d2 clip < 92%), always preserving the spinlock-safe gEFloorKHz (>= 768 MHz). */
+/* Sustained 3D / GPU-render workload detector (UniXNU SM8550 parity). */
+struct sheng_render_workload_state {
+    uint8_t duty;
+    uint8_t active;
+};
+
+static inline int sheng_render_workload_update(
+    struct sheng_render_workload_state *st,
+    int framing,
+    int has_gpu_render,
+    int prime_is_render,
+    uint32_t gpu_busy_pm)
+{
+    if (!st) return framing ? 1 : 0;
+    if (!framing || !has_gpu_render) {
+        st->duty = st->duty > 2u ? (uint8_t)(st->duty - 2u) : 0u;
+        if (st->duty <= 3u) st->active = 0u;
+        return st->active ? 1 : 0;
+    }
+    const uint32_t gpu_thr = st->active ? 200u : 250u;
+    if (gpu_busy_pm >= gpu_thr) {
+        st->duty = 16u;
+        st->active = 1u;
+        return 1;
+    }
+    if (prime_is_render) {
+        st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
+    } else if (st->duty > 0u) {
+        --st->duty;
+    }
+    if (!st->active && st->duty >= 10u) st->active = 1u;
+    else if (st->active && st->duty <= 3u) st->active = 0u;
+    return st->active ? 1 : 0;
+}
+
+struct sheng_game_knee_state {
+    uint8_t duty;
+    uint8_t active;
+};
+
+static inline int sheng_game_knee_update(
+    struct sheng_game_knee_state *st,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm,
+    uint32_t d1_busy_pm,
+    uint32_t d2_busy_pm)
+{
+    if (!st || !enabled) {
+        if (st) { st->duty = 0u; st->active = 0u; }
+        return 0;
+    }
+    if (!render_framing) {
+        st->duty = st->duty > 2u ? (uint8_t)(st->duty - 2u) : 0u;
+        if (st->duty <= 3u) st->active = 0u;
+        return st->active ? 1 : 0;
+    }
+    if (d1_busy_pm >= 880u || d2_busy_pm >= 900u) {
+        st->duty = 0u;
+        st->active = 0u;
+        return 0;
+    }
+    const int want_on = st->active
+        ? (gpu_busy_pm >= 720u)
+        : (gpu_busy_pm >= 800u && d1_busy_pm < 750u && d2_busy_pm < 780u);
+    if (want_on) st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
+    else if (st->duty > 0u) --st->duty;
+    if (!st->active && st->duty >= 10u) st->active = 1u;
+    else if (st->active && st->duty <= 3u) st->active = 0u;
+    return st->active ? 1 : 0;
+}
+
+static inline uint32_t sheng_game_knee_cap_khz(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    int32_t domain_mc,
+    int32_t p_hot_mc,
+    int enabled,
+    int game_knee_active)
+{
+    if (!enabled || !game_knee_active) return non_turbo_max_khz;
+    int32_t eff_mc = domain_mc;
+    if (p_hot_mc != THERMAL_NONE) {
+        const int32_t adj = p_hot_mc - 4000;
+        if (eff_mc == THERMAL_NONE || adj > eff_mc) eff_mc = adj;
+    }
+    if (domain == 2u) {
+        if (non_turbo_max_khz < 2500000u) return non_turbo_max_khz;
+        uint32_t cap = 2515200u;
+        if (eff_mc != THERMAL_NONE && eff_mc >= 82000) cap = 2323200u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    if (domain == 1u) {
+        if (non_turbo_max_khz < 2000000u) return non_turbo_max_khz;
+        uint32_t cap = 2054400u;
+        if (eff_mc != THERMAL_NONE && eff_mc >= 82000) cap = 1920000u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    return non_turbo_max_khz;
+}
+
+static inline uint32_t sheng_game_knee_l3_cap_khz(
+    int32_t p_hot_mc,
+    int enabled,
+    int game_knee_active)
+{
+    if (!enabled || !game_knee_active) return 0u;
+    return (p_hot_mc != THERMAL_NONE && p_hot_mc >= 80000) ? 1536000u : 1651200u;
+}
+
+static inline uint32_t sheng_game_knee_mem_bcm_max_tier(
+    int enabled,
+    int game_knee_active,
+    uint32_t policy_max_tier)
+{
+    if (!enabled || !game_knee_active || policy_max_tier <= 1u) return policy_max_tier;
+    return 1u;
+}
+
+struct sheng_mem_bcm_cap_state {
+    uint8_t hot_latch;
+};
+
+static inline uint32_t sheng_mem_bcm_effective_max_tier(
+    struct sheng_mem_bcm_cap_state *st,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm,
+    int game_knee_active,
+    int32_t p_hot_mc,
+    int mem_thermal_active,
+    uint32_t live_therm_level,
+    uint32_t policy_max_tier)
+{
+    uint8_t hot = st ? st->hot_latch : 0u;
+    if (p_hot_mc == THERMAL_NONE) hot = 0u;
+    else if (p_hot_mc >= 84000) hot = 1u;
+    else if (p_hot_mc < 80000) hot = 0u;
+    if (st) st->hot_latch = hot;
+    if (policy_max_tier <= 1u) return policy_max_tier;
+    /* MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally. */
+    if (mem_thermal_active != 0) return 1u;
+    if (!enabled) return policy_max_tier;
+    if (game_knee_active) return 1u;
+    if (render_framing && gpu_busy_pm >= 500u &&
+        (hot != 0u || live_therm_level >= 2u)) {
+        return 1u;
+    }
+    return policy_max_tier;
+}
+
+static inline uint32_t sheng_anti_lmh_cap_khz(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    int32_t p_hot_mc,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm)
+{
+    if (!enabled || !render_framing || gpu_busy_pm < 500u ||
+        p_hot_mc == THERMAL_NONE || p_hot_mc < 82000)
+        return non_turbo_max_khz;
+    if (domain == 2u) {
+        if (non_turbo_max_khz < 2500000u) return non_turbo_max_khz;
+        uint32_t cap = 2515200u;
+        if (p_hot_mc >= 90000) cap = 2092800u;
+        else if (p_hot_mc >= 86000) cap = 2323200u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    if (domain == 1u) {
+        if (non_turbo_max_khz < 2000000u) return non_turbo_max_khz;
+        uint32_t cap = 2188800u;
+        if (p_hot_mc >= 90000) cap = 1920000u;
+        else if (p_hot_mc >= 86000) cap = 2054400u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    return non_turbo_max_khz;
+}
+
+/* Automatic PMIC thermal charging-bypass policy (via XM_PROP_SMART_CHG 0x70). */
+typedef struct {
+    uint8_t active;
+    uint8_t hot_pending;
+    uint64_t hot_since_ms;
+} ShengBatteryThermalBypass;
+
+static inline uint32_t sheng_battery_thermal_bypass_step(
+    ShengBatteryThermalBypass *st,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc,
+    int32_t batt_temp_mc,
+    uint64_t now_ms)
+{
+    if (!st) return user_limit_pct;
+    if (user_limit_pct != 0u) {
+        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+        return user_limit_pct;
+    }
+    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
+        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+        return 0u;
+    }
+    if (!st->active) {
+        const int batt_hot = (batt_temp_mc == THERMAL_NONE) || (batt_temp_mc >= 40000);
+        if (soc_pct >= 60 && max_soc_mc >= 80000 && batt_hot) {
+            if (!st->hot_pending) {
+                st->hot_pending = 1u;
+                st->hot_since_ms = now_ms;
+            } else if (now_ms >= st->hot_since_ms && now_ms - st->hot_since_ms >= 30000u) {
+                st->active = 1u;
+                st->hot_pending = 0u;
+            }
+        } else {
+            st->hot_pending = 0u; st->hot_since_ms = 0u;
+        }
+    } else if (soc_pct < 58 || max_soc_mc < 70000 ||
+               (batt_temp_mc != THERMAL_NONE && batt_temp_mc < 36000)) {
+        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+    }
+    return st->active ? 60u : 0u;
+}
+
+static inline uint32_t sheng_battery_thermal_bypass_step_v2(
+    ShengBatteryThermalBypass *st,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc,
+    int32_t batt_temp_mc,
+    int32_t virtual_skin_mc,
+    uint64_t now_ms)
+{
+    if (!st) return user_limit_pct;
+    if (user_limit_pct != 0u) {
+        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+        return user_limit_pct;
+    }
+    if (!enabled || !external_connected || soc_pct < 0 ||
+        (max_soc_mc == THERMAL_NONE && batt_temp_mc == THERMAL_NONE && virtual_skin_mc == THERMAL_NONE)) {
+        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+        return 0u;
+    }
+    if (!st->active) {
+        const int soc_hot = (max_soc_mc != THERMAL_NONE) && (max_soc_mc >= 80000) &&
+                            ((batt_temp_mc == THERMAL_NONE) || (batt_temp_mc >= 40000));
+        const int charge_hot = ((virtual_skin_mc != THERMAL_NONE) && (virtual_skin_mc >= 44000)) ||
+                               ((batt_temp_mc != THERMAL_NONE) && (batt_temp_mc >= 45000));
+        if (soc_pct >= 60 && (soc_hot || charge_hot)) {
+            if (!st->hot_pending) {
+                st->hot_pending = 1u;
+                st->hot_since_ms = now_ms;
+            } else if (now_ms >= st->hot_since_ms && now_ms - st->hot_since_ms >= 30000u) {
+                st->active = 1u;
+                st->hot_pending = 0u;
+            }
+        } else {
+            st->hot_pending = 0u; st->hot_since_ms = 0u;
+        }
+    } else {
+        const int soc_cool = (max_soc_mc == THERMAL_NONE) || (max_soc_mc < 70000) ||
+                             ((batt_temp_mc != THERMAL_NONE) && (batt_temp_mc < 36000));
+        const int skin_cool = (virtual_skin_mc == THERMAL_NONE) || (virtual_skin_mc < 40000);
+        const int batt_cool = (batt_temp_mc == THERMAL_NONE) || (batt_temp_mc < 41000);
+        if (soc_pct < 58 || (soc_cool && skin_cool && batt_cool)) {
+            st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
+        }
+    }
+    return st->active ? 60u : 0u;
+}
+
+static inline uint32_t sheng_battery_thermal_bypass_update(
+    uint8_t *active,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc)
+{
+    if (!active) return user_limit_pct;
+    if (user_limit_pct != 0u) { *active = 0u; return user_limit_pct; }
+    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
+        *active = 0u;
+        return 0u;
+    }
+    if (!*active) {
+        if (soc_pct >= 60 && max_soc_mc >= 80000) *active = 1u;
+    } else if (soc_pct < 58 || max_soc_mc < 70000) {
+        *active = 0u;
+    }
+    return *active ? 60u : 0u;
+}
+
 static inline uint32_t sheng_d0_framing_cap_khz(
     uint32_t non_turbo_max_khz,
     uint32_t e_floor_khz,
@@ -171,8 +528,6 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     if (base > non_turbo_max_khz) base = non_turbo_max_khz;
     const uint32_t tighter = base > 2188800u ? 2188800u : base;
 
-    /* R11: When gold_shed (0xBFu or 0x9Fu) still sees active d2 LMh clipping, trim d1 1 OPP to 2054.4 MHz
-     * to free VDD_APC1 headroom while preserving 3-Gold parallelism (0xBFu) before escalating to 0x9Fu. */
     if (gold_shed_level >= 1u && d2_clipped) {
         const uint32_t shed_clip_cap = 2054400u;
         return shed_clip_cap < non_turbo_max_khz ? shed_clip_cap : non_turbo_max_khz;
@@ -193,13 +548,6 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     return non_turbo_max_khz;
 }
 
-/* R12: 0xBFu-fixed-default Gold WFI core-parking policy for SM8550 VDD_APC1.
- * - Mode 1 (default, fixed Stage-1): parks cpu6 (0xBFu, 3 Gold + 1 Prime) for unstarved static & dynamic
- *   parallelism without ever latching into 0x9Fu (2 Gold) on transient dynamic chunk-streaming bursts.
- * - Mode 2: forced Stage-2 (0x9Fu, parks cpu5-6, manual override).
- * - Mode 3: adaptive Stage-1 0xBFu <-> last-resort Stage-2 0x9Fu (>= 800 ms deep d2 HW LMh clipping
- *   < 87% nonTurboMax / <= 2476.8 MHz after arming, 1:1 leaky-bucket decay, 1.5 s unclipped relaxation).
- * - Mode 0: disabled (0xFFu). */
 #define SHENG_CPU_MASK_ALL         0xFFu
 #define SHENG_CPU_MASK_SHED_A710_1 0xBFu
 #define SHENG_CPU_MASK_SHED_A710_2 0x9Fu
@@ -210,9 +558,11 @@ struct sheng_gold_shed_state {
     uint64_t hold_ns;
     uint64_t stage2_clip_ns;
     uint64_t stage2_hold_ns;
+    uint64_t mt_sat_ns;
+    uint64_t mt_hold_ns;
 };
 
-static inline uint32_t sheng_gold_shed_update(
+static inline uint32_t sheng_gold_shed_update_ex(
     struct sheng_gold_shed_state *st,
     unsigned shed_mode,
     int ready,
@@ -222,16 +572,41 @@ static inline uint32_t sheng_gold_shed_update(
     int d2_stage2_clip,
     unsigned d1_hot_cores,
     uint32_t pressure_level,
-    uint64_t dt_ns)
+    uint64_t dt_ns,
+    uint32_t gpu_busy_pm,
+    uint32_t d1_sum_busy_pm)
 {
     if (!st) return SHENG_CPU_MASK_ALL;
     if (shed_mode == 0u || !ready || pressure_level >= 3u) {
-        st->active = 0u;
-        st->stage2_clip_armed = 0u;
-        st->hold_ns = 0ull;
-        st->stage2_clip_ns = 0ull;
-        st->stage2_hold_ns = 0ull;
+        st->active = 0u; st->stage2_clip_armed = 0u; st->hold_ns = 0ull;
+        st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 0ull;
+        st->mt_sat_ns = 0ull; st->mt_hold_ns = 0ull;
         return SHENG_CPU_MASK_ALL;
+    }
+    if (shed_mode != 2u) {
+        if (st->mt_hold_ns > 0ull) {
+            if (framing && gpu_busy_pm >= 450u && (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2000u)) {
+                st->mt_hold_ns = 1500000000ull;
+            } else {
+                st->mt_hold_ns = st->mt_hold_ns > dt_ns ? st->mt_hold_ns - dt_ns : 0ull;
+            }
+        } else {
+            if (framing && gpu_busy_pm >= 500u && (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2400u)) {
+                if (dt_ns >= 40000000ull - st->mt_sat_ns) {
+                    st->mt_sat_ns = 0ull;
+                    st->mt_hold_ns = 1500000000ull;
+                } else {
+                    st->mt_sat_ns += dt_ns;
+                }
+            } else {
+                st->mt_sat_ns = st->mt_sat_ns > dt_ns ? st->mt_sat_ns - dt_ns : 0ull;
+            }
+        }
+        if (st->mt_hold_ns > 0ull) {
+            st->active = 0u; st->stage2_clip_armed = 0u; st->hold_ns = 0ull;
+            st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 0ull;
+            return SHENG_CPU_MASK_ALL;
+        }
     }
     const uint8_t init_level = (shed_mode == 2u) ? 2u : 1u;
     if (!st->active) {
@@ -245,34 +620,22 @@ static inline uint32_t sheng_gold_shed_update(
         }
         return SHENG_CPU_MASK_ALL;
     }
-    /* Active framing keeps Prime X3 loaded: hold Stage-1 or manage last-resort Stage-2 transitions. */
     if (framing && d2_busy_pm >= 400u) {
         st->hold_ns = 1000000000ull;
         if (shed_mode == 2u) {
-            st->active = 2u;
-            st->stage2_clip_armed = 0u;
-            st->stage2_clip_ns = 0ull;
-            st->stage2_hold_ns = 1500000000ull;
+            st->active = 2u; st->stage2_clip_armed = 0u; st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 1500000000ull;
             return SHENG_CPU_MASK_SHED_A710_2;
         }
         if (shed_mode == 1u) {
-            st->active = 1u;
-            st->stage2_clip_armed = 0u;
-            st->stage2_clip_ns = 0ull;
-            st->stage2_hold_ns = 0ull;
+            st->active = 1u; st->stage2_clip_armed = 0u; st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 0ull;
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Mode 3 (adaptive 1 -> 2 -> 1): arm on first deep-clip sample so a single late wake cannot
-         * instantaneously escalate, then accumulate with 1:1 leaky-bucket decay up to 800 ms (overflow-safe). */
         if (st->active == 1u) {
             if (d2_stage2_clip) {
                 if (!st->stage2_clip_armed) {
                     st->stage2_clip_armed = 1u;
                 } else if (dt_ns >= 800000000ull - st->stage2_clip_ns) {
-                    st->active = 2u;
-                    st->stage2_clip_armed = 0u;
-                    st->stage2_clip_ns = 0ull;
-                    st->stage2_hold_ns = 1500000000ull;
+                    st->active = 2u; st->stage2_clip_armed = 0u; st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 1500000000ull;
                     return SHENG_CPU_MASK_SHED_A710_2;
                 } else {
                     st->stage2_clip_ns += dt_ns;
@@ -283,8 +646,6 @@ static inline uint32_t sheng_gold_shed_update(
             }
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Stage-2 (0x9Fu) last-resort: refresh 1.5 s hold ONLY on actual d2 clipping; once unclipped
-         * for 1.5 s, always relax cleanly back to Stage-1 0xBFu (3 Gold cores). */
         if (d2_stage2_clip || d2_clipped) {
             st->stage2_hold_ns = 1500000000ull;
             return SHENG_CPU_MASK_SHED_A710_2;
@@ -293,156 +654,40 @@ static inline uint32_t sheng_gold_shed_update(
             st->stage2_hold_ns -= dt_ns;
             return SHENG_CPU_MASK_SHED_A710_2;
         }
-        st->active = 1u;
-        st->stage2_clip_armed = 0u;
-        st->stage2_clip_ns = 0ull;
-        st->stage2_hold_ns = 0ull;
+        st->active = 1u; st->stage2_clip_armed = 0u; st->stage2_clip_ns = 0ull; st->stage2_hold_ns = 0ull;
         return SHENG_CPU_MASK_SHED_A710_1;
     }
-    /* Framing or X3 load dropped: decay 1.0 s exit grace before restoring 0xFFu.
-     * In adaptive mode 3, keep decaying Stage-2 hold during exit grace so alternating
-     * d2_busy < 400 / >= 400 unclipped intervals cannot freeze 0x9Fu -> 0xBFu relaxation. */
     st->stage2_clip_armed = 0u;
     st->stage2_clip_ns = 0ull;
     if (shed_mode >= 3u && st->active >= 2u) {
-        if (st->stage2_hold_ns > dt_ns) {
-            st->stage2_hold_ns -= dt_ns;
-        } else {
-            st->active = 1u;
-            st->stage2_hold_ns = 0ull;
-        }
+        if (st->stage2_hold_ns > dt_ns) st->stage2_hold_ns -= dt_ns;
+        else { st->active = 1u; st->stage2_hold_ns = 0ull; }
     }
     if (st->hold_ns > dt_ns) {
         st->hold_ns -= dt_ns;
         return (st->active >= 2u) ? SHENG_CPU_MASK_SHED_A710_2 : SHENG_CPU_MASK_SHED_A710_1;
     }
-    st->active = 0u;
-    st->hold_ns = 0ull;
-    st->stage2_hold_ns = 0ull;
+    st->active = 0u; st->hold_ns = 0ull; st->stage2_hold_ns = 0ull;
     return SHENG_CPU_MASK_ALL;
 }
 
-/* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */
-struct sheng_gpu_thermal_state {
-    uint8_t tier;
-};
-
-static inline unsigned sheng_gpu_thermal_cap_level(
-    struct sheng_gpu_thermal_state *st,
-    int32_t gpu_mc,
+static inline uint32_t sheng_gold_shed_update(
+    struct sheng_gold_shed_state *st,
+    unsigned shed_mode,
+    int ready,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    int d2_stage2_clip,
+    unsigned d1_hot_cores,
     uint32_t pressure_level,
-    unsigned top_level,
-    int thermal_enabled)
+    uint64_t dt_ns)
 {
-    unsigned cap = top_level < 1u ? 1u : top_level;
-    if (thermal_enabled && st) {
-        static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {88000, 92000, 96000};
-        static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 4u};
-        static const int32_t kHyst = 2000;
-        unsigned tier = 0u;
-        if (gpu_mc != THERMAL_NONE) {
-            for (unsigned t = 0u; t < 3u; ++t) {
-                const int32_t thr = st->tier > t ? kTrips[t] - kHyst : kTrips[t];
-                if (gpu_mc < thr) break;
-                tier = t + 1u;
-            }
-        }
-        st->tier = (uint8_t)tier;
-        if (kTierCap[tier] < cap) cap = kTierCap[tier];
-        if (pressure_level == 3u && cap > 4u) cap = 4u;
-    }
-    /* Always enforce SLEEPING (4) safety clamp even when the progressive GPU thermal curve is disabled. */
-    if (pressure_level >= 4u && cap > 1u) cap = 1u;
-    return cap < 1u ? 1u : cap;
+    return sheng_gold_shed_update_ex(st, shed_mode, ready, framing, d2_busy_pm,
+                                     d2_clipped, d2_stage2_clip, d1_hot_cores,
+                                     pressure_level, dt_ns, 0u, 0u);
 }
 
-/* Decide GPU OPP level for one DCVS window; thermal_cap always overrides floor, touch boost, and wake boost. */
-struct sheng_gpu_dcvs_decision {
-    unsigned want;
-    unsigned reason;
-    unsigned down;
-    int rested;
-};
-
-static inline unsigned sheng_gpu_level_for_mhz(const uint32_t *mhz_table, unsigned top_level, uint64_t mhz)
-{
-    unsigned l = 1u;
-    while (l < top_level && mhz_table[l] < mhz) ++l;
-    return l;
-}
-
-static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
-    const uint32_t *mhz_table,
-    unsigned top_level,
-    unsigned cur,
-    unsigned floor,
-    unsigned active_floor,
-    unsigned thermal_cap,
-    unsigned down,
-    unsigned hold,
-    uint64_t sum_busy,
-    uint64_t sum_ns,
-    uint64_t run_ns,
-    uint64_t need,
-    uint64_t peak,
-    uint64_t quiet_ns,
-    int light_active,
-    int span_active,
-    int display_bound,
-    int touch_boost,
-    int wake_boost)
-{
-    struct sheng_gpu_dcvs_decision out = {cur, 0u, down, 0};
-    if (sum_ns && (sum_busy * 100ull > sum_ns * 85ull || run_ns >= 32000000ull || display_bound)) {
-        out.want = top_level;
-        out.reason = 1u;
-    } else {
-        const unsigned need_lvl = sheng_gpu_level_for_mhz(mhz_table, top_level, (need * 115ull) / 100ull);
-        if (need_lvl > cur) {
-            out.want = need_lvl;
-            out.reason = 2u;
-        } else if (light_active || span_active) {
-            const unsigned min_active = light_active ? active_floor : floor;
-            if (cur < min_active) {
-                out.want = min_active;
-                out.reason = 2u;
-            } else if (cur > min_active && peak * 100ull <= (uint64_t)mhz_table[cur - 1u] * 85ull) {
-                out.down = down + 1u;
-                if (out.down >= 4u + hold) {
-                    out.want = cur - 1u;
-                    out.reason = 3u;
-                }
-            } else {
-                out.down = 0u;
-            }
-        } else {
-            if (quiet_ns >= 400000000ull) {
-                out.want = floor;
-                out.reason = 4u;
-                out.rested = 1;
-            }
-        }
-    }
-    if (touch_boost) {
-        out.want = top_level;
-        out.reason = 5u;
-    } else if (wake_boost) {
-        const uint64_t wake_mhz = (uint64_t)mhz_table[cur] * 2ull > 578ull ? (uint64_t)mhz_table[cur] * 2ull : 578ull;
-        const unsigned wake = sheng_gpu_level_for_mhz(mhz_table, top_level, wake_mhz);
-        if (out.want < wake) {
-            out.want = wake;
-            out.reason = 6u;
-        }
-    }
-    if (out.want < floor) {
-        out.want = floor;
-        out.reason = 7u;
-    }
-    if (thermal_cap >= 1u && out.want > thermal_cap) {
-        out.want = thermal_cap;
-        out.reason = 3u;
-    }
-    return out;
-}
-
+/* GPU DCVS thermal policy (MiCode gpuss-0..7 95 C / 5 C hyst + xo-therm pressure_level >= 3)
+ * lives solely in GpuDcvsPolicy.h to avoid diverging duplicate policy tables. */
 #endif

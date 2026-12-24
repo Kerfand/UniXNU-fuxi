@@ -1,30 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Read-only temperature measurement for the sheng board, off by default. `thermal=1` maps the three SM8550 TSENS controllers and the
-// three EPSS frequency domains and samples them whenever the boot log asks (sheng_thermal_sample, once a log round);
-// `thermal-ms=<n>` adds a thread that samples every n milliseconds, which is what gives the limit statistics below enough samples.
-// Nothing is written to any of these blocks and no interrupt is taken.
-//
-// Why: the firmware lowers the CPU clusters under load (the governor's throttle count in CpuFreqProbe.cpp: the domain state register
-// under 80 % of the vote while the cluster is busy), and nothing in the package read the SoC's own sensors, so whether that limit is
-// thermal was not known. The battery row's temperature does not answer it: it is the pack's, and the charging firmware refreshes the
-// value it reports only every several minutes (ShengBattmgr.c reads it in every 60 s cycle and gets the same number; macOS runs 49 and
-// 51 show one step each, 32.0 to 34.5 and 25.3 to 32.5 degrees, 480 s into the run, together with the capacity and three firmware
-// notifications; run 61 ended at 458 s without one). This probe puts the die temperatures next to the frequency the hardware runs:
-//   - every sensor of the three controllers in millidegrees, and the hottest of each group (ThermalProbe.h has the register layout,
-//     the sensor table and its sources);
-//   - per frequency domain the running frequency (qcom-cpufreq-hw.c "epss": reg_domain_state 0x20, bits 7:0 times 19.2 MHz, the
-//     register its LMh code reads as the throttled frequency) and the voted one (reg_perf_state 0x320, one row per CPU when
-//     reg_dcvs_ctrl 0xb0 bit 0 is set, looked up in reg_freq_lut 0x100);
-//   - per domain, whether the firmware's limit interrupt is pending in the interrupt controller. sm8550.dtsi gives cpufreq@17d91000
-//     three level interrupts "dcvsh-irq-0..2" (SPI 30, 31, 19); the Linux driver takes one when the hardware limits the domain and
-//     clears it by writing reg_intr_clr 0x308. Nothing here handles or clears it, so a pending bit (GICD_ISPENDR of the distributor at
-//     0x17100000) says the hardware has limited that domain at least once since it was last cleared. A clear bit proves nothing:
-//     whether the block has the interrupt enabled is not known;
-//   - the three words next to that clear register (0x300, 0x304, 0x30c), raw: mainline names only 0x308, so their meaning is not
-//     established; they are logged so that a status bit that follows the pending interrupt can be recognised;
-//   - the limit statistics (ThermalProbe.h thermal_limit): the temperature of a domain's hottest core in the samples where its
-//     busiest CPU was at least 90 % busy and it ran under 80 % of its vote, against the busy samples where it did not.
-// The mainline device tree's trip points for comparison: CPU cores 90 and 95 degrees (passive) and 110 (critical), GPU 85, 90, 110.
+// Read-only SM8550 TSENS + EPSS LMh sampler for Xiaomi 13 (fuxi), aligned with UniXNU-sheng.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -33,28 +8,26 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include "ThermalProbe.h"
+#include "ThermalPolicy.h"
 
 extern "C" {
-// [0] stage (0 off, 1 mapped, 2 sampled; 0x10 + n: window n did not map, n = controller for TM, 3 + controller for SROT),
-// [1] samples, [2] thermal | thermal-ms << 8, [3..5] SROT hardware version per controller, [6..8] SROT control word.
 volatile uint32_t native_thermal_info[9];
-// Every sensor in millidegrees Celsius, THERMAL_NONE (INT32_MIN) when disabled or without a stable value.
 volatile int32_t native_thermal_mc[THERMAL_CONTROLLERS][THERMAL_SENSORS];
-// Per controller, the sensors whose status word reports a threshold crossed: bits 15:0 upper, bits 31:16 critical or max.
 volatile uint32_t native_thermal_over[THERMAL_CONTROLLERS];
-// The hottest sensor of each group (ThermalProbe.h thermal_group_name) at the last sample, and since boot.
 volatile int32_t native_thermal_now[THERMAL_GROUPS], native_thermal_peak[THERMAL_GROUPS];
-// Per frequency domain: [0] running kHz, [1] voted kHz, [2] enable register bit 0, [3] dcvs control, [4..6] the words at 0x300, 0x304
-// and 0x30c, [7] limit interrupt pending (0 or 1; 2: the distributor is not mapped).
 volatile uint32_t native_thermal_lmh[3][8];
-// Per frequency domain, the limit statistics: [0] busy samples, [1] limited ones, [2..4] minimum, mean and maximum temperature over
-// the limited samples, [5..6] mean and maximum over the busy samples that were not limited (millidegrees, THERMAL_NONE when there is
-// no such sample), [7] the lowest running frequency in a limited sample (kHz).
 volatile int32_t native_thermal_limit[3][8];
-// Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
-uint64_t sheng_cpu_idle_mach(int cpu);
-volatile uint32_t sheng_thermal_pressure_level = 0;
-void sheng_thermal_level_tick(void) {}
+// Latest pmk8550_xo_therm (0x044) reading in millidegrees C (updated by ShengBattery ADC5 Gen3).
+volatile int32_t native_fuxi_xo_mc = THERMAL_NONE;
+// Stateful pmk8550_xo_therm hysteresis tier (0=nominal, 1=78 C/8 C hyst, 2=80 C/10 C hyst) folded into ThermalLevel.
+volatile uint32_t native_fuxi_xo_tier = 0;
+
+uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
@@ -62,23 +35,23 @@ bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 }
 
 namespace {
-constexpr uint64_t kDomainBase[3] = {0x17d91000, 0x17d92000, 0x17d93000};
-constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};
+static const uint64_t kDomainBase[3] SHENG_THERMAL_RO_CONST = {0x17d91000, 0x17d92000, 0x17d93000};
+static const unsigned kDomainFirstCpu[3] SHENG_THERMAL_RO_CONST = {0, 3, 7};
+static const unsigned kDomainCpus[3] SHENG_THERMAL_RO_CONST = {3, 4, 1};
 constexpr unsigned kCpus = 8;
 constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
-constexpr uint32_t kRegNearIntrClr[3] = {0x300, 0x304, 0x30c};
+static const uint32_t kRegNearIntrClr[3] SHENG_THERMAL_RO_CONST = {0x300, 0x304, 0x30c};
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;
-// The distributor's set-pending register that holds interrupt IDs 32 to 63, and the three limit interrupts in it (SPI n is ID 32 + n).
 constexpr uint64_t kGicd = 0x17100000;
 constexpr uint32_t kGicdIspendr1 = 0x204;
-constexpr unsigned kLimitSpi[3] = {30, 31, 19};
+static const unsigned kLimitSpi[3] SHENG_THERMAL_RO_CONST = {30, 31, 19};
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gTm[THERMAL_CONTROLLERS], gSrot[THERMAL_CONTROLLERS], gDomain[3], gGicd;
 uint32_t gCtrl[THERMAL_CONTROLLERS];
 bool gReady;
-volatile uint8_t gBusy;                 // one sampler at a time: a second caller leaves the values of the one in progress
+volatile uint8_t gBusy;
 unsigned gPeriodMs;
 uint64_t gLastAbs, gLastIdle[kCpus];
 thermal_limit gLimit[3];
@@ -106,7 +79,6 @@ void sampleTemperatures() {
             int32_t value = THERMAL_NONE;
             if (thermal_pick(status, reads, &value)) mc[c][s] = value;
             native_thermal_mc[c][s] = mc[c][s];
-            // threshold bits of the last word read: bit 2 upper, bits 3 and 4 critical and max
             const uint32_t flags = (status[reads - 1] >> THERMAL_STATUS_FLAGS_SHIFT) & THERMAL_STATUS_FLAGS_MASK;
             if (flags & 4) upper |= 1u << s;
             if (flags & 0x18) critical |= 1u << s;
@@ -117,12 +89,13 @@ void sampleTemperatures() {
     thermal_groups(mc, now);
     for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {
         native_thermal_now[g] = now[g];
-        if (now[g] != THERMAL_NONE && (native_thermal_peak[g] == THERMAL_NONE || now[g] > native_thermal_peak[g])) native_thermal_peak[g] = now[g];
+        if (now[g] != THERMAL_NONE && (native_thermal_peak[g] == THERMAL_NONE || now[g] > native_thermal_peak[g]))
+            native_thermal_peak[g] = now[g];
     }
 }
 
-// The busiest CPU of each domain over the time since the last sample, in per mille; false when there is no interval to measure over.
 bool busyShares(unsigned busy[3]) {
+    if (!sheng_cpu_idle_mach) return false;
     const uint64_t t = mach_absolute_time(), dt = t - gLastAbs;
     const bool measured = gLastAbs != 0 && dt != 0;
     gLastAbs = t;
@@ -177,16 +150,42 @@ void sampleDomains() {
 }
 
 IOLock *gBoostLock = nullptr;
-IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initialized and the first sample is published.
+IOLock *gBoostSnapLock = nullptr;
 ShengThermalBoostSnapshot gBoostSnap = {};
+uint8_t gXoTier = 0;
+
+uint32_t readPanelOff() {
+    const uint32_t internalOff =
+        (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t extActive =
+        (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    return (internalOff && !extActive) ? 1u : 0u;
+}
+
+uint32_t readSleeping() {
+    return (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+}
 
 void publishBoostSnapshot(uint32_t sampleCount) {
     if (!gBoostLock) return;
     uint64_t doneNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
+    const uint32_t effPeriodMs = gPeriodMs ? thermal_sampler_period_ms(gPeriodMs, 0u, readPanelOff()) : 0u;
+    const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
+    const uint32_t xoTier = fuxi_thermal_xo_update(&gXoTier, xoMc);
+    __atomic_store_n(&native_fuxi_xo_tier, xoTier, __ATOMIC_RELEASE);
+    uint32_t pressure = &sheng_thermal_pressure_level
+        ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
+    // MiCode kalama-thermal.dtsi xo-therm (78 C/8 C hyst -> APC1 + msm_gpu clamp; 80 C/10 C hyst -> critical).
+    // Note: mdmss-0..3 (102/105 C) is modem-only in MiCode and must NOT throttle CPU/GPU.
+    if (xoTier >= 2u) {
+        if (pressure < 4u) pressure = 4u;
+    } else if (xoTier >= 1u) {
+        if (pressure < 3u) pressure = 3u;
+    }
     IOLockLock(gBoostLock);
     gBoostSnap.sample_ns = doneNs;
-    gBoostSnap.period_ms = gPeriodMs;
+    gBoostSnap.period_ms = effPeriodMs;
     gBoostSnap.sample_count = sampleCount;
     gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
     for (unsigned d = 0; d < 3; ++d) {
@@ -195,19 +194,37 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     }
     gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
     gBoostSnap.mem_mc = native_thermal_mc[1][9];
-    gBoostSnap.pressure_level = __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE);
+    gBoostSnap.pressure_level = pressure;
     IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
+    bool wasSleeping = false;
     unsigned tickAccumMs = 500u;
     for (;;) {
-        IOSleep(gPeriodMs);
+        const uint32_t sleeping = readSleeping();
+        const uint32_t panelOff = readPanelOff();
+        const uint32_t period = thermal_sampler_period_ms(gPeriodMs, sleeping, panelOff);
+        if (period == 0u) {
+            wasSleeping = true;
+            IOSleep(100);
+            continue;
+        }
+        if (wasSleeping) {
+            wasSleeping = false;
+            gLastAbs = 0;
+            tickAccumMs = 500u;
+        }
+        IOSleep(period);
+        if (readSleeping()) {
+            wasSleeping = true;
+            continue;
+        }
         sheng_thermal_sample();
-        tickAccumMs += gPeriodMs;
+        tickAccumMs += period;
         if (tickAccumMs >= 500u) {
             tickAccumMs = 0u;
-            sheng_thermal_level_tick();
+            if (sheng_thermal_level_tick) sheng_thermal_level_tick();
         }
     }
 }
@@ -227,7 +244,7 @@ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
 }
 
 extern "C" void sheng_thermal_sample(void) {
-    if (!gReady || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
+    if (!gReady || readSleeping() || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
     sampleTemperatures();
     sampleDomains();
     const uint32_t count = native_thermal_info[1] + 1;
@@ -243,9 +260,7 @@ extern "C" void sheng_thermal_probe(void) {
     PE_parse_boot_argn("thermal-ms", &periodMs, sizeof(periodMs));
     if (!hasThermal && PE_parse_boot_argn("cpufreq-boost", &cpufreqBoost, sizeof(cpufreqBoost)) && cpufreqBoost)
         mode = 1;
-    // Always run periodic TSENS sampling when thermal=1 so live temperature monitoring and cpufreq thermal gating stay active
-    // even without an explicit thermal-ms boot argument.
-    if (mode && !periodMs) periodMs = 200;
+    if (mode && !periodMs) periodMs = 100;
     if (!mode || gReady || native_thermal_info[0]) return;
     native_thermal_info[2] = (mode & 0xff) | periodMs << 8;
     for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {
@@ -264,7 +279,9 @@ extern "C" void sheng_thermal_probe(void) {
     }
     mapWindow(gGicd, kGicd);
     gBoostLock = IOLockAlloc();
-    if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;   // a sample is about seventy register reads; faster than this measures the probe
+    gXoTier = 0;
+    __atomic_store_n(&native_fuxi_xo_tier, 0u, __ATOMIC_RELEASE);
+    if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;
     native_thermal_info[0] = 1;
     gReady = true;
     sheng_thermal_sample();
@@ -279,8 +296,6 @@ extern "C" void sheng_thermal_probe(void) {
     }
 }
 
-// The boot log's rows, one per index from 0 (ThermalProbe.h describes each): [thermal], [thermal lmh], [thermal limit] and one
-// [thermal raw] per controller. Returns the row's length, 0 when there is no row with that index.
 extern "C" unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) {
     if (!gReady || !row || size < 2) return 0;
     if (index == 0) {

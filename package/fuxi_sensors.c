@@ -202,11 +202,32 @@ op_send(void *context, unsigned conn, uint32_t node, uint32_t port, const uint8_
     return sheng_qrtr_send(gPort[conn], node, port, data, length);
 }
 
+extern volatile uint32_t fuxi_rtw_enabled __attribute__((weak_import));
+static volatile uint32_t gRtwWasFlat;
+static volatile uint32_t gRtwPending;
+
+int fuxi_sensors_sleep_should_wake(void);
+int fuxi_sensors_sleep_should_wake(void)
+{
+    if (&fuxi_rtw_enabled && !__atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE)) return 0;
+    return __atomic_exchange_n(&gRtwPending, 0u, __ATOMIC_ACQ_REL) ? 1 : 0;
+}
+
 static void
 op_sample(void *context, const SnsSample *s)
 {
     (void)context;
     if (!s) return;
+    if (s->kind == PaganiSensorAccel && (&fuxi_rtw_enabled && __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE))) {
+        const int32_t ay = s->value[1];
+        const int32_t az = s->value[2] < 0 ? -s->value[2] : s->value[2];
+        if (az > 49152) {
+            __atomic_store_n(&gRtwWasFlat, 1u, __ATOMIC_RELEASE);
+        } else if (__atomic_load_n(&gRtwWasFlat, __ATOMIC_ACQUIRE) && ay > 29491 && az < 45875) {
+            __atomic_store_n(&gRtwWasFlat, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRtwPending, 1u, __ATOMIC_RELEASE);
+        }
+    }
     fuxi_sensors_hid_dispatch_sample(s->kind, s->timestamp, s->value[0], s->value[1], s->value[2]);
 }
 

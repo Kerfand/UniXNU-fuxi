@@ -48,6 +48,9 @@ extern volatile uint32_t native_touch_edge_install[3];
 extern volatile uint32_t native_touch_edge_stats[4];
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
+extern int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
+volatile uint32_t fuxi_ttw_enabled = 1;
+volatile uint32_t fuxi_rtw_enabled = 1;
 }
 
 namespace {
@@ -384,6 +387,17 @@ static void gestureThread(void *, wait_result_t) {
                 }
                 printf("[tune522] phase=%u hold=%u\n",fuxi_phase_us,fuxi_touch_hold_ms);
             }
+            continue;
+        }
+        if (x0 == 0x7ff6) {
+            __atomic_store_n(&fuxi_ttw_enabled, (uint32_t)(y0 ? 1 : 0), __ATOMIC_RELEASE);
+            __atomic_store_n(&fuxi_rtw_enabled, (uint32_t)(x1 ? 1 : 0), __ATOMIC_RELEASE);
+            printf("[fuxi-wake] ttw=%u rtw=%u\n", fuxi_ttw_enabled, fuxi_rtw_enabled);
+            continue;
+        }
+        if (x0 == 0x7ff7) {
+            int32_t rc = qcom_dsi_backlight_set_level((int32_t)y0);
+            printf("[fuxi-bl] set_level(%d) -> %d\n", y0, rc);
             continue;
         }
         if (x0 == 0x7ffd) {fuxi_cpu_tune = (uint32_t)y0; printf("[fuxi-cf] tune %d\n", y0); continue;}   // fuxi-ctl.py cpu BITS
@@ -765,6 +779,14 @@ static void touchThread(void *, wait_result_t) {
         }
     } while (0);
     report(*s);
+}
+
+extern "C" int fuxi_touch_sleep_should_wake(void) {
+    if (!__atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE)) return 0;
+    if (gTouchIrqEvents != 0) {
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" void fuxi_touch_sleep_quiesce(void) {

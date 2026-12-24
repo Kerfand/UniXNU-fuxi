@@ -33,12 +33,14 @@ extern "C" void native_keystore_probe(void);
 extern "C" void sheng_software_aes_probe(void);
 extern "C" void sheng_usb_probe(void);
 extern "C" void fuxi_haptics_probe(void);
-extern "C" void fuxi_cam_sensor_probe(void);
 extern "C" void sheng_thermal_probe(void);
+extern "C" void sheng_thermal_level_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void sheng_video_probe(void) __attribute__((weak_import));   // VideoProbe.cpp (QcomIris VPU), sheng-video=0 leaves it off
-extern "C" void fuxi_backlight_display_power(bool on);
+extern "C" void qcom_dpu9_fuxi_backend_probe(void) __attribute__((weak_import));
+extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
+extern "C" void qcom_pmic_flash_set_display_power(bool on) __attribute__((weak_import));
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void native_touch_probe(void);
@@ -64,8 +66,8 @@ extern "C" volatile uint32_t native_ufs_dpu_check[8];
 extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_legacy_formats[10];
-extern "C" volatile uint32_t native_dpu_direct_info[16];
-extern "C" void native_legacy_direct_snapshot(void);
+extern "C" volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern "C" volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
 extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writes, native_data_persist_syncs,
                              native_data_persist_errors, native_data_persist_first_lba;
@@ -88,141 +90,6 @@ static IOMemoryMap *usbScreenshotMapping;
 static IOBufferMemoryDescriptor *usbScreenshotBuffer;
 static struct qcom_usb_framebuffer usbScreenshotFb;
 
-// SM8550 DPU 9.0 hardware VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
-// Exports sheng_dpu_vblank_{register,arm,last_abs} consumed by GopFramebuffer NativeLegacyDisplay (gop-hw-vblank=1).
-extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
-namespace {
-constexpr uint64_t kMdssPhys = 0x0ae00000ULL;
-constexpr uint64_t kMdpPhys  = 0x0ae01000ULL;
-constexpr uint32_t kMdssGicIntId      = 32u + 83u;
-constexpr uint32_t kMdssHwIntrStatus  = 0x010u;
-constexpr uint32_t kMdssIntrMdp       = 1u << 0;
-constexpr uint32_t kMdpIntrEn         = 0x010u;
-constexpr uint32_t kMdpIntrStatus     = 0x014u;
-constexpr uint32_t kMdpIntrClear      = 0x018u;
-constexpr uint32_t kMdpIrqIntf1Vsync  = 1u << 27;
-
-struct FuxiDpuVblankState {
-    IOMemoryMap *mdssMap;
-    IOMemoryMap *mdpMap;
-    uintptr_t mdssVa;
-    uintptr_t mdpVa;
-    bool enabled;
-    volatile uint32_t wanted;
-    volatile uint32_t suspended;
-    volatile uint32_t faulted;
-    volatile uint32_t spurious;
-    volatile uint64_t irqs;
-    volatile uint64_t lastAbs;
-    void (*volatile cb)(void *);
-    void *volatile ctx;
-};
-static FuxiDpuVblankState gDpuVb;
-
-static inline uint32_t vbRd32(uintptr_t base, uint32_t off) {
-    return *reinterpret_cast<volatile uint32_t *>(base + off);
-}
-static inline void vbWr32(uintptr_t base, uint32_t off, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t *>(base + off) = val;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-static void vbApplyHw(bool enable) {
-    if (!gDpuVb.enabled || !gDpuVb.mdpVa || __atomic_load_n(&gDpuVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
-    const uint32_t cur = vbRd32(gDpuVb.mdpVa, kMdpIntrEn);
-    if (enable) {
-        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
-        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, cur | kMdpIrqIntf1Vsync);
-    } else {
-        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf1Vsync);
-        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
-    }
-}
-static void fuxiMdssVblankIrq(void *) {
-    if (!gDpuVb.mdssVa || !gDpuVb.mdpVa ||
-        __atomic_load_n(&gDpuVb.faulted, __ATOMIC_ACQUIRE) != 0u ||
-        __atomic_load_n(&gDpuVb.suspended, __ATOMIC_ACQUIRE) != 0u) {
-        return;
-    }
-    const uint32_t mdssSt = vbRd32(gDpuVb.mdssVa, kMdssHwIntrStatus);
-    if ((mdssSt & kMdssIntrMdp) == 0u) {
-        if (__atomic_fetch_add(&gDpuVb.spurious, 1u, __ATOMIC_RELAXED) > 50000u) {
-            __atomic_store_n(&gDpuVb.faulted, 1u, __ATOMIC_RELEASE);
-            vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
-        }
-        return;
-    }
-    const uint32_t mdpSt = vbRd32(gDpuVb.mdpVa, kMdpIntrStatus);
-    if ((mdpSt & kMdpIrqIntf1Vsync) != 0u) {
-        vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
-        __atomic_store_n(&gDpuVb.lastAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gDpuVb.irqs, 1ull, __ATOMIC_RELAXED);
-        void (*cb)(void *) = __atomic_load_n(&gDpuVb.cb, __ATOMIC_ACQUIRE);
-        void *cbCtx = __atomic_load_n(&gDpuVb.ctx, __ATOMIC_ACQUIRE);
-        if (cb) cb(cbCtx);
-        return;
-    }
-    if (__atomic_fetch_add(&gDpuVb.spurious, 1u, __ATOMIC_RELAXED) > 50000u) {
-        __atomic_store_n(&gDpuVb.faulted, 1u, __ATOMIC_RELEASE);
-        vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
-    }
-}
-static void fuxiDpuVblankInit(void) {
-    if (gDpuVb.enabled) return;
-    unsigned vbEn = 1u;
-    PE_parse_boot_argn("dpu-vblank", &vbEn, sizeof(vbEn));
-    if (!vbEn || !&armcpu_spi_attach) return;
-    IODeviceMemory *mdssMem = IODeviceMemory::withRange(kMdssPhys, 0x1000);
-    IODeviceMemory *mdpMem  = IODeviceMemory::withRange(kMdpPhys, 0x1000);
-    if (mdssMem) { gDpuVb.mdssMap = mdssMem->map(kIOMapAnywhere | kIOMapInhibitCache); mdssMem->release(); }
-    if (mdpMem)  { gDpuVb.mdpMap  = mdpMem->map(kIOMapAnywhere | kIOMapInhibitCache);  mdpMem->release(); }
-    if (!gDpuVb.mdssMap || !gDpuVb.mdpMap) {
-        printf("[fuxi-vblank] MMIO map failed\n");
-        return;
-    }
-    gDpuVb.mdssVa = static_cast<uintptr_t>(gDpuVb.mdssMap->getVirtualAddress());
-    gDpuVb.mdpVa  = static_cast<uintptr_t>(gDpuVb.mdpMap->getVirtualAddress());
-    // Ensure INTF_1 VSYNC starts masked before attaching the shared MDSS SPI.
-    vbWr32(gDpuVb.mdpVa, kMdpIntrEn, vbRd32(gDpuVb.mdpVa, kMdpIntrEn) & ~kMdpIrqIntf1Vsync);
-    vbWr32(gDpuVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
-    uint32_t rb = 0; uint64_t rt = 0;
-    const IOReturn rc = armcpu_spi_attach(kMdssGicIntId, false, fuxiMdssVblankIrq, nullptr, &rb, &rt);
-    if (rc == kIOReturnSuccess) {
-        gDpuVb.enabled = true;
-        printf("[fuxi-vblank] armed GIC SPI 83 (intid=%u rb=0x%x)\n", kMdssGicIntId, rb);
-    } else {
-        printf("[fuxi-vblank] spi_attach intid=%u failed rc=0x%x\n", kMdssGicIntId, (unsigned)rc);
-    }
-}
-} // namespace
-
-extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
-    if (!gDpuVb.enabled) return -1;
-    __atomic_store_n(&gDpuVb.ctx, ctx, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDpuVb.cb, cb, __ATOMIC_RELEASE);
-    return 0;
-}
-extern "C" void sheng_dpu_vblank_arm(bool enable) {
-    if (!gDpuVb.enabled) return;
-    const uint32_t want = enable ? 1u : 0u;
-    const uint32_t prev = __atomic_exchange_n(&gDpuVb.wanted, want, __ATOMIC_ACQ_REL);
-    if (prev == want) return;
-    if (__atomic_load_n(&gDpuVb.suspended, __ATOMIC_ACQUIRE) == 0u) vbApplyHw(enable);
-}
-extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
-    return __atomic_load_n(&gDpuVb.lastAbs, __ATOMIC_ACQUIRE);
-}
-extern "C" void fuxi_dpu_vblank_display_power(bool on) {
-    if (!gDpuVb.enabled) return;
-    if (!on) {
-        __atomic_store_n(&gDpuVb.suspended, 1u, __ATOMIC_RELEASE);
-        vbApplyHw(false);
-    } else {
-        __atomic_store_n(&gDpuVb.suspended, 0u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gDpuVb.wanted, __ATOMIC_ACQUIRE) != 0u) vbApplyHw(true);
-    }
-}
-
 static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
                                     uint32_t *width, uint32_t *height) {
     const auto *fb = static_cast<const struct qcom_usb_framebuffer *>(cookie);
@@ -230,8 +97,6 @@ static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
     const size_t rgbBytes = (size_t)fb->width * (size_t)fb->height * 3u;
     if (capacity < rgbBytes || fb->stride < fb->width * 4u ||
         (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
-    // When DPU direct scanout is active, copy the live IOSurface into boot memory first.
-    native_legacy_direct_snapshot();
     // fuxi: 6x downscale (fuxi-shot-scale, 1..8) — the SXNU1 channel moves 192 B per round trip, a full frame takes ~25 min.
     static unsigned scale = 0;
     if (!scale) { unsigned s = 6; PE_parse_boot_argn("fuxi-shot-scale", &s, sizeof s); scale = (s >= 1 && s <= 8) ? s : 6; }
@@ -374,9 +239,15 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     if (stage == 3) {
         native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
         if (status == kIOReturnSuccess) {
-            fuxi_backlight_display_power(ordinal != 0);
-            fuxi_cpufreq_display_power(ordinal != 0);
-            fuxi_gpu_display_power(ordinal != 0);
+            const bool on = (ordinal != 0);
+            __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
+            if (&qcom_pmic_flash_set_display_power) qcom_pmic_flash_set_display_power(on);
+            if (&qcom_dsi_backlight_display_power) {
+                qcom_dsi_backlight_display_power(on);
+            } else {
+                fuxi_cpufreq_display_power(on);
+                fuxi_gpu_display_power(on);
+            }
         }
     }
 }
@@ -739,15 +610,19 @@ void native_legacy_display_probe(void) {
 static void fuxiDpuDiagLog(unsigned sec) {
     const volatile uint32_t *u = native_ufs_dpu_smmu;
     const volatile uint32_t *c = native_ufs_dpu_check;
-    const volatile uint32_t *h = native_dpu_direct_info;
     const volatile uint32_t *d = native_legacy_direct;
     const volatile uint32_t *f = native_legacy_formats;
     IOLog("[fuxi-dpu t=%us] smmu=0x%x info=0x%x s0=0x%x(smr=%x s2cr=%x cbar=%x sctlr=%x fsr=%x) chk=%x/%x fsr=%x->%x far=%x%08x fsynr=%x w=%uus live=%x/%x\n",
           sec, native_ufs_dpu_state, u[0], u[4], u[5], u[6], u[7], u[9], u[22],
           c[0], c[1], c[2], c[3], c[5], c[4], c[6], c[7],
           native_ufs_dpu_live(0), native_ufs_dpu_live(1));
-    IOLog("[fuxi-dpu t=%us] hw=0x%x mdp=0x%x pipes=%u(0x%x,0x%x) mask=0x%x ctl=0x%x top=0x%x intfA=0x%x pipeA=0x%x boot=0x%x/%u sz=0x%x fmt=0x%x intf1=%x self=%uus\n",
-          sec, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+    if (&native_dpu9_stats && &native_dpu9_ubwc_diag) {
+        const volatile int32_t *s = native_dpu9_stats;
+        const volatile uint32_t *ub = native_dpu9_ubwc_diag;
+        IOLog("[fuxi-dpu t=%us] dpu9 st=%d/%d/%d/%d/%d/%d/%d/%d ubwc=0x%x/%x/%x/%x/%x/%x/%x/%x/%x/%x\n",
+              sec, (int)s[0], (int)s[1], (int)s[2], (int)s[3], (int)s[4], (int)s[5], (int)s[6], (int)s[7],
+              ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7], ub[8], ub[9]);
+    }
     IOLog("[fuxi-dpu t=%us] flips=%u map=%u fail=%u late=%u max=%uus avg=%uus drop=%u fb=%u boot=%u fence=%u(max=%uus to=%u slow=%u) | fmt bgra=%u bga=%u rgha=%u rej=%u(0x%x) dir=%u g8=%u g16=%u c8=%u c16=%u\n",
           sec, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[6], d[7], d[8],
           d[9], d[11], d[12], d[13],
@@ -852,9 +727,9 @@ void native_legacy_display_late_probe(void) {
         if (false && kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
     sheng_software_aes_probe();
+    if (&qcom_dpu9_fuxi_backend_probe) qcom_dpu9_fuxi_backend_probe();
     sheng_usb_probe();
     fuxi_haptics_probe();
-    fuxi_cam_sensor_probe();
     native_keystore_probe();
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
@@ -939,7 +814,6 @@ void native_legacy_display_late_probe(void) {
                     native_legacy_probe_match = (phase != 4 || dtAttached) && display->probe(nub, &score) == display;
                     if (native_legacy_probe_match) attached = display->attach(nub);
                     if (attached) {
-                        fuxiDpuVblankInit();
                         native_legacy_stage = 5;
                         started = display->start(nub);
                         native_legacy_start_result = started;
@@ -982,6 +856,7 @@ void native_legacy_display_late_probe(void) {
                                 thread_deallocate(stallDiag);
                         }
                         sheng_thermal_probe();
+                        sheng_thermal_level_probe();
                         sheng_cpufreq_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").

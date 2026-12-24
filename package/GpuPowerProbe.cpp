@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
+#include "GpuDcvsPolicy.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
+#include "GpuIfpc.h"
+#include "GpuLlcc.h"
+#include "ShengPowerPolicy.h"
+#include "ShengScm.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -52,6 +57,7 @@
 // until a boot has shown it.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
@@ -146,6 +152,7 @@ extern "C" const uint64_t native_adreno_firmware_image_size __attribute__((weak)
 extern "C" ShengGmuDbStatus ShengGmuCommandDbInputs(const uint8_t *, size_t, uint32_t, ShengGmuVoteInputs *) __attribute__((weak));
 extern "C" AdrenoHfiStartupStatus ShengGmuBuildStartup(const ShengGmuVoteInputs *, AdrenoHfiStartupConfig *) __attribute__((weak));
 extern "C" unsigned ShengGmuPerfVote(unsigned, unsigned *) __attribute__((weak));
+extern "C" int fuxi_adsp_qmp_send(const char *msg) __attribute__((weak_import));
 
 extern "C" {
 extern char boot_progress_ext[8][48];
@@ -158,14 +165,19 @@ volatile uint32_t native_gpu_probe_done;
 }
 
 namespace {
+#ifdef __APPLE__
+#define GP_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define GP_RO_CONST
+#endif
 unsigned mode() {
     static unsigned cached = ~0u;
     if (cached == ~0u) {unsigned m = 0; PE_parse_boot_argn("gpu-power", &m, sizeof m); cached = m > 9 ? 9 : m;}
     return cached;
 }
 void delayUs(void *, unsigned us) {IODelay(us);}
-constexpr uint64_t kPhys[5] = {GPB_GCC_GPU_PAGE, GPB_GCC_VOTE_PAGE, GPB_GPUCC_BASE, GPB_SMMU_BASE, GPB_GPU_BASE};
-constexpr uint64_t kLen[5] = {0x1000, 0x1000, GPB_GPUCC_SIZE, GPB_SMMU_GR0_SIZE, GPB_GPU_WINDOW};
+static const uint64_t kPhys[5] GP_RO_CONST = {GPB_GCC_GPU_PAGE, GPB_GCC_VOTE_PAGE, GPB_GPUCC_BASE, GPB_SMMU_BASE, GPB_GPU_BASE};
+static const uint64_t kLen[5] GP_RO_CONST = {0x1000, 0x1000, GPB_GPUCC_SIZE, GPB_SMMU_GR0_SIZE, GPB_GPU_WINDOW};
 OSSharedPtr<IOMemoryMap> gMaps[5];
 uintptr_t gVa[5];
 
@@ -210,15 +222,19 @@ void setRow(unsigned slot, const char *text) {
     boot_progress_ext[slot][47] = 0;
 }
 void publish(const gpb_result &r) {
+    static const char kF4[] GP_RO_CONST = "GPU m%u gcc=%s cc=%s sm=%s gp=%s io=%d pw%u%u";
+    static const char kF5[] GP_RO_CONST = "ahb=%08x>%08x mem=%08x dvm=%08x";
+    static const char kF6[] GP_RO_CONST = "cx=%08x>%08x gx=%08x sv=%08x";
+    static const char kF7[] GP_RO_CONST = "SM %08x %08x %08x v%u R%08x";
     char row[64];
-    snprintf(row, sizeof row, "GPU m%u gcc=%s cc=%s sm=%s gp=%s io=%d pw%u%u", r.mode, gpb_state_text(r.gcc), gpb_state_text(r.cc),
+    snprintf(row, sizeof row, kF4, r.mode, gpb_state_text(r.gcc), gpb_state_text(r.cc),
              gpb_state_text(r.smmu), gpb_state_text(r.gpu), r.io_error, r.powered_cx, r.powered_clocks);
     setRow(4, row);
-    snprintf(row, sizeof row, "ahb=%08x>%08x mem=%08x dvm=%08x", r.cfg_ahb, r.cfg_ahb_after, r.memnoc, r.dvm);
+    snprintf(row, sizeof row, kF5, r.cfg_ahb, r.cfg_ahb_after, r.memnoc, r.dvm);
     setRow(5, row);
-    snprintf(row, sizeof row, "cx=%08x>%08x gx=%08x sv=%08x", r.cx_before, r.cx_gdscr, r.gx_gdscr, r.cc_smmu);
+    snprintf(row, sizeof row, kF6, r.cx_before, r.cx_gdscr, r.gx_gdscr, r.cc_smmu);
     setRow(6, row);
-    snprintf(row, sizeof row, "SM %08x %08x %08x v%u R%08x", r.scr0, r.id0, r.id1, r.smr_valid, r.rbbm_status);
+    snprintf(row, sizeof row, kF7, r.scr0, r.id0, r.id1, r.smr_valid, r.rbbm_status);
     setRow(7, row);
 }
 constexpr unsigned kGmuBank = 1, kGmuAsid = 1, kGmuSlot = 2, kGmuSid = 5;
@@ -250,7 +266,11 @@ void gmuContext(const gpb_result &r) {
         kSmmuWindow, kGmuBank, kGmuAsid, kGmuSlot, kGmuSid, gmuProgress, &g);
     // B s<step> st<IOReturn> k<kit program status>/<kit attach status> i<ID2> p<phase>w<writes>r<readback>e<enabled>
     //   r<route phase>w<writes>v<verified>; spans are always 5 on success and left out for room
-    snprintf(row, sizeof row, "B s%u st%x k%u/%u i%x p%uw%ur%ue%u r%uw%uv%u", g.step, static_cast<unsigned>(status),
+    static const char kFmtB[] GP_RO_CONST = "B s%u st%x k%u/%u i%x p%uw%ur%ue%u r%uw%uv%u";
+    static const char kFmtM[] GP_RO_CONST = "M%03x a2%x m%x/%x T1%llx";
+    static const char kFmtCb[] GP_RO_CONST = "cb%08x tc%08x t2%08x s%x";
+    static const char kFmtT[] GP_RO_CONST = "T%016llx S%08x C%08x R%08x";
+    snprintf(row, sizeof row, kFmtB, g.step, static_cast<unsigned>(status),
              g.program_status, g.route_status, g.id2, g.program_phase, g.program_writes, g.program_readback_valid,
              g.program_enabled, g.route_phase, g.route_writes, g.routes_verified);
     setRow(5, row);
@@ -258,13 +278,13 @@ void gmuContext(const gpb_result &r) {
         // Program refused after its readback (int-007: kit status 7 with TTBR0 stored): show which context fields
         // differ (mask, NativeAdrenoGmuContextReport) and the read-back values; TTBR0 is in GPU4 of int-007.
         const ArmSmmu4KContextImage &v = g.image;
-        snprintf(row, sizeof row, "M%03x a2%x m%x/%x T1%llx", g.mismatch, v.cba2r, v.mair0, v.mair1,
+        snprintf(row, sizeof row, kFmtM, g.mismatch, v.cba2r, v.mair0, v.mair1,
                  static_cast<unsigned long long>(v.ttbr1));
         setRow(6, row);
-        snprintf(row, sizeof row, "cb%08x tc%08x t2%08x s%x", v.cbar, v.tcr, v.tcr2, v.sctlr);
+        snprintf(row, sizeof row, kFmtCb, v.cbar, v.tcr, v.tcr2, v.sctlr);
         setRow(7, row);
     } else {
-        snprintf(row, sizeof row, "T%016llx S%08x C%08x R%08x", static_cast<unsigned long long>(g.ttbr0), g.sctlr,
+        snprintf(row, sizeof row, kFmtT, static_cast<unsigned long long>(g.ttbr0), g.sctlr,
                  g.s2cr, g.smr);
         setRow(7, row);
     }
@@ -301,9 +321,9 @@ volatile uint32_t *mapWords(uint64_t phys, uint64_t len, OSSharedPtr<IOMemoryMap
 }
 // Mode 7. Windows in ShengGmu order (core, rscc, pdc, gpu, cx_misc): the pinned DT gmu reg-names gmu/rscc/gmu_pdc, gpu
 // reg 0x3d00000 size 0x40000 and its cx_mem 0x3d9e000; ShengGmuBindMmio refuses any other address or size.
-constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};
-constexpr uint64_t kColdLen[5] = {0x35000, 0x10000, 0x10000, 0x40000, 0x1000};
-constexpr uint32_t kAoIrqClr = 0x23b04 * 4 - 0x6a000, kAoIrqMask = 0x23b06 * 4 - 0x6a000;   // a6xx_gmu.xml
+static const uint64_t kColdPhys[5] GP_RO_CONST = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};
+static const uint64_t kColdLen[5] GP_RO_CONST = {0x35000, 0x10000, 0x10000, 0x40000, 0x1000};
+constexpr uint32_t kAoIrqClr = 0x23b04 * 4 - 0x6a000, kAoIrqStatus = 0x23b05 * 4 - 0x6a000, kAoIrqMask = 0x23b06 * 4 - 0x6a000;   // a6xx_gmu.xml
 constexpr uint32_t kAoFatal = (1u << 0) | (1u << 3) | (1u << 5);   // A6XX_GMU_IRQ_MASK: WDOG_BITE, FENCE_ERR, AHB_BUS_ERROR
 OSSharedPtr<IOMemoryMap> gColdMaps[5], gPayloadMaps[5];
 ShengGmuMmio gColdMmio;
@@ -344,6 +364,32 @@ constexpr uint32_t kRbbmStatus = 0x0210 * 4, kGbifHalt = 0x3c45 * 4;
 extern "C" {
 uint32_t native_gpu_perf_vote[2];   // OPP and bandwidth index of the initial HFI vote
 uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before, gx after, gx gdscr, RBBM_STATUS, GBIF_HALT
+// [0] gpu-ifpc requested, [1] state (0=off, 1=IFPC active, 2=load-paused OOB held), [2] latest kGxStatus,
+// [3] gx-off DCVS samples, [4] gx-on DCVS samples, [5] fenced CP_RB_WPTR writes,
+// [6] fenced write retries, [7] fenced write failures, [8] IRQ fence timeouts, [9] IFPC pwrup reg count,
+// [10] load-pause transitions, [11] load-resume transitions.
+volatile uint32_t native_gpu_ifpc[12];
+extern volatile uint32_t sheng_bright_save __attribute__((weak_import));
+}
+enum : uint8_t {
+    kIfpcFlagWanted = 1u << 0,
+    kIfpcFlagEnabled = 1u << 1,
+    kIfpcFlagPaused = 1u << 2,
+    kIfpcFlagRecovering = 1u << 3,
+    kIfpcFlagLoadKeepalive = 1u << 4,
+};
+struct IfpcRuntime {
+    IOLock *lock;
+    volatile uint32_t active;
+    sheng_gpu_ifpc_keepalive_t ka;
+    uint8_t flags;
+    uint8_t fail_logs;
+};
+IfpcRuntime gIfpc;
+bool ifpcFlag(uint8_t bit) { return (__atomic_load_n(&gIfpc.flags, __ATOMIC_ACQUIRE) & bit) != 0u; }
+void ifpcSetFlag(uint8_t bit, bool on) {
+    if (on) (void)__atomic_fetch_or(&gIfpc.flags, bit, __ATOMIC_RELEASE);
+    else (void)__atomic_fetch_and(&gIfpc.flags, static_cast<uint8_t>(~bit), __ATOMIC_RELEASE);
 }
 int hfiWait(void *) {IODelay(100); return 0;}
 // Mode 9. GPU register access through the cold-start GPU window (dword offsets), and the GMU core window.
@@ -357,39 +403,263 @@ void gpuWr(uint32_t reg, uint32_t value) {
 }
 void gpuWr64(uint32_t reg, uint64_t value) {gpuWr(reg, uint32_t(value)); gpuWr(reg + 1, uint32_t(value >> 32));}
 void gmuWr(uint32_t dword, uint32_t value) {gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(dword), value);}
-bool gxOn() {
-    uint32_t v = 3;
-    gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &v);
-    return !(v & 3);
+int gmuRdAt(void *, uint32_t dword, uint32_t *value) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, size_t(kGmuReg(dword)), value);
 }
-int ringWrite(void *, uint32_t reg, uint32_t value) {
-    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
-}
-int ringRead(void *, uint32_t reg, uint32_t *value) {
-    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
-}
-int ringBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 // The GMU's window for the preemption keepalive vote: the same window gmuWr writes, addressed by the register's dword offset (the one
 // a6xx_gmu.xml gives, as NativeAdrenoPreempt passes it). Dividing it by four again put the write below the window and the switch never
 // started (i-run 2eae28775: 1092 triggers refused).
 int gmuWrAt(void *, uint32_t dword, uint32_t value) {
     return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, size_t(kGmuReg(dword)), value);
 }
-// AHB fence bit 1 reports dropped context-switch register writes. The keepalive
-// vote is already held; retry for at most 2 ms while the GPU domain wakes.
-int preemptWrite(void *, uint32_t reg, uint32_t value) {
-    for (unsigned attempt = 0; attempt < 200; ++attempt) {
-        if (ringWrite(nullptr, reg, value)) return 1;
-        ringBarrier(nullptr);
-        uint32_t status = 0;
-        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &status)) return 1;
-        if (!(status & 2)) return 0;
-        IODelay(10);
+bool gxOn() {
+    uint32_t v = 3;
+    gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &v);
+    return !(v & 3);
+}
+bool gmuAhbClean() {
+    uint32_t status = 0;
+    if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &status)) return false;
+    return (status & 3u) == 0u;
+}
+int rawRingWrite(void *, uint32_t reg, uint32_t value) {
+    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
+}
+int rawRingRead(void *, uint32_t reg, uint32_t *value) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
+}
+void ifpcBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory");}
+void ifpcDelayUs(void *, uint32_t us) {IODelay(us);}
+const sheng_gpu_ifpc_ops kIfpcOps = {rawRingRead, rawRingWrite, gmuRdAt, ifpcBarrier, ifpcDelayUs};
+void gmuClearOobGpuSet() {
+    gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_CLR);
+    ifpcBarrier(nullptr);
+}
+bool gmuSetOobGpuSet() {
+    gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_REQ);
+    ifpcBarrier(nullptr);
+    bool acked = false;
+    for (unsigned i = 0; i < 100u; ++i) {
+        uint32_t info = 0;
+        if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info) &&
+            (info & SHENG_GMU_OOB_GPU_SET_ACK)) {
+            acked = true;
+            break;
+        }
+        IODelay(100);
     }
-    return 1;
+    gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
+    ifpcBarrier(nullptr);
+    if (!acked) return false;
+    // Wait up to 10 ms after OOB ACK for GMU to open AHB fence and complete GX power-up.
+    for (unsigned i = 0; i < 20u; ++i) {
+        if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) return true;
+    }
+    gmuClearOobGpuSet();
+    return false;
+}
+extern "C" int get_preemption_level(void);
+bool ifpcCanSleep() {
+    return ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0;
+}
+uint32_t ifpcIrqDisable(void *) { return ml_set_interrupts_enabled(FALSE) ? 1u : 0u; }
+void ifpcIrqRestore(void *, uint32_t state) { (void)ml_set_interrupts_enabled(state != 0u ? TRUE : FALSE); }
+int ifpcOobAcquire(void *, int *didSetOob) {
+    if (didSetOob) *didSetOob = 0;
+    if (!ifpcCanSleep() || !gIfpc.lock) return -1;
+    IOLockLock(gIfpc.lock);
+    if (!ifpcFlag(kIfpcFlagEnabled) ||
+        __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u) {
+        return 0;
+    }
+    if (!gmuSetOobGpuSet()) {
+        IOLockUnlock(gIfpc.lock);
+        return -2;
+    }
+    if (didSetOob) *didSetOob = 1;
+    return 0;
+}
+void ifpcOobRelease(void *, int didSetOob) {
+    if (didSetOob) gmuClearOobGpuSet();
+    if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+}
+__attribute__((noinline)) int ifpcKeepaliveAcquire() {
+    const sheng_gpu_ifpc_guard_ops ops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore, nullptr, nullptr};
+    return sheng_gpu_ifpc_keepalive_acquire(&ops, nullptr, &gIfpc.ka);
+}
+__attribute__((noinline)) int ifpcKeepaliveRelease() {
+    const sheng_gpu_ifpc_guard_ops ops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore, nullptr, nullptr};
+    return sheng_gpu_ifpc_keepalive_release(&ops, nullptr, &gIfpc.ka);
+}
+__attribute__((noinline)) void ifpcKeepaliveClearIfIdle() {
+    const sheng_gpu_ifpc_guard_ops ops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore, nullptr, nullptr};
+    (void)sheng_gpu_ifpc_keepalive_clear_if_idle(&ops, nullptr, &gIfpc.ka);
+}
+__attribute__((noinline)) void logIfpcMmioFail(bool isWrite, uint32_t reg, int rc) {
+    native_gpu_ifpc[7] = native_gpu_ifpc[7] + 1u;
+    if (!ifpcCanSleep()) return;
+    uint8_t cur = __atomic_load_n(&gIfpc.fail_logs, __ATOMIC_RELAXED);
+    if (cur < 8u && __atomic_compare_exchange_n(&gIfpc.fail_logs, &cur, uint8_t(cur + 1u), false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        uint32_t gx = 0xdeadbeefu, ahb = 0xdeadbeefu, fc = 0xdeadbeefu;
+        (void)gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gx);
+        (void)gmuRdAt(nullptr, SHENG_GMU_REG_AHB_FENCE_STATUS, &ahb);
+        (void)gmuRdAt(nullptr, SHENG_GMU_REG_AO_AHB_FENCE_CTRL, &fc);
+        IOLog("[adreno ifpc] fail-closed %c reg=0x%x rc=%d gx=%x ahb=%x fc=%x\n",
+              isWrite ? 'W' : 'R', reg, rc, gx, ahb, fc);
+    }
+}
+void ifpcPauseForLoad() {
+    if (!gIfpc.lock) return;
+    IOLockLock(gIfpc.lock);
+    if (ifpcFlag(kIfpcFlagEnabled) && !ifpcFlag(kIfpcFlagPaused) && !ifpcFlag(kIfpcFlagRecovering)) {
+        // Keep gIfpc.active == 1 permanently while IFPC is armed and suppress inter-frame
+        // GX collapse solely via refcounted GMU KEEPALIVE (0x1f8c3) so concurrent readers
+        // never race an OOB_GPU_SET drop or raw GX MMIO access.
+        if (ifpcKeepaliveAcquire() == 0) {
+            ifpcSetFlag(kIfpcFlagPaused, true);
+            native_gpu_ifpc[1] = 2u;
+            native_gpu_ifpc[10] = native_gpu_ifpc[10] + 1u;
+        }
+    }
+    IOLockUnlock(gIfpc.lock);
+}
+void ifpcResumeFromLoad() {
+    if (!gIfpc.lock) return;
+    IOLockLock(gIfpc.lock);
+    if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagPaused) && !ifpcFlag(kIfpcFlagRecovering)) {
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        native_gpu_ifpc[1] = 1u;
+        native_gpu_ifpc[11] = native_gpu_ifpc[11] + 1u;
+        (void)ifpcKeepaliveRelease();
+    }
+    IOLockUnlock(gIfpc.lock);
+}
+__attribute__((noinline)) int ringMmioIfpc(bool isWrite, uint32_t reg, uint32_t writeVal, uint32_t *readOut) {
+    if (isWrite && reg == A740_CP_RB_WPTR) {
+        const sheng_gpu_ifpc_guard_ops wops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore,
+                                            ifpcOobAcquire, ifpcOobRelease};
+        uint32_t retries = 0;
+        const int rc = sheng_gpu_ifpc_fenced_write_safe(&wops, nullptr, reg, writeVal, 1u, &retries);
+        native_gpu_ifpc[5] = native_gpu_ifpc[5] + 1u;
+        if (retries) native_gpu_ifpc[6] = native_gpu_ifpc[6] + retries;
+        if (rc != 0) {
+            logIfpcMmioFail(true, reg, rc);
+            // Match NativeAdrenoRing::writeWptr() timeout semantics: do not poison gRing on
+            // transient AHB fence drop timeout (-3); the stall/hang handler retries WPTR.
+            return (rc == -3) ? 0 : 1;
+        }
+        return 0;
+    }
+    // Keepalive-only on reads (never toggle OOB_GPU_SET from ringRead()/preemptRead() paths);
+    // non-WPTR writes may still wake GX via OOB_GPU_SET if needed.
+    const sheng_gpu_ifpc_guard_ops ops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore,
+                                       isWrite ? ifpcOobAcquire : nullptr,
+                                       isWrite ? ifpcOobRelease : nullptr};
+    const int rc = sheng_gpu_ifpc_fenced_mmio(&ops, nullptr, &gIfpc.ka, isWrite ? 1 : 0, reg, writeVal, readOut);
+    if (rc != 0) {
+        logIfpcMmioFail(isWrite, reg, rc);
+        return 1;
+    }
+    return 0;
+}
+extern "C" void native_gpu_ao_diag(uint32_t out[3]) {
+    if (!out) return;
+    out[0] = out[1] = out[2] = 0u;
+    if (!gColdDevice.io.read32 || !gColdDevice.io.cookie) return;
+    (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kAoIrqStatus, &out[0]);
+    (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(SHENG_GMU_REG_AHB_FENCE_STATUS), &out[1]);
+    (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(SHENG_GMU_REG_AO_AHB_FENCE_CTRL), &out[2]);
+}
+__attribute__((noinline)) int ringMmioGuarded(bool isWrite, uint32_t reg, uint32_t writeVal, uint32_t *readOut) {
+    const int rc = sheng_gpu_ifpc_guarded_mmio(&kIfpcOps, nullptr, isWrite ? 1 : 0, reg, writeVal, readOut);
+    if (rc != 0) {
+        logIfpcMmioFail(isWrite, reg, rc);
+        return 1;
+    }
+    return 0;
+}
+extern "C" void boot_log_flush_now(void) __attribute__((weak));
+extern "C" { volatile uint32_t native_gpu_irq_masked; }
+#define gGpuIrqMasked native_gpu_irq_masked
+static volatile uint32_t gGpuIrqMaskLock;
+static inline boolean_t gpuIrqMaskLockAcquire() {
+    const boolean_t prev = ml_set_interrupts_enabled(FALSE);
+    while (__atomic_exchange_n(&gGpuIrqMaskLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield");
+    }
+    return prev;
+}
+static inline void gpuIrqMaskLockRelease(boolean_t prev) {
+    __atomic_store_n(&gGpuIrqMaskLock, 0u, __ATOMIC_RELEASE);
+    (void)ml_set_interrupts_enabled(prev);
+}
+static volatile uint32_t gGpuUserPublished;
+static inline void flushBootLogNow() {
+    if (&boot_log_flush_now) boot_log_flush_now();
+}
+static inline void unmaskGpuIrqPaired();
+static inline const volatile uint32_t *gpuFenceShadowPage();
+int ringWrite(void *, uint32_t reg, uint32_t value) {
+    const int rc = (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u)
+        ? ringMmioIfpc(true, reg, value, nullptr)
+        : ringMmioGuarded(true, reg, value, nullptr);
+    if (rc == 0 && reg == A740_CP_RB_WPTR) {
+        if (__builtin_expect(__atomic_load_n(&gGpuIrqMasked, __ATOMIC_RELAXED) != 0u, 0)) unmaskGpuIrqPaired();
+    }
+    return rc;
+}
+int ringRead(void *, uint32_t reg, uint32_t *value) {
+    if (!value) return 1;
+    if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) {
+        // Under IFPC, serve CP_RB_RPTR from CP's DDR shadow (fence page word 0) and
+        // RBBM_STATUS from CX-domain GMU_AO_GPU_CX_BUSY_STATUS (0x23b0c) so polling
+        // never wakes GX or touches a fenced GX register.
+        if (reg == A740_CP_RB_RPTR) {
+            if (const volatile uint32_t *shadow = gpuFenceShadowPage()) {
+                __asm__ volatile("dmb oshld" ::: "memory");
+                *value = shadow[0];
+                return 0;
+            }
+        }
+        if (reg == A740_RBBM_STATUS) {
+            return gmuRdAt(nullptr, SHENG_GMU_REG_CX_BUSY_STATUS, value);
+        }
+        return ringMmioIfpc(false, reg, 0u, value);
+    }
+    return ringMmioGuarded(false, reg, 0u, value);
+}
+int ringBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
+// Preemption registers 0x8a0..0x8d2 sit inside GMU_AHB_FENCE_RANGE_0 (WRITEDROPPED1 = bit 1).
+// Poll GMU_AO_AHB_FENCE_CTRL == 0 before clearing bit 1 in 0x23b14 and retrying.
+int preemptWrite(void *, uint32_t reg, uint32_t value) {
+    if (reg >= 0x8a0u && reg <= 0x8d2u) {
+        const sheng_gpu_ifpc_guard_ops ops{&kIfpcOps, gmuWrAt, ifpcIrqDisable, ifpcIrqRestore,
+                                           ifpcOobAcquire, ifpcOobRelease};
+        uint32_t retries = 0;
+        const int rc = sheng_gpu_ifpc_fenced_write_safe(&ops, nullptr, reg, value, 0x2u, &retries);
+        if (retries) native_gpu_ifpc[6] = native_gpu_ifpc[6] + retries;
+        if (rc != 0) native_gpu_ifpc[7] = native_gpu_ifpc[7] + 1u;
+        return rc != 0 ? 1 : 0;
+    }
+    return ringWrite(nullptr, reg, value);
+}
+// Preemption reads MUST hit real GX MMIO (never Ring 0 DDR shadow or CX busy alias,
+// and fail closed with non-zero rc on collapsed GX so complete() never spoofs STOP==0).
+int preemptRead(void *, uint32_t reg, uint32_t *value) {
+    if (!value) return 1;
+    if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) {
+        return ringMmioIfpc(false, reg, 0u, value);
+    }
+    return ringMmioGuarded(false, reg, 0u, value);
 }
 // The CP's preemption, as the board sees it: [0] set up (0 yes), [1] CP_SW interrupts seen, [2] the last such RBBM_INT_0_STATUS word.
 extern "C" {volatile uint32_t native_gpu_preempt[8];}
+// Fatal/error RBBM_INT_0_STATUS interrupts captured immediately in gpuIrq (before GX AHB can lock up):
+// [0] count, [1] last status, [2] OR of all seen fault statuses, [3] GMU kGxStatus, [4] GMU AO_IRQ_STATUS,
+// [5] GMU AHB_FENCE_STATUS, [6] Ring0 DRAM shadow rptr, [7] Ring0 DRAM completed fence.
+extern "C" {volatile uint32_t native_gpu_fault_irq[8];}
+extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) __attribute__((weak));
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));   // NativeAdrenoPublish.cpp: asks for the completion pass
 // The ring, memptrs and lists are Normal non-cacheable on both sides (GPU PTE MAIR 0, CPU write-combine): no cache
@@ -406,9 +676,8 @@ volatile bool gIrqAttached;
 volatile uint32_t gIrqCount;
 unsigned gPauseUs = 1000;
 extern "C" {volatile uint64_t native_gpu_idle_sleeps, native_gpu_idle_spins, native_gpu_idle_timeouts;}
-extern "C" int get_preemption_level(void);
 int ringIdle(void *) {
-    if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+    if (gIrqAttached && ifpcCanSleep()) {
         assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, gPauseUs, NSEC_PER_USEC);
         if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) native_gpu_idle_timeouts = native_gpu_idle_timeouts + 1;
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
@@ -420,6 +689,9 @@ int ringIdle(void *) {
 }
 OSSharedPtr<IOMemoryMap> gGpuMaps[GpuBufferCount];
 volatile uint8_t *gGpuCpu[GpuBufferCount];
+static inline const volatile uint32_t *gpuFenceShadowPage() {
+    return reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+}
 NativeAdrenoGpuBuffer gGpuBuffers[GpuBufferCount];
 NativeAdrenoRing gRing;
 NativeAdrenoRing gRing1;   // the second ring of the CP's preemption (gpu-preempt=1)
@@ -465,10 +737,11 @@ void gpuSetActlr() {
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 bool physRead64(uint64_t pa, uint64_t *out) {
-    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!va) return false;
-    *out = *reinterpret_cast<volatile uint64_t *>(va + (pa & 0xff8));
-    ml_io_unmap(va, 0x1000);
+    *out = *reinterpret_cast<volatile uint64_t *>(va + ((pa & pageMask) & ~uint64_t(7)));
+    ml_io_unmap(va, PAGE_SIZE);
     return true;
 }
 // NativeAdrenoVm::sampleWord's cached reader: one aligned word through the kernel's cacheable physical aperture, so a line a client's
@@ -492,12 +765,13 @@ int cachedRead32(uint64_t pa, uint32_t *value) {
 extern "C" unsigned int pmap_cache_attributes(unsigned int pn);
 extern "C" {volatile uint64_t native_adreno_audit_ticks; volatile uint32_t native_adreno_audit_attr;}
 int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
-    if (!bytes || ((pa | bytes) & 63) || (pa & 0xfff) + bytes > 0x1000 || !pmap_valid_address(pa)) return 1;
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    if (!bytes || ((pa | bytes) & 63) || (pa & pageMask) + bytes > PAGE_SIZE || !pmap_valid_address(pa)) return 1;
     const uint64_t began = mach_absolute_time();
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     const vm_offset_t cached = phystokv(pa);
-    if (!page || !cached) {if (page) ml_io_unmap(page, 0x1000); return 1;}
-    const vm_offset_t dram = page + vm_offset_t(pa & 0xfff);
+    if (!page || !cached) {if (page) ml_io_unmap(page, PAGE_SIZE); return 1;}
+    const vm_offset_t dram = page + vm_offset_t(pa & pageMask);
     for (size_t at = 0; at < bytes; at += 64) {
         const volatile uint64_t *c = reinterpret_cast<const volatile uint64_t *>(cached + at);
         const volatile uint64_t *d = reinterpret_cast<const volatile uint64_t *>(dram + at);
@@ -509,13 +783,13 @@ int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
         bool written = true;
         for (unsigned i = 0; i < 8; ++i) if (d[i] != copy[i]) written = false;
         if (written) {
-            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> 12)) & 0xff);
+            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) & 0xff);
             ++*dirty;
         } else {
             ++*stale;
         }
     }
-    ml_io_unmap(page, 0x1000);
+    ml_io_unmap(page, PAGE_SIZE);
     native_adreno_audit_ticks += mach_absolute_time() - began;
     return 0;
 }
@@ -556,32 +830,60 @@ uint32_t gpuFsr() {
     if (bank0 + 0x60 > kSmmuWindow) return 0xdead;
     return *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + bank0 + 0x58);
 }
+void gpuSmmuFault(uint32_t *fsr, uint64_t *far, uint32_t *fsynr) {
+    if (fsr) *fsr = 0xdeadu;
+    if (far) *far = 0ull;
+    if (fsynr) *fsynr = 0u;
+    const uint32_t id1 = native_gpu_context.id1;
+    if (!gSmmuMap || !id1) return;
+    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000, bank0 = page << (((id1 >> 28) & 7) + 1);
+    if (bank0 + 0x6c > kSmmuWindow) return;
+    const uintptr_t cb = gSmmuMap->getVirtualAddress() + bank0;
+    const uint32_t rFsr = *reinterpret_cast<volatile uint32_t *>(cb + 0x58);
+    const uint32_t rFarLo = *reinterpret_cast<volatile uint32_t *>(cb + 0x60);
+    const uint32_t rFarHi = *reinterpret_cast<volatile uint32_t *>(cb + 0x64);
+    const uint32_t rFsynr = *reinterpret_cast<volatile uint32_t *>(cb + 0x68);
+    if (fsr) *fsr = rFsr;
+    if (far) *far = (uint64_t(rFarHi) << 32) | rFarLo;
+    if (fsynr) *fsynr = rFsynr;
+}
 void cpRow(const char *what) {
     // C<stage><what> R<RBBM_STATUS> I<INT_0_STATUS> F<CP_HW_FAULT> r<RPTR>/<WPTR> m<shadow rptr>/<fence> s<CB0 FSR>
+    static const char kFmtCp[] GP_RO_CONST = "C%u%s R%x I%x F%x r%x/%x m%x/%x s%x";
     char row[64];
     const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
-    snprintf(row, sizeof row, "C%u%s R%x I%x F%x r%x/%x m%x/%x s%x", native_gpu_cp[0], what, gpuRd(A740_RBBM_STATUS),
+    snprintf(row, sizeof row, kFmtCp, native_gpu_cp[0], what, gpuRd(A740_RBBM_STATUS),
              gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
              mem ? mem[0] : 0, mem ? mem[1] : 0, gpuFsr());
     setRow(7, row);
 }
 // SIP SMC (qcom_scm-smc.c): x0 function, x1 arginfo, x2.. arguments. QCOM_SCM_INTERRUPTED (1) resumes with x0 = 1 and
 // the returned x6 (ARM_SMCCC_QUIRK_QCOM_A6); QCOM_SCM_V2_EBUSY (-12) retries after 30 ms, at most 20 times. WAITQ_SLEEP
-// (2) needs the SCM wait-queue interrupt, which is not wired here, so it is returned to the caller as is.
+// (2) needs the SCM wait-queue interrupt, which is not wired here, so it is returned to the caller as is. A yielding call holds
+// the board's SCM lock (ShengScm.h) from its first SMC through its resumes, dropped for the busy pause.
 struct ScmRes {int64_t a0; uint64_t a1; uint32_t ms, resumes;};
 ScmRes scmCall(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3 = 0) {
     uint64_t first = fn, a6 = 0;
     const uint64_t start = ringNow(nullptr);
+    const bool yielding = sheng_scm_yielding(fn);
     auto done = [&](int64_t a0, uint64_t a1, unsigned resumes) {
+        if (yielding) sheng_scm_unlock();
         return ScmRes{a0, a1, uint32_t((ringNow(nullptr) - start) / 1000), resumes};
     };
+    if (yielding) sheng_scm_lock();
     for (unsigned resume = 0, busy = 0; resume < 10000;) {
         register uint64_t x0 asm("x0") = first, x1 asm("x1") = arginfo, x2 asm("x2") = p0, x3 asm("x3") = p1;
         register uint64_t x4 asm("x4") = p2, x5 asm("x5") = p3, x6 asm("x6") = a6, x7 asm("x7") = 0;
         asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                      :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
         if (x0 == 1) {first = 1; a6 = x6; ++resume; continue;}
-        if (int64_t(x0) == -12 && busy++ < 20) {first = fn; a6 = 0; IOSleep(30); continue;}
+        if (int64_t(x0) == -12 && busy++ < 20) {
+            first = fn; a6 = 0;
+            if (yielding) sheng_scm_unlock();
+            IOSleep(30);
+            if (yielding) sheng_scm_lock();
+            continue;
+        }
         return done(int64_t(x0), x1, resume);
     }
     return done(-1000, 0, 10000);
@@ -609,16 +911,17 @@ unsigned zapLimit() {
 }
 void zapRow() {
     // Z<stage>/<limit> i<init a0>.<ms>.<resumes> m<mem_setup ...> a<auth ...> s<secure fence> f<free pages delta>
+    static const char kFmtZap[] GP_RO_CONST = "Z%d/%u i%d.%u.%u m%d.%u.%u a%d.%u.%u s%d f%d";
     char row[64];
     const int32_t *z = native_gpu_zap;
     const uint32_t *c = native_gpu_zap_cost;
-    snprintf(row, sizeof row, "Z%d/%u i%d.%u.%u m%d.%u.%u a%d.%u.%u s%d f%d", z[0], zapLimit(), z[1], c[0] & 0xffff,
+    snprintf(row, sizeof row, kFmtZap, z[0], zapLimit(), z[1], c[0] & 0xffff,
              c[0] >> 16, z[3], c[1] & 0xffff, c[1] >> 16, z[5], c[2] & 0xffff, c[2] >> 16, z[7],
              int32_t(native_gpu_zap_free[1] - native_gpu_zap_free[0]));
     setRow(2, row);
 }
 void zapEnd() {
-    IOSleep(2000);
+    /* Do not stall GPU/Display publication for 2 s after CP_SET_SECURE_MODE 0. */
     native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     zapRow();
 }
@@ -651,9 +954,9 @@ void zapAndSecure() {
     if (lo >= hi || hi - lo > kZapBytes) {z[0] = -5; zapRow(); return;}
     const uint64_t ehdr = ph(0, 4), hashBytes = ph(hash, 4), hashOff = ph(hash, 1);
     if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {z[0] = -6; zapRow(); return;}
-    // Metadata: physically contiguous, 4K aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
+    // Metadata: physically contiguous, PAGE_SIZE aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
     z[0] = 2; zapRow();
-    const size_t metaBytes = size_t((ehdr + hashBytes + 0xfff) & ~0xfffull);
+    const size_t metaBytes = size_t((ehdr + hashBytes + uint64_t(PAGE_SIZE) - 1u) & ~(uint64_t(PAGE_SIZE) - 1u));
     if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return;}
     uint8_t *meta = static_cast<uint8_t *>(gZapMetadata.mapping());
     for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
@@ -675,11 +978,13 @@ void zapAndSecure() {
     // qcom_mdt_load_no_init into the reserved region (relocatable: offsets from the lowest segment address).
     z[0] = 5; zapRow();
     {
-        IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys, kZapBytes);
+        const uint64_t zapPageOff = kZapPhys & (uint64_t(PAGE_SIZE) - 1u);
+        const uint64_t zapMapSize = (kZapBytes + zapPageOff + uint64_t(PAGE_SIZE) - 1u) & ~(uint64_t(PAGE_SIZE) - 1u);
+        IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys - zapPageOff, zapMapSize);
         OSSharedPtr<IOMemoryMap> map;
         if (m) {map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain); m->release();}
         if (!map) {z[0] = -9; zapRow(); return;}
-        volatile uint8_t *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+        volatile uint8_t *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + zapPageOff);
         const uint64_t base = relocate ? lo : kZapPhys;
         for (unsigned i = 0; i < phnum; ++i) {
             if (ph(i, 0) != 1 || ((ph(i, 6) >> 24) & 7) == 2 || !ph(i, 5)) continue;
@@ -711,24 +1016,180 @@ extern "C" {
 uint32_t native_gpu_irq[6];
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                            uint64_t *router) __attribute__((weak));
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak));
 extern volatile uint64_t armcpu_spi_unhandled __attribute__((weak));
 }
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
 static thread_call_t gPreemptCall;
+static thread_call_t gFaultLogCall;
+bool gFaultIrqEnabled = true;
+// Fault/error bits in A7XX_INT_MASK (0x33d283c2): AHB(1), ATB_ASYNC(6), GPC(7), CP_HW(9),
+// ATB_BUS(22), HANG(23), UCHE_OOB(24), UCHE_TRAP(25), TSB_WRITE(28), FUSE(29).
+constexpr uint32_t kGpuFaultIrqMask =
+    (1u << 1) | (1u << 6) | (1u << 7) | (1u << 9) |
+    (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
 static void finishPreemption(thread_call_param_t, thread_call_param_t) {
     (void)native_adreno_preempt_irq();
 }
+static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
+    const uint32_t cnt = native_gpu_fault_irq[0];
+    const uint32_t st = native_gpu_fault_irq[1];
+    const uint32_t gx = native_gpu_fault_irq[3];
+    const uint32_t ao = native_gpu_fault_irq[4];
+    const uint32_t ahb = native_gpu_fault_irq[5];
+    const uint32_t rp = native_gpu_fault_irq[6];
+    const uint32_t fn = native_gpu_fault_irq[7];
+    uint32_t rbbm = 0xdeadbeefu, cpInt = 0xdeadbeefu, cpFault = 0xdeadbeefu, cpProt = 0xdeadbeefu;
+    const bool ifpc = __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u;
+    const bool kaHeld = ifpc && (ifpcKeepaliveAcquire() == 0);
+    if ((!ifpc || kaHeld) && sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) {
+        rbbm = gpuRd(A740_RBBM_STATUS);
+        cpInt = gpuRd(0x0823);
+        cpFault = gpuRd(A740_CP_HW_FAULT);
+        cpProt = gpuRd(0x0824);
+    }
+    if (kaHeld) (void)ifpcKeepaliveRelease();
+    uint32_t fsr = 0xdeadu, fsynr = 0u;
+    uint64_t far = 0ull;
+    gpuSmmuFault(&fsr, &far, &fsynr);
+    static const char kFmtFault[] GP_RO_CONST =
+        "fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x";
+    char text[160];
+    snprintf(text, sizeof text, kFmtFault, cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn,
+             rbbm, cpInt, cpFault, cpProt);
+    IOLog("[adreno fault-irq] %s\n", text);
+    if (&native_gpu_trace_record) {
+        uint64_t values[12] = {};
+        strlcpy(reinterpret_cast<char *>(&values[1]), text, sizeof(values) - sizeof(values[0]));
+        native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
+    }
+    static const char kFmtFaultSmmu[] GP_RO_CONST =
+        "fault-irq #%u smmu fsr=%x far=%llx fsynr=%x";
+    char smmuText[88];
+    snprintf(smmuText, sizeof smmuText, kFmtFaultSmmu, cnt, fsr, (unsigned long long)far, fsynr);
+    IOLog("[adreno fault-irq] %s\n", smmuText);
+    if (&native_gpu_trace_record) {
+        uint64_t values[12] = {};
+        strlcpy(reinterpret_cast<char *>(&values[1]), smmuText, sizeof(values) - sizeof(values[0]));
+        native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
+    }
+    flushBootLogNow();
+}
+static uint32_t gBlockedIrqStreak;
+static inline void unmaskGpuIrqPaired() {
+    if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_ACQUIRE) == 0u) return;
+    if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) return;
+    const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+    gBlockedIrqStreak = 0u;
+    if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_RELAXED) != 0u) {
+        __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
+        if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
+    }
+    gpuIrqMaskLockRelease(irqPrev);
+}
+static void recordFaultIrqBlocked(uint32_t sentinel) {
+    const uint32_t drops = native_gpu_ifpc[8] + 1u;
+    native_gpu_ifpc[8] = drops;
+    const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+    const uint32_t streak = gBlockedIrqStreak + 1u;
+    gBlockedIrqStreak = streak;
+    if (streak >= 16u && armcpu_spi_mask) {
+        // SPI 332 is level-triggered; once GX/AHB stays fenced/collapsed or returns invalid status
+        // across 16 consecutive deliveries, mask it in GICD so EL1 cannot livelock re-entering gpuIrq().
+        __atomic_store_n(&gGpuIrqMasked, 1u, __ATOMIC_RELEASE);
+        (void)armcpu_spi_mask(332u, true);
+    }
+    gpuIrqMaskLockRelease(irqPrev);
+    if (!gFaultIrqEnabled || drops > 4u) return;
+    uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
+    gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
+    gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kAoIrqStatus, &ao);
+    gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &ahb);
+    native_gpu_fault_irq[0] = native_gpu_fault_irq[0] + 1u;
+    native_gpu_fault_irq[1] = sentinel;
+    native_gpu_fault_irq[3] = gx;
+    native_gpu_fault_irq[4] = ao;
+    native_gpu_fault_irq[5] = ahb;
+    const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+    native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
+    native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (gFaultLogCall) thread_call_enter(gFaultLogCall);
+}
+bool ringPendingNoMmio() {
+    const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+    if (m0 && (m0[0] != gRing.writePointer() || m0[1] != gRing.lastSubmitted())) return true;
+    if (gPreemptWanted) {
+        const volatile uint32_t *m1 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[10]);
+        if (m1 && (m1[0] != gRing1.writePointer() || m1[1] != gRing1.lastSubmitted())) return true;
+    }
+    return false;
+}
 void gpuIrq(void *) {
-    // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
-    // before the EOI. A storm (a line with no source to clear) masks the GPU interrupts instead of hanging the boot CPU; the
-    // fence interrupts of a running desktop are not one (the waiters then fall back to their 100 us timeout).
-    const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
-    if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
+    // a6xx_irq: hold GMU keepalive and poll AHB fence open (up to 500 us) before reading GX MMIO.
+    // SPI 332 is level-triggered; ALWAYS enforce bounded streak masking (recordFaultIrqBlocked)
+    // even under IFPC so a collapsed/wedged GX with an asserted interrupt line can never livelock EL1.
+    const bool ifpc = __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u;
+    if (ifpc) {
+        if (ifpcKeepaliveAcquire() != 0) {
+            recordFaultIrqBlocked(0xdead0001u);
+            if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(1u << 20);
+            thread_wakeup(event_t(&gIrqCount));
+            return;
+        }
+        if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
+            (void)ifpcKeepaliveRelease();
+            recordFaultIrqBlocked(0xdead0002u);
+            if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(1u << 20);
+            thread_wakeup(event_t(&gIrqCount));
+            return;
+        }
+    } else if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
+        recordFaultIrqBlocked(0xdead0003u);
+        return;
+    }
+    const uint32_t rawStatus = gpuRd(A740_RBBM_INT_0_STATUS);
+    if (rawStatus == UINT32_MAX || rawStatus == 0xdeadbeefu) {
+        if (ifpc) (void)ifpcKeepaliveRelease();
+        recordFaultIrqBlocked(0xdead0004u);
+        return;
+    }
+    const uint32_t status = rawStatus & 0x33d283c2u;
+    if (rawStatus) gpuWr(A740_RBBM_INT_CLEAR_CMD, rawStatus);
+    if (status) {
+        gBlockedIrqStreak = 0u;
+        gIrqEmpty = 0u;
+    } else {
+        gIrqEmpty = gIrqEmpty + 1u;
+        if (gIrqEmpty >= 64u) {
+            gpuWr(A740_RBBM_INT_0_MASK, 0u);
+            if (ifpc) (void)ifpcKeepaliveRelease();
+            recordFaultIrqBlocked(0xdead0005u);
+            return;
+        }
+    }
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
     gIrqCount = gIrqCount + 1;
-    gIrqEmpty = status ? 0 : gIrqEmpty + 1;
-    if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
+    if (gFaultIrqEnabled && (status & kGpuFaultIrqMask)) {
+        const uint32_t n = native_gpu_fault_irq[0] + 1u;
+        native_gpu_fault_irq[0] = n;
+        native_gpu_fault_irq[1] = status;
+        native_gpu_fault_irq[2] = native_gpu_fault_irq[2] | status;
+        uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kAoIrqStatus, &ao);
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &ahb);
+        native_gpu_fault_irq[3] = gx;
+        native_gpu_fault_irq[4] = ao;
+        native_gpu_fault_irq[5] = ahb;
+        const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+        native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
+        native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+        if (gFaultLogCall) thread_call_enter(gFaultLogCall);
+    }
     // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW, as a6xx_irq's a6xx_preempt_irq): the driver gives the ring the
     // CP moved to its write pointer. Every other source keeps the fence waiters' own polling.
     if (status & (1u << 8)) {
@@ -738,6 +1199,7 @@ void gpuIrq(void *) {
         // wake a waiter and use the interrupted thread's turnstile state.
         if (gPreemptCall) thread_call_enter(gPreemptCall);
     }
+    if (ifpc) (void)ifpcKeepaliveRelease();
     // The driver's completion pass retires finished jobs and wakes the waiters whose fence the CP wrote (bit 20) or whose ring
     // switch ended (bit 8). The wakeup below serves this file's own waits and the driver's timed pause (gpu-fence-wake=0).
     if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(status);
@@ -779,6 +1241,15 @@ void irqAndTimer() {
     if (&native_adreno_preempt_irq && !gPreemptCall)
         gPreemptCall = thread_call_allocate_with_options(finishPreemption, nullptr,
             THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    if (!gFaultLogCall)
+        gFaultLogCall = thread_call_allocate_with_options(logFaultIrq, nullptr,
+            THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    {
+        unsigned faultIrq = 1;
+        static const char kArgFaultIrq[] GP_RO_CONST = "gpu-fault-irq";
+        PE_parse_boot_argn(kArgFaultIrq, &faultIrq, sizeof faultIrq);
+        gFaultIrqEnabled = (faultIrq != 0);
+    }
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
     gIrqAttached = q[0] == 0;
     q[1] = readback;
@@ -797,8 +1268,23 @@ void irqAndTimer() {
     setRow(3, row);
 }
 
-NativeAdrenoSubmit gSubmit;
-NativeAdrenoUserClient gClient;
+// Heap-allocated rather than file-scope globals so their non-zero default member initializers do not bloat native __DATA.
+NativeAdrenoSubmit *gSubmit = nullptr;
+NativeAdrenoUserClient *gClient = nullptr;
+NativeAdrenoSubmit *ensureSubmit() {
+    if (!gSubmit) gSubmit = new NativeAdrenoSubmit;
+    return gSubmit;
+}
+// NativeAdrenoAbiSubmit is about 3.9 KiB at 160 buffers: as a local it pushed the self-test frames (userClientTest with the
+// inlined ucRound/ucStress, wrapperRound) past 4 KiB and into ___chkstk_darwin. Each use takes a zeroed heap copy (the same
+// value as `NativeAdrenoAbiSubmit submit{}`), freed when it goes out of scope.
+struct AbiSubmitScratch {
+    NativeAdrenoAbiSubmit *p = static_cast<NativeAdrenoAbiSubmit *>(IOMallocZeroData(sizeof(NativeAdrenoAbiSubmit)));
+    AbiSubmitScratch() = default;
+    AbiSubmitScratch(const AbiSubmitScratch &) = delete;
+    AbiSubmitScratch &operator=(const AbiSubmitScratch &) = delete;
+    ~AbiSubmitScratch() {if (p) IOFreeData(p, sizeof(NativeAdrenoAbiSubmit));}
+};
 extern "C" {
 // open, query, then per round: alloc/map status, submit, wait, verified words (of 4), cpu map/unmap, frees, GFSR
 uint32_t native_gpu_uc[16];
@@ -810,9 +1296,10 @@ IOReturn ucCall(uint32_t method, const void *in, void *out) {
     gUcCalls = gUcCalls + 1;
     snprintf(mark, sizeof mark, "U run m%u n%u", method, gUcCalls);
     setRow(6, mark);
+    if (!gClient) return kIOReturnNotOpen;
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     const size_t os = NativeAdrenoUserClient::outputSize(method);
-    return gClient.dispatch(method, in, NativeAdrenoUserClient::inputSize(method), os ? out : nullptr, os, &clock);
+    return gClient->dispatch(method, in, NativeAdrenoUserClient::inputSize(method), os ? out : nullptr, os, &clock);
 }
 // One round through the user-client dispatch only: two buffer objects (an indirect buffer, a target), mapped at fresh GPU
 // addresses, the IB writing three known dwords into the target with CP_MEM_WRITE, submitted, waited on by the CP timestamp
@@ -831,7 +1318,8 @@ int ucRound(unsigned round, uint64_t ibIova, uint64_t tgtIova, uint32_t pattern,
     NativeAdrenoAbiBoMap mapIb{ib.handle, ibIova, 1, 0, 2, 0}, mapTgt{tgt.handle, tgtIova, 3, 0, 2, 0};
     NativeAdrenoAbiBoMapReply r1{}, r2{};
     if (!step(ucCall(NativeAdrenoMethodBoMap, &mapIb, &r1)) || !step(ucCall(NativeAdrenoMethodBoMap, &mapTgt, &r2))) return -1;
-    NativeAdrenoMemory *ibMem = gClient.memoryOf(ib.handle), *tgtMem = gClient.memoryOf(tgt.handle);
+    NativeAdrenoMemory *ibMem = gClient ? gClient->memoryOf(ib.handle) : nullptr;
+    NativeAdrenoMemory *tgtMem = gClient ? gClient->memoryOf(tgt.handle) : nullptr;
     if (!ibMem || !tgtMem) {step(kIOReturnNotFound); return -1;}
     volatile uint32_t *iw = static_cast<volatile uint32_t *>(ibMem->mapping()), *tw = static_cast<volatile uint32_t *>(tgtMem->mapping());
     for (unsigned i = 0; i < 1024; ++i) tw[i] = 0xdeadbeef;
@@ -843,12 +1331,14 @@ int ucRound(unsigned round, uint64_t ibIova, uint64_t tgtIova, uint32_t pattern,
     }
     for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
     if (!step(ibMem->publishForDevice(0, 4096, false)) || !step(tgtMem->publishForDevice(0, 4096, true))) return -1;
-    NativeAdrenoAbiSubmit submit{};
-    submit.buffer_count = 1;
-    submit.buffers[0] = {ib.handle, ibIova, sizeof words};
+    AbiSubmitScratch scratch;
     NativeAdrenoAbiSubmitReply sr{};
     int matched = -1;
-    if (step(ucCall(NativeAdrenoMethodSubmit, &submit, &sr))) {
+    if (scratch.p) {
+        scratch.p->buffer_count = 1;
+        scratch.p->buffers[0] = {ib.handle, ibIova, sizeof words};
+    }
+    if ((scratch.p || step(kIOReturnNoMemory)) && step(ucCall(NativeAdrenoMethodSubmit, scratch.p, &sr))) {
         NativeAdrenoAbiWaitFence wait{sr.fence, 200000000ull};
         if (step(ucCall(NativeAdrenoMethodWaitFence, &wait, nullptr)) && step(tgtMem->acquireDeviceWrites(0, 4096))) {
             matched = (tw[0] == values[0]) + (tw[1] == values[1]) + (tw[2] == values[2]) + (tw[3] == 0xdeadbeef);
@@ -903,7 +1393,8 @@ void ucStress() {
     if (!bigStatus && !ucCall(NativeAdrenoMethodBoAlloc, &small, &ib)) {
         NativeAdrenoAbiBoMap mb{big.handle, kBigIova, 3, 0, 2, 0}, mi{ib.handle, kIbIova, 1, 0, 2, 0};
         NativeAdrenoAbiBoMapReply r{};
-        NativeAdrenoMemory *bm = gClient.memoryOf(big.handle), *im = gClient.memoryOf(ib.handle);
+        NativeAdrenoMemory *bm = gClient ? gClient->memoryOf(big.handle) : nullptr;
+        NativeAdrenoMemory *im = gClient ? gClient->memoryOf(ib.handle) : nullptr;
         if (bm) spans = unsigned(bm->spanCount());
         const uint64_t mapStart = ringNow(nullptr);
         const IOReturn bigMap = bm && im ? ucCall(NativeAdrenoMethodBoMap, &mb, &r) : kIOReturnNotReady;
@@ -923,8 +1414,9 @@ void ucStress() {
                 words[i * 4 + 1] = uint32_t(addrs[i]); words[i * 4 + 2] = uint32_t(addrs[i] >> 32); words[i * 4 + 3] = vals[i];
             }
             for (unsigned i = 0; i < 8; ++i) iw[i] = words[i];
-            if (built && !im->publishForDevice(0, 4096, false) && !bm->publishForDevice(0, 16u << 20, true)) {
-                NativeAdrenoAbiSubmit submit{};
+            AbiSubmitScratch scratch;
+            if (scratch.p && built && !im->publishForDevice(0, 4096, false) && !bm->publishForDevice(0, 16u << 20, true)) {
+                NativeAdrenoAbiSubmit &submit = *scratch.p;
                 submit.buffer_count = 1;
                 submit.buffers[0] = {ib.handle, kIbIova, sizeof words};
                 NativeAdrenoAbiSubmitReply sr{};
@@ -946,7 +1438,8 @@ void ucStress() {
         constexpr uint64_t kTgtIova = 0x10020000ull;
         NativeAdrenoAbiBoMap mt{tgt.handle, kTgtIova, 3, 0, 2, 0};
         NativeAdrenoAbiBoMapReply r{};
-        NativeAdrenoMemory *tm = gClient.memoryOf(tgt.handle), *im = gClient.memoryOf(ib.handle);
+        NativeAdrenoMemory *tm = gClient ? gClient->memoryOf(tgt.handle) : nullptr;
+        NativeAdrenoMemory *im = gClient ? gClient->memoryOf(ib.handle) : nullptr;
         if (tm && im && !ucCall(NativeAdrenoMethodBoMap, &mt, &r)) {
             volatile uint32_t *tw = static_cast<volatile uint32_t *>(tm->mapping());
             volatile uint32_t *iw = static_cast<volatile uint32_t *>(im->mapping());
@@ -956,8 +1449,9 @@ void ucStress() {
             if (AdrenoPM4Type7(0x3d, 3, &words[0]) == AdrenoPM4Success) {
                 words[1] = uint32_t(kTgtIova); words[2] = uint32_t(kTgtIova >> 32); words[3] = 0xb0057000u;
                 for (unsigned i = 0; i < 4; ++i) iw[i] = words[i];
-                if (!im->publishForDevice(0, 4096, false) && !tm->publishForDevice(0, 4096, true)) {
-                    NativeAdrenoAbiSubmit submit{};
+                AbiSubmitScratch scratch;
+                if (scratch.p && !im->publishForDevice(0, 4096, false) && !tm->publishForDevice(0, 4096, true)) {
+                    NativeAdrenoAbiSubmit &submit = *scratch.p;
                     submit.buffer_count = 1;
                     submit.buffers[0] = {ib.handle, kIbIova, sizeof words};
                     uint64_t fences[kJobs] = {};
@@ -989,14 +1483,15 @@ void ucStress() {
     }
     // Drain and free what the stress made (the caller closes the client afterwards).
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
-    gSubmit.waitAll(&clock, 200000);
+    if (gSubmit) gSubmit->waitAll(&clock, 200000);
     const uint64_t leftovers[3] = {big.handle, ib.handle, tgt.handle};
     for (const uint64_t h : leftovers) {
         if (!h) continue;
         NativeAdrenoAbiBoFree f{h};
         ucCall(NativeAdrenoMethodBoFree, &f, nullptr);
     }
-    snprintf(row, sizeof row, "K a%u f%u L%x s%u v%d J%u y%u m%d r%x t%u", mapped, freed, unsigned(bigStatus) & 0xfff, spans,
+    static const char kFmtK[] GP_RO_CONST = "K a%u f%u L%x s%u v%d J%u y%u m%d r%x t%u";
+    snprintf(row, sizeof row, kFmtK, mapped, freed, unsigned(bigStatus) & 0xfff, spans,
              bigWords, submitted, busy, burstMatch, unsigned(retiredWait) & 0xfff, mapMs);
     setRow(7, row);
 }
@@ -1005,14 +1500,24 @@ void userClientTest() {
     char row[64];
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr;
     if (!vm) {setRow(6, "U novm"); return;}
+    NativeAdrenoSubmit *submit = ensureSubmit();
+    if (!submit) {setRow(6, "U nomem"); return;}
+    if (!gClient) gClient = new NativeAdrenoUserClient;
+    if (!gClient) {setRow(6, "U nomem"); return;}
     IOReturn err = 0;
     int errAt = -1, ok = 0, n = 0;
-    const IOReturn attached = gSubmit.attach(vm, &gRing);
+    const IOReturn attached = submit->attach(vm, &gRing);
     // input_bits 32: the 4 GiB TTBR0 aperture; output_bits 40 for the BO allocations
-    const IOReturn opened = attached ? attached : gClient.open(NativeAdrenoAbiVersion, vm, &gSubmit, &gRing, 32, 40);
+    const IOReturn opened = attached ? attached : gClient->open(NativeAdrenoAbiVersion, vm, submit, &gRing, 32, 40);
     u[0] = uint32_t(attached);
     u[1] = uint32_t(opened);
-    if (opened) {snprintf(row, sizeof row, "U open a%x o%x", u[0], u[1]); setRow(6, row); return;}
+    if (opened) {
+        delete gClient;
+        gClient = nullptr;
+        snprintf(row, sizeof row, "U open a%x o%x", u[0], u[1]);
+        setRow(6, row);
+        return;
+    }
     NativeAdrenoAbiParams params{};
     if (!ucCall(NativeAdrenoMethodQuery, nullptr, &params)) ok += params.input_bits == 32 && params.output_bits == 40;
     ++n;
@@ -1029,11 +1534,13 @@ void userClientTest() {
     u[7] = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
     setRow(6, "U ok.. (stress running)");
     ucStress();
-    const IOReturn closed = gClient.close();
+    const IOReturn closed = gClient->close();
+    if (closed == kIOReturnSuccess) {delete gClient; gClient = nullptr;}
     u[8] = uint32_t(closed);
-    u[9] = uint32_t(gSubmit.stats().completed);
+    u[9] = uint32_t(submit->stats().completed);
     // U ok<steps ok>/<steps> e<first error>@<step> v<round1>/<round2 dwords of 4> q<GPU irqs> c<close> s<CB0 FSR> G<GFSR>
-    snprintf(row, sizeof row, "U ok%d/%d e%x@%d v%d/%d q%u c%x s%x G%x", ok, n, unsigned(err), errAt, v1, v2, u[6],
+    static const char kFmtU[] GP_RO_CONST = "U ok%d/%d e%x@%d v%d/%d q%u c%x s%x G%x";
+    snprintf(row, sizeof row, kFmtU, ok, n, unsigned(err), errAt, v1, v2, u[6],
              unsigned(closed), gpuFsr(), u[7]);
     setRow(6, row);
 }
@@ -1047,6 +1554,10 @@ NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43050a01u, 3u << 20, 0x1000000ull, 0x
                                          0, 16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
 int timerRead(void *, uint32_t reg, uint32_t *value) {*value = gpuRd(reg); return 0;}
 const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+int gmuTimerRead(void *, uint32_t byteOffset, uint32_t *value) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, byteOffset, value);
+}
+const NativeAdrenoTimeIo gGmuTimerIo{nullptr, gmuTimerRead};
 IOReturn wcall(IOUserClient *uc, uint32_t method, const void *in, void *out) {
     char mark[64];
     gWCalls = gWCalls + 1;
@@ -1125,11 +1636,14 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
                 }
                 for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
                 __asm__ volatile("dsb sy" ::: "memory");
-                NativeAdrenoAbiSubmit submit{};
-                submit.buffer_count = 1;
-                submit.buffers[0] = {ib.handle, ibIova, sizeof words};
+                AbiSubmitScratch scratch;
+                if (scratch.p) {
+                    scratch.p->buffer_count = 1;
+                    scratch.p->buffers[0] = {ib.handle, ibIova, sizeof words};
+                }
                 NativeAdrenoAbiSubmitReply sr{};
-                if (step(built ? 0 : kIOReturnInternalError) && step(wcall(uc, NativeAdrenoMethodSubmit, &submit, &sr))) {
+                if (step(built ? 0 : kIOReturnInternalError) && (scratch.p || step(kIOReturnNoMemory)) &&
+                    step(wcall(uc, NativeAdrenoMethodSubmit, scratch.p, &sr))) {
                     NativeAdrenoAbiWaitFence wait{sr.fence, 200000000ull};
                     if (step(wcall(uc, NativeAdrenoMethodWaitFence, &wait, nullptr))) {
                         __asm__ volatile("dsb sy" ::: "memory");
@@ -1161,10 +1675,12 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
 extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
 extern "C" {char native_gpu_coherence_row[120]; uint32_t native_gpu_coherence[8];}
 bool dramPage(uint64_t pa, uint32_t *out) {
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!page) return false;
-    for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
-    ml_io_unmap(page, 0x1000);
+    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(page + vm_offset_t(pa & pageMask));
+    for (unsigned i = 0; i < 1024; ++i) out[i] = src[i];
+    ml_io_unmap(page, PAGE_SIZE);
     return true;
 }
 bool gpuCopyPage(uint64_t src, uint64_t dst) {
@@ -1184,7 +1700,8 @@ extern "C" {char native_gpu_walk_row[80];}
 static bool walkProbe(NativeAdrenoVm *vm) {
     constexpr uint64_t kBase = 0x18100000;
     constexpr size_t kBytes = 2 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t kAllocBytes = (kBytes + PAGE_SIZE - 1u) & ~(size_t(PAGE_SIZE) - 1u);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kAllocBytes, PAGE_SIZE));
     if (!buf) {snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W nomem -> off"); return false;}
     volatile uint32_t *A = reinterpret_cast<volatile uint32_t *>(buf), *B = A + 1024;
     for (unsigned i = 0; i < 1024; ++i) {A[i] = 0x66660000u | i; B[i] = 0;}
@@ -1217,14 +1734,16 @@ static bool walkProbe(NativeAdrenoVm *vm) {
         }
         (void)vm->unmap(handle);
     }
-    if (fault[0]) {
+    // Mask ARM SMMUv2 FSR.FORMAT (bit 10 = 0x400) and check only true fault status bits.
+    const uint32_t fsrFault = fault[0] & 0x8000007eu;
+    if (fsrFault) {
         uint32_t far[3] = {};
         if (NativeAdrenoGpuContext *context = NativeAdrenoGpuContextObject()) (void)context->clearFault(fault[0], far);
     }
-    pass = !st && dirtyAt && copied == 1024 && !fault[0];
+    pass = !st && dirtyAt && copied == 1024 && !fsrFault;
     (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    IOFreeAligned(buf, kBytes);
+    IOFreeAligned(buf, kAllocBytes);
     snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W d%u c%u f%x s%x -> %s", dirtyAt, copied, fault[0], uint32_t(st),
              pass ? "on" : "off");
     return pass;
@@ -1239,7 +1758,8 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     }
     constexpr uint64_t kIova = 0x18000000;
     constexpr size_t kBytes = 4 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t kAllocBytes = (kBytes + PAGE_SIZE - 1u) & ~(size_t(PAGE_SIZE) - 1u);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kAllocBytes, PAGE_SIZE));
     NativeAdrenoMemory mem;
     uint64_t handle = 0;
     IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;
@@ -1293,15 +1813,18 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     // Whatever the result, no line of these pages stays in a CPU cache (a stale clean copy would outlive the free).
     if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    if (buf) IOFreeAligned(buf, kBytes);
+    if (buf) IOFreeAligned(buf, kAllocBytes);
     k[7] = pass;
     native_adreno_io_coherent = pass ? 1 : 0;
     // The walk proof needs the data path proved (it reads the copy through it); gpu-walk=0 keeps every table page cleaned.
     unsigned walk = 1;
     PE_parse_boot_argn("gpu-walk", &walk, sizeof walk);
     native_adreno_walk_coherent[0] = pass && walk && walkProbe(vm) ? 1 : 0;
-    snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s", k[1], gCoherenceAttempts,
+    static const char kFmtH[] GP_RO_CONST = "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s";
+    snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, kFmtH, k[1], gCoherenceAttempts,
              k[2], k[3], k[4], k[5], k[6], k[0], pass ? "on" : "off");
+    printf("[fuxi-gpu] %s | %s | owned_coh=%u\n",
+           native_gpu_coherence_row, native_gpu_walk_row, native_adreno_owned_coherent);
 }
 // qcom_scm_set_gpu_smmu_aperture(0): the secure world opens the CP's aperture to the GPU's context bank 0, so CP_SMMU_TABLE_UPDATE in
 // the ring can switch the bank's page table (per-process GPU address spaces, NativeAdrenoSubmit table mode 2). Asked first whether the
@@ -1319,34 +1842,38 @@ void openCpAperture() {
 void publishAndWrapperTest(bool rounds) {
     char row[64];
     if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {setRow(5, "P nolink"); return;}
+    NativeAdrenoSubmit *submit = ensureSubmit();
+    if (!submit) {setRow(5, "P nomem"); return;}
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr;
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     // userClientTest attaches the submit object; with the self-tests skipped it still has to be attached before a client opens.
-    if (vm) gSubmit.attach(vm, &gRing);
+    if (vm) submit->attach(vm, &gRing);
     // The CP's switch between the two rings, when the board asked for it: the trigger registers through the GPU's window and the GMU's
     // keepalive vote, each ring's record and SMMU info page (their GPU addresses and CPU mappings), and the clock the switches are
     // timed with.
     if (vm && gPreemptWanted) {
         NativeAdrenoSubmit::PreemptSetup setup{};
-        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt};
+        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, preemptRead, ringBarrier, nullptr, gmuWrAt};
         setup.pages.record[0] = gGpuBuffers[5].iova; setup.pages.record[1] = gGpuBuffers[6].iova;
         setup.pages.smmu_info[0] = gGpuBuffers[7].iova; setup.pages.smmu_info[1] = gGpuBuffers[8].iova;
         setup.pages.record_cpu[0] = const_cast<uint8_t *>(gGpuCpu[5]); setup.pages.record_cpu[1] = const_cast<uint8_t *>(gGpuCpu[6]);
         setup.pages.smmu_cpu[0] = const_cast<uint8_t *>(gGpuCpu[7]); setup.pages.smmu_cpu[1] = const_cast<uint8_t *>(gGpuCpu[8]);
         setup.now = ringNow; setup.clock = nullptr; setup.mode = gPreemptMode;
-        const IOReturn on = gSubmit.setPreemption(&gRing, &gRing1, setup, true);
+        const IOReturn on = submit->setPreemption(&gRing, &gRing1, setup, true);
         native_gpu_preempt[0] = uint32_t(on);
     }
     native_adreno_dram_read32 = dramRead32;
     native_adreno_cached_read32 = cachedRead32;
     native_adreno_line_audit = lineAudit;
     coherenceProbe(vm);
-    const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+    const IOReturn timer = ifpcFlag(kIfpcFlagWanted)
+        ? gTimer.attach(&gGmuTimerIo, NativeAdrenoTimeGmu)
+        : gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
     {unsigned wc = 1; PE_parse_boot_argn("gpu-wc", &wc, sizeof wc); native_adreno_wc_enabled = wc ? 1 : 0;}
     openCpAperture();
     const unsigned ias = NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0;
     gDeviceInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
-    const IOReturn published = native_adreno_publish(vm, &gSubmit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
+    const IOReturn published = native_adreno_publish(vm, submit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
     IOService *svc = published ? nullptr : native_adreno_published_service();
     int ok = 0, n = 0, errAt = -1, v1 = -1, v2 = -1;
     IOReturn err = 0;
@@ -1358,9 +1885,11 @@ void publishAndWrapperTest(bool rounds) {
     uint32_t closed = 0;
     const uint32_t opened = native_adreno_publish_stats(&closed);
     // P s<publish IOReturn> w<steps ok>/<steps> e<first error>@<step> v<r1>/<r2 dwords of 4> m<clientMemoryForType> o<opened>/<closed>
-    snprintf(row, sizeof row, "P s%x w%d/%d e%x@%d v%d/%d m%x o%u/%u s%x", unsigned(published), ok, n, unsigned(err), errAt, v1, v2,
+    static const char kFmtP[] GP_RO_CONST = "P s%x w%d/%d e%x@%d v%d/%d m%x o%u/%u s%x";
+    static const char kPubSkip[] GP_RO_CONST = "P published (rounds skipped)";
+    snprintf(row, sizeof row, kFmtP, unsigned(published), ok, n, unsigned(err), errAt, v1, v2,
              memStatus, opened, closed, gpuFsr());
-    setRow(5, rounds ? row : "P published (rounds skipped)");
+    setRow(5, rounds ? row : kPubSkip);
 }
 // gpu-metal=1 publishes the Adreno accelerator for the original Metal discovery (the plugin bundle itself arrives through the
 // boot-time addon mount, gpu-addon=1, and the trust cache). gpu-selftest=1 runs the kernel-driven user-client tests that
@@ -1374,14 +1903,15 @@ volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
 void publishMetal() {
-    gMetalStage = 1; native_gpu_metal_stage = 1;
+    gMetalStage = 1;
+    native_gpu_metal_stage = 1;
     if (!native_adreno_accelerator_static_init || !native_adreno_accelerator_allocate || !native_adreno_accelerator_instance_size) {
         gMetalStatus = kIOReturnUnsupported;
         return;
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS: Metal finds accelerators by IOServiceMatching("IOAccelerator"); the base class is IOGraphicsFamily's IOAccelerator
-    // (drivers/AdrenoMetal/OriginalAcceleratorABI.h, the same 136 bytes without operational overrides).
+    // (IOAcceleratorES ABI, the same 136 bytes without operational overrides).
     gMetalKext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
     if (gMetalKext) {gMetalStatus = gMetalKext; return;}
     const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
@@ -1393,41 +1923,36 @@ void publishMetal() {
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
     OSSafeReleaseNULL(name);
     if (!parent || parent->getClassSize() != 136) {gMetalStatus = kIOReturnNotFound; return;}
-    gMetalStage = 2; native_gpu_metal_stage = 2;
+    gMetalStage = 2;
+    native_gpu_metal_stage = 2;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {gMetalStatus = kIOReturnNoResources; return;}
     native_adreno_accelerator_static_init();
     gMetalStatus = OSMetaClass::postModLoad(handle);
     if (gMetalStatus) return;
     if (native_adreno_accelerator_instance_size() != 136) {gMetalStatus = kIOReturnInvalid; return;}
-    gMetalStage = 3; native_gpu_metal_stage = 3;
+    gMetalStage = 3;
+    native_gpu_metal_stage = 3;
     IOService *accelerator = native_adreno_accelerator_allocate();
     if (!accelerator) {gMetalStatus = kIOReturnNoMemory; return;}
     if (!accelerator->init()) {accelerator->release(); gMetalStatus = kIOReturnError; return;}
     // The two keys the original _MTLRegisterDevices helper reads. The plugin name is ours: the bundle exists only through the
     // addon mount, and no Apple device identity (gpu,t8011 and the like) is claimed.
-    // round 221: gpu-nm=1 publishes UniXNU NativeMetal (direct Metal -> PM4, no metal2vulkan/Turnip) instead of the m2v plugin.
-    {
-        uint32_t nm = 1;   // fuxi r350: NativeMetal (FoXLinne iOS port) by default; gpu-nm=0 goes back to m2v
-        PE_parse_boot_argn("gpu-nm", &nm, sizeof nm);
-        accelerator->setProperty("MetalPluginName", nm == 1 ? "NativeAdrenoMetalNM" : "NativeAdrenoMetal");
-        printf("[fuxi-gpu] metal plugin %s\n", nm == 1 ? "NativeAdrenoMetalNM (NativeMetal)" : "NativeAdrenoMetal (m2v)");
-    }
+    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
     // Every process that opens this accelerator gets it in place of the sandbox verdict ("*", patches/xnu/zzw-native-adreno-sandbox-grant.patch):
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
-    // round 215: OpenGL ES (libGFXShared) finds its renderer through these keys of the IOAcceleratorES service; without them every
-    // EAGLContext init returns nil (bilibili/ijkplayer: "context api 3/2 -> 0x0"). iOS 27's GLES renderer runs on Metal.
-    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
-    accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
-    gMetalStage = 4; native_gpu_metal_stage = 4;
+    accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    gMetalStage = 4;
+    native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
     if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
     gMetalRegistered = 1;
-    gMetalStage = 5; native_gpu_metal_stage = 5;
+    gMetalStage = 5;
+    native_gpu_metal_stage = 5;
 }
 // Rows refreshed by the heartbeat thread: 6 = the stage chain, 7 = who reached the driver, 5 = the plugin's own report.
 // M a<addon stage>.<status> k<kext load> s<publish stage>/<status> r<registered>
@@ -1449,7 +1974,8 @@ void metalRows() {
     proc_iterate(1 /* PROC_ALLPROCLIST */, scanProcess, nullptr, nullptr, nullptr);
     // Row 6: both overlay mounts (stage.status; 5 = mounted and our own file visible), IOGPUFamily load, publication stage, plugin opens
     // granted/refused/closed, MetalPluginName reads, and the daemon process: d<ever seen><alive now>:<pid> of <process count>.
-    snprintf(row, sizeof row, "M a%d.%x/%d.%x k%x s%u/%x r%u o%u/%u/%u n%u d%u%u:%u/%u", native_gpu_addon_stage,
+    static const char kFmtMRow[] GP_RO_CONST = "M a%d.%x/%d.%x k%x s%u/%x r%u o%u/%u/%u n%u d%u%u:%u/%u";
+    snprintf(row, sizeof row, kFmtMRow, native_gpu_addon_stage,
              unsigned(native_gpu_addon_status), native_gpu_addon2_stage, unsigned(native_gpu_addon2_status), unsigned(gMetalKext),
              gMetalStage, unsigned(gMetalStatus), gMetalRegistered, d.opens, d.busy, d.closes, d.name_reads, gDaemonSeen, gDaemonAlive,
              gDaemonPid, gProcTotal);
@@ -1478,7 +2004,8 @@ void metalRows() {
         }
         // ... a<attach> x<selectors that reached the driver> c<calls done> f<method running now + 1, 0 = none> l<last method>/<its status>
         // ... c<calls done> f<method running now + 1> l<last method>/<status> g<stage reached in the free/unmap path: 1-4 freeBo, 10-14 VM unmap, 30-34 release>
-        snprintf(row, sizeof row, "S%s x%u c%u f%u l%u/%x g%u u%u", list, d.ext_entries, d.calls, d.inflight, d.last_selector,
+        static const char kFmtSRow[] GP_RO_CONST = "S%s x%u c%u f%u l%u/%x g%u u%u";
+        snprintf(row, sizeof row, kFmtSRow, list, d.ext_entries, d.calls, d.inflight, d.last_selector,
                  d.last_status & 0xfff, native_adreno_trace_stage, d.forced_unmaps);
         setRow(5, row);
     }
@@ -1572,9 +2099,10 @@ void selfProbe() {
     }
 }
 void gicRow() {
+    static const char kFmtL[] GP_RO_CONST = "L e%u/%u p%u/%u/%u %.6s b%u/%u B%u %.6s";
     char row[64];
     // L e<execute authorizations>/<any access of adrenoprobed> p<our plist>/<bluetoothd plist>/<fdr plist reads> b<plugin binary>/<original AGXMetalA10> B<bundle dir> <last plugin toucher>
-    snprintf(row, sizeof row, "L e%u/%u p%u/%u/%u %.6s b%u/%u B%u %.6s", gVnE, gVnAny, gVnPlist[0], gVnPlist[1], gVnPlist[2], gVnPlistProc,
+    snprintf(row, sizeof row, kFmtL, gVnE, gVnAny, gVnPlist[0], gVnPlist[1], gVnPlist[2], gVnPlistProc,
              gVnPlugin, gVnOriginal, gVnBundle, gVnPluginProc);
     setRow(3, row);
 }
@@ -1590,21 +2118,94 @@ void ipiSelfTest() {
     char row[64];
     gIpiRuns = gIpiRuns + 1;
     // Row 2: IPI r<received> m<cores that answered> #<round> X<execs> a<adrenoprobed execs> s<tried> p<pending G1>/<pending G0>
-    snprintf(row, sizeof row, "IPI k%llu r%llu m%x #%u X%u a%u", (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts, mask,
+    static const char kFmtIpi1[] GP_RO_CONST = "IPI k%llu r%llu m%x #%u X%u a%u";
+    static const char kFmtIpi2[] GP_RO_CONST = "IPI k%llu r%llu m%x #%u X%u a%u p%x/%x";
+    snprintf(row, sizeof row, kFmtIpi1, (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts, mask,
              gIpiRuns, gExecTotal, gExecDaemon);
     setRow(2, row);
     selfProbe();
-    snprintf(row, sizeof row, "IPI k%llu r%llu m%x #%u X%u a%u p%x/%x", (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
+    snprintf(row, sizeof row, kFmtIpi2, (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
              mask, gIpiRuns, gExecTotal, gExecDaemon, gSelfPend1, gSelfPend0);
     setRow(2, row);
     gicRow();
 }
 void startHeartbeatThread();
 void startGpuDcvs();
-void startFuxiStat();
+// SM8550 GPU LLCC (SCID 9 Graphics 3,096 KiB + SCID 11 HTW 512 KiB + GBIF_SCACHE_CNTL0/1).
+// Boot-arg `gpu-llcc=1` (default ON; `gpu-llcc=0` rollback disables all LLCC/GBIF writes).
+extern "C" {
+volatile uint32_t native_gpu_llcc[SHENG_LLCC_TEL_COUNT];
+}
+ShengGpuLlccSliceState gLlccGpuState, gLlccHtwState;
+uint32_t gLlccReprograms;
+struct LlccMapCache {
+    static constexpr unsigned kCap = 20u;
+    uint64_t phys[kCap];
+    uintptr_t va[kCap];
+    OSSharedPtr<IOMemoryMap> maps[kCap];
+    unsigned count = 0u;
+    uintptr_t lookup(uint64_t addr, bool forWrite) {
+        const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+        const uint64_t page = addr & ~pageMask;
+        const bool isBroadcast = page >= SHENG_LLCC_BROADCAST && page < SHENG_LLCC_BROADCAST + 0x200000ull;
+        const bool isBank = page >= SHENG_LLCC_BASE && page < SHENG_LLCC_BROADCAST;
+        if (forWrite && !isBroadcast) return 0u;
+        if (!isBroadcast && !isBank) return 0u;
+        for (unsigned i = 0u; i < count; ++i) {
+            if (phys[i] == page) return va[i];
+        }
+        if (count >= kCap) return 0u;
+        IODeviceMemory *mem = IODeviceMemory::withRange(page, PAGE_SIZE);
+        if (!mem) return 0u;
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (isBroadcast ? 0u : kIOMapReadOnly);
+        maps[count] = OSSharedPtr<IOMemoryMap>(mem->map(opts), OSNoRetain);
+        mem->release();
+        if (!maps[count]) return 0u;
+        const uintptr_t baseVa = static_cast<uintptr_t>(maps[count]->getVirtualAddress());
+        phys[count] = page;
+        va[count] = baseVa;
+        ++count;
+        return baseVa;
+    }
+};
+int llccRead32(void *cookie, uint64_t phys, uint32_t *out) {
+    if (!cookie || !out || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, false);
+    if (!base) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u)));
+    return 0;
+}
+int llccWrite32(void *cookie, uint64_t phys, uint32_t value) {
+    if (!cookie || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, true);
+    if (!base) return -1;
+    *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u))) = value;
+    return 0;
+}
+int llccGpuRead32(void *, uint32_t regDword, uint32_t *out) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, out);
+}
+int llccGpuWrite32(void *, uint32_t regDword, uint32_t value) {
+    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, value);
+}
+void llccBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void llccDelayUs(void *, unsigned us) { IODelay(us); }
+void gpuConfigureLlcc(bool restarting) {
+    static const char kArgGpuLlcc[] GP_RO_CONST = "gpu-llcc";
+    const bool enabled = bootArg(kArgGpuLlcc, 1) != 0;
+    if (restarting) {
+        const ShengGpuLlccIo io{nullptr, nullptr, nullptr, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+        (void)sheng_gpu_llcc_reprogram_on_restart(&io, enabled, &gLlccGpuState, &gLlccHtwState,
+                                                  &gLlccReprograms, native_gpu_llcc);
+        return;
+    }
+    LlccMapCache cache{};
+    const ShengGpuLlccIo io{&cache, llccRead32, llccWrite32, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+    sheng_gpu_llcc_configure(&io, enabled, &gLlccGpuState, &gLlccHtwState, &gLlccReprograms, native_gpu_llcc);
+}
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
-void gpuHwInit() {
+void gpuHwInit(bool restarting = false) {
     gpuWr(A740_GBIF_HALT, 0); (void)gpuRd(A740_GBIF_HALT);
     gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);
     gpuWr(A740_RBBM_SECVID_TSB_CNTL, 0);
@@ -1653,23 +2254,133 @@ void gpuHwInit() {
     gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE
     gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
+    gpuConfigureLlcc(restarting);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Nothing services the GPU interrupt yet; status is polled.
     gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
     gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
 }
-// The GPU restart after a hang (NativeAdrenoSubmit::recover, under the publish lock): a6xx_recover's reset for a GPU whose GMU it does
-// not power-cycle (the adreno_has_gmu_wrapper branch: GBIF drained including its GX side, RBBM_SW_RESET_CMD asserted for at least
-// 100 us, then released) followed by msm_gpu_hw_init's hw_init on the same ring: registers, ring, SQE start, a7xx_cp_init waited
-// with a6xx_idle, and CP_SET_SECURE_MODE 0 again when the zap shader was loaded (a6xx_zap_shader_init returns 0 once loaded). The
-// GMU keeps running and keeps the OOB GPU_SET vote; its power-collapse cycle needs a GMU stop and warm-boot path the GMU kit does
-// not have. [0] restarts, [1] the step a failed one stopped at, [2] its status, [3] RBBM_STATUS after the reset.
+// The GPU restart after a hang (NativeAdrenoSubmit::recover, under the publish lock).
+// When live GMU firmware runs with IFPC or ACD (gpu-ifpc=1 or gpu-acd=1), ShengGmu has no GMU
+// stop/warm-boot path and AOSS has lowered the GX rail droop margin for ACD; firing
+// A740_RBBM_SW_RESET_CMD beneath a live IFPC/ACD GMU triggers an instant SM8550 hardware reset.
+// We therefore fail closed in that mode: wake/verify GX, log full fault/CP/SMMU state via
+// IFPC-safe ringRead(), quiesce IFPC permanently, and never re-arm IFPC on failure.
+// When gpu-ifpc=0 && gpu-acd=0, verify GX is powered and AHB unfenced before running the
+// non-IFPC/non-ACD reset + hw_init sequence.
+// [0] restarts, [1] the step a failed one stopped at (7=wake/GX not ready, 8=fail-closed live GMU),
+// [2] its status, [3] RBBM_STATUS observed.
 extern "C" {uint32_t native_gpu_restart[4];}
 IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     uint32_t *r = native_gpu_restart;
     r[0] = r[0] + 1;
-    auto fail = [&](uint32_t step, IOReturn status) {r[1] = step; r[2] = uint32_t(status); return status ? status : kIOReturnIOError;};
-    if (!ring) return fail(1, kIOReturnBadArgument);
-    if (gxOn()) gpuWr(A740_CP_SQE_CNTL, 3);
+    if (!ring) {
+        r[1] = 1u; r[2] = uint32_t(kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+    }
+    bool ifpcWasEnabled = false, ifpcWasActive = false, oobWakeOk = true;
+    const bool liveGmuBlocksSwReset =
+        ifpcFlag(kIfpcFlagWanted) || ifpcFlag(kIfpcFlagEnabled) ||
+        gVoteInputs.enable_ifpc != 0u || gVoteInputs.enable_acd != 0u;
+    sheng_gpu_restart_gate_result gate{};
+    if (gIfpc.lock) IOLockLock(gIfpc.lock);
+    ifpcSetFlag(kIfpcFlagRecovering, true);
+    ifpcWasEnabled = ifpcFlag(kIfpcFlagEnabled);
+    const bool wasPaused = ifpcFlag(kIfpcFlagPaused);
+    ifpcWasActive = ifpcWasEnabled &&
+                    __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u;
+    if (ifpcWasActive) oobWakeOk = gmuSetOobGpuSet();
+    sheng_gpu_ifpc_evaluate_restart(
+        &kIfpcOps, nullptr, ifpcWasActive ? 1 : 0, oobWakeOk ? 1 : 0,
+        (liveGmuBlocksSwReset || ifpcWasEnabled) ? 1 : 0, &gate);
+    if (gate.verdict != SHENG_GPU_RESTART_ALLOW_SW_RESET) {
+        ifpcSetFlag(kIfpcFlagEnabled, false);
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        ifpcSetFlag(kIfpcFlagRecovering, false);
+        native_gpu_ifpc[1] = 0u;
+        __atomic_store_n(&gIfpc.active, gate.keep_ifpc_active ? 1u : 0u, __ATOMIC_RELEASE);
+        if (wasPaused) (void)ifpcKeepaliveRelease();
+    } else {
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        __atomic_store_n(&gIfpc.active, 0u, __ATOMIC_RELEASE);
+        if (wasPaused) (void)ifpcKeepaliveRelease();
+    }
+    if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+
+    if (gate.verdict != SHENG_GPU_RESTART_ALLOW_SW_RESET) {
+        uint32_t ao = 0xdeadbeefu;
+        (void)gmuRdAt(nullptr, 0x23b05u, &ao);
+        static const uint16_t kDiagRegs[7] GP_RO_CONST = {
+            A740_RBBM_STATUS, A740_RBBM_INT_0_STATUS, A740_CP_HW_FAULT,
+            A740_CP_RB_RPTR, A740_CP_RB_WPTR, 0x0823u, 0x0824u
+        };
+        uint32_t d[7];
+        for (unsigned i = 0; i < 7u; ++i) {
+            d[i] = 0xdeadbeefu;
+            uint32_t v = 0;
+            if (gate.gx_readable && preemptRead(nullptr, kDiagRegs[i], &v) == 0) d[i] = v;
+        }
+        const uint32_t step = (gate.verdict == SHENG_GPU_RESTART_FAIL_CLOSED_GMU) ? 8u : 7u;
+        const IOReturn st = (gate.verdict == SHENG_GPU_RESTART_FAIL_CLOSED_GMU)
+            ? kIOReturnUnsupported : kIOReturnNotReady;
+        r[1] = step; r[2] = uint32_t(st); r[3] = d[0];
+        uint32_t fsr = 0xdeadu, fsynr = 0u;
+        uint64_t far = 0ull;
+        gpuSmmuFault(&fsr, &far, &fsynr);
+        static const char kFmtRecFc[] GP_RO_CONST =
+            "gpuRestart fail-closed v=%u ifpc=%u acd=%u gx=%x ahb=%x fc=%x ao=%x R=%x I=%x F=%x r=%x/%x cpi=%x prot=%x";
+        char text[224];
+        snprintf(text, sizeof text, kFmtRecFc, unsigned(gate.verdict),
+                 (ifpcFlag(kIfpcFlagWanted) || ifpcWasEnabled || gVoteInputs.enable_ifpc != 0u) ? 1u : 0u,
+                 gVoteInputs.enable_acd != 0u ? 1u : 0u,
+                 gate.gx_status, gate.ahb_status, gate.fence_ctrl, ao,
+                 d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
+        IOLog("[adreno recovery] %s\n", text);
+        if (&native_gpu_trace_record) {
+            uint64_t values[12] = {};
+            strlcpy(reinterpret_cast<char *>(&values[1]), text, sizeof(values) - sizeof(values[0]));
+            native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
+        }
+        static const char kFmtRecSmmu[] GP_RO_CONST =
+            "gpuRestart smmu fsr=%x far=%llx fsynr=%x";
+        char smmuText[88];
+        snprintf(smmuText, sizeof smmuText, kFmtRecSmmu, fsr, (unsigned long long)far, fsynr);
+        IOLog("[adreno recovery] %s\n", smmuText);
+        if (&native_gpu_trace_record) {
+            uint64_t values[12] = {};
+            strlcpy(reinterpret_cast<char *>(&values[1]), smmuText, sizeof(values) - sizeof(values[0]));
+            native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
+        }
+        if (gate.gx_readable) {
+            (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+            (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
+            unmaskGpuIrqPaired();
+        }
+        flushBootLogNow();
+        return st;
+    }
+
+    IOLog("[adreno recovery] gpuRestart pre-reset v=%u gx=%x ahb=%x fc=%x c=%u\n",
+          unsigned(gate.verdict), gate.gx_status, gate.ahb_status, gate.fence_ctrl, completed);
+    flushBootLogNow();
+
+    auto fail = [&](uint32_t step, IOReturn status) {
+        r[1] = step; r[2] = uint32_t(status);
+        if (gIfpc.lock) IOLockLock(gIfpc.lock);
+        ifpcSetFlag(kIfpcFlagEnabled, false);
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        ifpcSetFlag(kIfpcFlagRecovering, false);
+        native_gpu_ifpc[1] = 0u;
+        if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+        if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) {
+            (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+            (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
+            unmaskGpuIrqPaired();
+        }
+        IOLog("[adreno recovery] gpuRestart fail step=%u st=%x c=%u\n", step, uint32_t(status), completed);
+        flushBootLogNow();
+        return status ? status : kIOReturnIOError;
+    };
+    gpuWr(A740_CP_SQE_CNTL, 3);
     // spin_until is bounded by ADRENO_IDLE_TIMEOUT (1 s); a GBIF register read is well under a microsecond, so 1000000 reads stay inside it.
     IOReturn status = ring->busHalt(true, 1000000);
     if (status) return fail(2, status);
@@ -1677,7 +2388,9 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     IODelay(100);
     gpuWr(A740_RBBM_SW_RESET_CMD, 0); (void)gpuRd(A740_RBBM_SW_RESET_CMD); IODelay(1);
     r[3] = gpuRd(A740_RBBM_STATUS);
-    gpuHwInit();
+    gpuHwInit(true);
+    IOLog("[adreno recovery] gpuRestart post-hwinit rbbm=%x c=%u\n", r[3], completed);
+    flushBootLogNow();
     status = ring->restart(completed);
     if (status) return fail(3, status);
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
@@ -1700,6 +2413,18 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         if (status) return fail(6, status);
     }
     r[1] = 0; r[2] = 0;
+    if (gIfpc.lock) IOLockLock(gIfpc.lock);
+    ifpcSetFlag(kIfpcFlagRecovering, false);
+    if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+    {
+        const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+        gBlockedIrqStreak = 0u;
+        __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
+        if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
+        gpuIrqMaskLockRelease(irqPrev);
+    }
+    IOLog("[adreno recovery] gpuRestart done rbbm=%x c=%u\n", r[3], completed);
+    flushBootLogNow();
     return kIOReturnSuccess;
 }
 void gpuStart() {
@@ -1708,8 +2433,8 @@ void gpuStart() {
     if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers || !gSmmuMap) {setRow(6, "Q nolink"); return;}
     // 1. The GPU's own context bank and buffers (arm-smmu-qcom: the GPU always gets bank 0; DT iommus SIDs 0 and 1).
     NativeAdrenoGmuContextReport &q = native_gpu_context;
-    // Before the bring-up: owned BOs on the IO-coherent path are not write-combined (the mode applies once the coherence proof passes).
-    {unsigned owned = 0; PE_parse_boot_argn("gpu-owned-coherent", &owned, sizeof owned); native_adreno_owned_coherent = owned ? 1 : 0;}
+    // Before the bring-up: owned BOs on the IO-coherent path default ON (fail-closed until coherenceProbe passes; gpu-owned-coherent=0 opts out).
+    {unsigned owned = 1; PE_parse_boot_argn("gpu-owned-coherent", &owned, sizeof owned); native_adreno_owned_coherent = owned ? 1 : 0;}
     const IOReturn ctx = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
         kSmmuWindow, 0, 2, 0, 0, 1, 1, gpuCtxProgress, &q);
     // Q s<step> st<IOReturn> k<program>/<attach kit status> p<phase>e<enabled> r<route phase>v<verified> n<spans>
@@ -1740,6 +2465,10 @@ void gpuStart() {
     // 3. hw_init (a6xx_gpu.c), A740 branches only. OOB GPU_SET is already held (mode 8).
     c[0] = 3;
     gpuHwInit();
+    // Clear any stale boot-time AHB fence state before ringRead()/ringWrite() run.
+    gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+    gmuWr(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+    ifpcBarrier(nullptr);
     // 4. Ring 0 (MSM_GPU_RB_CNTL_DEFAULT: 32 KiB, block 32; hw_apriv uses the hardware rptr shadow at memptrs+0).
     c[0] = 4;
     const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
@@ -1754,9 +2483,11 @@ void gpuStart() {
      if (!PE_parse_boot_argn("gpu-timeline", &timeline, sizeof timeline)) timeline = diag == 1;
      gRing.setTimeline(timeline != 0); gTimelineWanted = timeline != 0;}
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);   // rbmemptr(bv_rptr)
-    // Normal/low work uses ring 1; requested high priorities use ring 0.
-    // Boot overrides: 0 one ring, 1 only low/background on ring 1, 2 normal work too.
-    {unsigned preempt = 2; PE_parse_boot_argn("gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}
+    // Mode 1 (default, cf. SM8550/A740 xigua 0304bbc0): foreground interactive apps share Ring 0
+    // FIFO behind the compositor (eliminating Ring 1 preemption stalls and enabling scheduledPresent),
+    // while low/background work (priority=2/3) stays isolated on Ring 1.
+    // Boot overrides: 0 one ring, 1 low/background on ring 1 (default), 2 normal work on ring 1 too.
+    {unsigned preempt = 1; PE_parse_boot_argn("gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}
     if (gPreemptWanted) {
         const IOReturn second = gRing1.attachSecondary(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[9]), gGpuBuffers[9].bytes,
             gGpuBuffers[9].iova, const_cast<uint8_t *>(gGpuCpu[10]), gGpuBuffers[10].bytes, gGpuBuffers[10].iova);
@@ -1768,11 +2499,22 @@ void gpuStart() {
         gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
     }
     gpuWr(A740_CP_SQE_CNTL, 1);
-    // 5. a7xx_patch_pwrup_reglist (preemption list only; IFPC is off) and a7xx_cp_init through the ring.
+    // 5. a7xx_patch_pwrup_reglist and a7xx_cp_init through the ring.
+    // When gpu-ifpc=1, pack the full A740 IFPC (58) + preemption (16) + dynamic pipe (2) restore list
+    // and pre-enable RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE (0x8e50) before reading it, matching Linux a6xx_gpu.c.
     c[0] = 5;
     size_t written = 0;
-    const IOReturn list = NativeAdrenoPwrupList::buildA740(ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
-        gGpuBuffers[3].bytes, &written);
+    IOReturn list = kIOReturnSuccess;
+    if (ifpcFlag(kIfpcFlagWanted)) {
+        if (gPreemptWanted) gpuWr(SHENG_A740_REG_RB_GMEM_SAVE_RESTORE, 1u);
+        const int rc = sheng_gpu_ifpc_build_pwrup(rawRingRead, rawRingWrite, nullptr,
+            const_cast<uint8_t *>(gGpuCpu[3]), gGpuBuffers[3].bytes, &written);
+        list = rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+        if (rc == 0) native_gpu_ifpc[9] = SHENG_A740_IFPC_REG_COUNT;
+    } else {
+        list = NativeAdrenoPwrupList::buildA740(ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
+            gGpuBuffers[3].bytes, &written);
+    }
     if (list) {snprintf(row, sizeof row, "C5 pwrup list %x", unsigned(list)); setRow(7, row); return;}
     __asm__ volatile("dsb sy" ::: "memory");
     const NativeAdrenoCpInitConfig config{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1};   // base written above, before SQE_CNTL
@@ -1813,9 +2555,24 @@ void gpuStart() {
         setRow(5, "P start");
         if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);
         publishAndWrapperTest(selftest);
+        __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);
         if (bootArg("gpu-metal", 0) == 1) publishMetal();
-        if (bootArg("gpu-dcvs", 1)) startGpuDcvs();   // fuxi r316: retry with ACD on and the interrupt-masked panic off
-        startFuxiStat();
+        if (ifpcFlag(kIfpcFlagWanted) && gPreemptWanted && bootArg("gpu-perf", 0) != 1) {
+            static const char kArgIfpcKeepalive[] GP_RO_CONST = "gpu-ifpc-load-keepalive";
+            ifpcSetFlag(kIfpcFlagLoadKeepalive, bootArg(kArgIfpcKeepalive, 1) != 0);
+            if (!gIfpc.lock) gIfpc.lock = IOLockAlloc();
+            ifpcKeepaliveClearIfIdle();
+            gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+            gmuWr(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+            ifpcBarrier(nullptr);
+            __atomic_store_n(&gIfpc.active, 1u, __ATOMIC_RELEASE);
+            ifpcSetFlag(kIfpcFlagEnabled, true);
+            ifpcSetFlag(kIfpcFlagPaused, false);
+            native_gpu_ifpc[1] = 1u;
+            gmuClearOobGpuSet();
+            printf("[fuxi-gpu] ifpc armed pwrup=%u acd=%u\n", native_gpu_ifpc[9], gVoteInputs.enable_acd);
+        }
+        if (bootArg("gpu-dcvs", 0)) startGpuDcvs();
     }
 }
 // GPU frequency governor (`gpu-dcvs=1`, after the Metal service is published): the GMU's XO power counter 0 counts 19.2 MHz
@@ -1824,8 +2581,8 @@ void gpuStart() {
 // upthreshold 50). A window's work is its busy time times the frequency it ran at, so the sum holds across a level change. The
 // governor goes up at once to the lowest level at or above 1.1 x of that frequency, to the top when the span was over 85 % busy or
 // after 50 ms busy without a break; it goes down one level after 4 windows in a row (5 right after a step up) that would have needed
-// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 3,
-// 348 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
+// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 1,
+// 220 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
 // order.
 // The span is 1 window by default: every window is judged by itself, and a load that starts in full reaches the top one window
 // later. A window is shorter than the gap between two jobs of a sparse load, so its busy share is the length of the one job in it:
@@ -1840,7 +2597,6 @@ constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
 constexpr unsigned kGpuTop = 8;
 constexpr unsigned kGpuSpanMax = 8;   // `gpu-dcvs-span` at most
 constexpr unsigned kGpuKeep = 16;     // windows whose busiest span decides a step down
-extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
 // [13] touch boosts, [14] wake boosts
@@ -1857,9 +2613,67 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
-extern volatile uint32_t fuxi_touch_hold_ms, fuxi_cpu_tune;
+// Display-wait early governor wakeup & thermal protection telemetry:
+// [0] display wait hints, [1] early wakes, [2] display-bound boosts, [3] warm thermal-cap windows, [4] cooling windows.
+volatile uint32_t native_gpu_dcvs_extra[5];
+// Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
+volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
+uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
+bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
+extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
+void sheng_gpu_note_display_wait(void);
+}
+uint64_t gDcvsLastDisplayWait = 0, gDcvsPendingDisplayWait = 0;
+uint32_t gDcvsArmed = 0;
+bool gDcvsDisplayWake = true;
+IOLock *gGpuHfiLock = nullptr;
+volatile uint32_t gGpuHfiReady = 0;
+extern "C" void sheng_gpu_note_display_wait(void) {
+    const uint64_t now = mach_absolute_time();
+    __atomic_store_n(&gDcvsLastDisplayWait, now, __ATOMIC_RELAXED);
+    uint64_t empty = 0;
+    if (__atomic_compare_exchange_n(&gDcvsPendingDisplayWait, &empty, now, false,
+            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&native_gpu_dcvs_extra[0], 1u, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gDcvsArmed, __ATOMIC_SEQ_CST))
+            thread_wakeup(event_t(&gDcvsArmed));
+    }
+}
+bool waitForGpuDemand(bool eligible, unsigned sleepMs, uint64_t lastT) {
+    if (!eligible || !gDcvsDisplayWake) {
+        IOSleep(sleepMs);
+        return false;
+    }
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+    if (assert_wait_deadline(event_t(&gDcvsArmed), THREAD_UNINT, deadline) != THREAD_WAITING)
+        return false;
+    __atomic_store_n(&gDcvsArmed, 1u, __ATOMIC_SEQ_CST);
+    bool early = true;
+    if (__atomic_load_n(&gDcvsPendingDisplayWait, __ATOMIC_SEQ_CST))
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        early = thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
+    __atomic_store_n(&gDcvsArmed, 0u, __ATOMIC_RELEASE);
+    if (!early || mach_absolute_time() >= deadline) return false;
+    // Preserve >= 2 ms integration interval for the 19.2 MHz XO busy counter.
+    uint64_t minAbs = 0;
+    nanoseconds_to_absolutetime(2000000ull, &minAbs);
+    const uint64_t now = mach_absolute_time();
+    if (now - lastT < minAbs &&
+        assert_wait_deadline(event_t(&gDcvsPendingDisplayWait), THREAD_UNINT, lastT + minAbs) == THREAD_WAITING)
+        thread_block(THREAD_CONTINUE_NULL);
+    __atomic_fetch_add(&native_gpu_dcvs_extra[1], 1u, __ATOMIC_RELAXED);
+    return true;
 }
 uint64_t gpuBusyTicks() {
     ShengGmuIo &io = gColdDevice.io;
@@ -1870,15 +2684,63 @@ uint64_t gpuBusyTicks() {
     if (hi2 != hi) io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
     return (uint64_t)hi2 << 32 | lo;
 }
+bool gmuHealthy() {
+    uint32_t sysReset = 1u, hfiStatus = 0u, g2hInfo = 0u, aoStatus = 0u;
+    if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuSysReset, &sysReset) ||
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuHfiStatus, &hfiStatus) ||
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &g2hInfo) ||
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kAoIrqStatus, &aoStatus)) {
+        return false;
+    }
+    if (sysReset != 0u || (hfiStatus & 1u) == 0u || (g2hInfo & (1u << 23)) != 0u) return false;
+    // Under IFPC, AO bit 3 (FENCE_ERR) is recoverable; WDOG_BITE (0) and AHB_BUS_ERROR (5) are fatal.
+    if (aoStatus & ((1u << 0) | (1u << 5))) return false;
+    if ((aoStatus & (1u << 3)) && __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) {
+        (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kAoIrqClr, 1u << 3);
+        ifpcBarrier(nullptr);
+    }
+    return true;
+}
 bool gpuVote(unsigned level) {
     unsigned bw = 1;
     level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
-    native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
-    return true;
+    if (gGpuHfiLock) IOLockLock(gGpuHfiLock);
+    const bool ok = gmuHealthy() &&
+        !(AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error);
+    if (ok) {
+        native_gpu_perf_vote[0] = level;
+        native_gpu_perf_vote[1] = bw;
+    }
+    if (gGpuHfiLock) IOLockUnlock(gGpuHfiLock);
+    return ok;
+}
+extern "C" void sheng_gpu_sleep_quiesce(void) {
+    __atomic_store_n(&sheng_gpu_busy_pm, 0u, __ATOMIC_RELAXED);
+    ifpcResumeFromLoad();
+    if (!__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE)) return;
+    if (native_gpu_perf_vote[0] != 1u) {
+        if (gpuVote(1u)) {
+            native_gpu_dcvs[1] = 1u;
+            native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
+        } else {
+            native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
+        }
+    }
+    if (__atomic_load_n(&gDcvsArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&gDcvsArmed));
+}
+extern "C" void fuxi_gpu_dcvs_wake(void) {
+    sheng_gpu_note_display_wait();
+}
+extern "C" void fuxi_gpu_display_power(bool on) {
+    if (on) {
+        sheng_gpu_note_display_wait();
+    } else {
+        sheng_gpu_sleep_quiesce();
+    }
 }
 void gpuPerfTick(uint64_t busyTicks) {
  static NativeGpuPerfCounters counters;static bool configured=false;
@@ -1912,37 +2774,21 @@ void gpuPerfTick(uint64_t busyTicks) {
  boot_latency_record(19,id,values.mismatch,values.unstable,values.reset,(uint64_t)before[0]<<32|before[1],(uint64_t)after[0]<<32|after[1]);
  lastBusy=busyTicks;
 }
-static uint64_t idleBusyNs, idleWindowNs;
-static volatile bool gGpuDisplayPowered = true;
-extern "C" volatile uint32_t native_legacy_panel_off;
-extern "C" unsigned armcpu_stats_row(unsigned,char *,unsigned);
-extern "C" volatile uint32_t fuxi_idle626, fuxi_cpu_polls626;
-static uint32_t gpuPoll626;
-static uint32_t gGpuWakeEv = 0;
-static volatile uint32_t gGpuTouchPending = 0;
-static inline void gpuSleepMs(uint32_t ms) {
-    uint64_t dl = 0;
-    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
-    assert_wait_deadline((event_t)&gGpuWakeEv, THREAD_UNINT, dl);
-    thread_block(THREAD_CONTINUE_NULL);
-}
-extern "C" void fuxi_gpu_touch_wake(void) {
-    __atomic_store_n(&gGpuTouchPending, 1u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gGpuWakeEv);
-}
-
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    unsigned floor = bootArg("gpu-dcvs-min", 3);
-    if (floor < 1) floor = 1;
-    if (floor > kGpuTop) floor = kGpuTop;
-    unsigned activeMin = bootArg("gpu-dcvs-active-min", 3);
-    if (activeMin < 1) activeMin = 1;
-    if (activeMin > kGpuTop) activeMin = kGpuTop;
-    const bool displayTop = bootArg("gpu-dcvs-display-top", 1) != 0;   // fuxi: upstream sheng boots with gpu-dcvs-display-top=1
-    const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
-    sheng_gpu_thermal_state gpuThermal = {};
-    unsigned lastThermalCap = kGpuTop;
+    const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
+        bootArg("gpu-dcvs-min", 1),
+        bootArg("gpu-dcvs-active-min", 1),
+        bootArg("gpu-dcvs-idle-ms", 80),
+        displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
+        bootArg("gpu-dcvs-max-c", 95),
+        bootArg("gpu-dcvs-hyst-c", 5));
+    sheng_gpu_dcvs_set_display_wake_mode(&baseCfg, displayWakeMode);
+    static const char kArgCpussCap[] GP_RO_CONST = "gpu-dcvs-cpuss-cap";
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&baseCfg, bootArg(kArgCpussCap, 0) != 0);
+    ShengGpuDcvsConfig cfg = baseCfg;
+    gDcvsDisplayWake = cfg.display_wake;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
@@ -1953,7 +2799,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur;
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
-    unsigned down = 0, hold = 0;
+    ShengGpuDcvsState dcvsState = {};
+    unsigned hold = 0;
     unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
     if (span > kGpuSpanMax) span = kGpuSpanMax;
@@ -1964,18 +2811,68 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 0) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
-    bool idle = false;
+    static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
+    const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
+    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), plus when gpu-dcvs-hid-boost=1 (off by default):
+    // hardware/home button HID events ([4], [5]; excluding [3] idle tick) and keyboard/touchpad reports (native_keyboard_hid_stats[1]).
+    auto hidActivity = [&]() -> uint32_t {
+        uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0u;
+        if (hidBoost) {
+            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
+            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
+        }
+        return count;
+    };
+    uint32_t hidCount = hidActivity();
+    auto gpuSubmits = []() -> uint32_t {
+        if (&native_adreno_submit_count) return native_adreno_submit_count();
+        if (!&native_adreno_method_stats) return 0;
+        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
+    };
+    uint32_t lastSubmits = gpuSubmits();
+    bool idle = false, eligible = false, wasSleeping = false;
+    static const char kArgDcvsMmioRptr[] GP_RO_CONST = "gpu-dcvs-mmio-rptr";
+    const bool dcvsMmioRptr = bootArg(kArgDcvsMmioRptr, 0) != 0;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
+    uint64_t floorIdleSince = lastT;
+    unsigned sleepMs = 16;
     for (;;) {
-        const bool screenOff = !__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
-        const bool parked = idle && !tracePerf && screenOff;
-        gpuSleepMs(parked ? 200 : 16);
-        __atomic_fetch_add(&gpuPoll626,1u,__ATOMIC_RELAXED);
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+            if (!wasSleeping) {
+                sheng_gpu_sleep_quiesce();
+                cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+                wasSleeping = true;
+            }
+            eligible = false;
+            IOSleep(50);
+            continue;
+        }
+        if (wasSleeping) {
+            wasSleeping = false;
+            cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+            native_gpu_dcvs[1] = cur;
+            dcvsState.down = 0;
+            lastBusy = gpuBusyTicks();
+            lastT = mach_absolute_time();
+            idleSince = lastT;
+            floorIdleSince = lastT;
+            lastSubmits = gpuSubmits();
+        }
+        (void)waitForGpuDemand(eligible, sleepMs, lastT);
+        (void)__atomic_exchange_n(&gDcvsPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))
+            continue;
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
+        {
+            uint32_t gxSt = 3u;
+            if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gxSt)) {
+                native_gpu_ifpc[2] = gxSt;
+                if (gxSt & 3u) native_gpu_ifpc[3] = native_gpu_ifpc[3] + 1u;
+                else native_gpu_ifpc[4] = native_gpu_ifpc[4] + 1u;
+            }
+        }
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
@@ -1983,13 +2880,16 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (busyNs > ns) busyNs = ns;
         lastBusy = busy; lastT = t;
         if (!ns) continue;
-        __atomic_fetch_add(&idleBusyNs,busyNs,__ATOMIC_RELAXED);
-        __atomic_fetch_add(&idleWindowNs,ns,__ATOMIC_RELAXED);
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
-        // Work in this window: 1 % of it busy or more, or jobs in the ring. A window with a trace of busy time and no job (every
-        // idle window has one: 298 of 298 in a 10 s idle stretch, 1 us each) is rest, or the GPU never rests, the wake boost never
-        // fires and the first job after a pause runs its first 16 ms at the floor.
-        const bool active = busyNs * 100 >= ns || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
+        const uint32_t nowSubmits = gpuSubmits();
+        const bool submitsChanged = nowSubmits != lastSubmits;
+        lastSubmits = nowSubmits;
+        // Work in this window: >= 1% busy, ring pending (DRAM shadow by default to avoid 16 ms GX AHB stalls), or new submits.
+        const bool ringPending = (dcvsMmioRptr && !ifpcFlag(kIfpcFlagWanted))
+            ? (gxOn() && gmuAhbClean() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))
+            : ringPendingNoMmio();
+        const bool active = busyNs * 100 >= ns || ringPending || submitsChanged;
+        const bool busyActive = busyNs * 100 >= ns * 3 || ringPending || submitsChanged;
         ++seen;
         if (busyNs) {
             ++seenBusy;
@@ -2003,6 +2903,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
         for (unsigned i = 0; i < span; ++i) {sumBusy += spanBusy[i]; sumNs += spanNs[i]; sumWork += spanWork[i];}
+        __atomic_store_n(&sheng_gpu_busy_pm, sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u, __ATOMIC_RELAXED);
         // The MHz that would have kept the span 50 % busy, and the highest such value of the last `keep` windows.
         const uint64_t need = sumWork * 2 / sumNs;
         kept[keptAt] = need;
@@ -2010,55 +2911,71 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
-        const uint64_t dispWait = &native_legacy_last_display_wait
-            ? __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED) : 0ull;
-        uint64_t dispAgeNs = UINT64_MAX;
-        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
-        const bool lightActive = sumBusy * 100 >= sumNs * 3;
-        // Limit the extra display vote after a fence wait. Touch and load
-        // votes are independent, and the thermal cap still applies to all.
-        const uint64_t displayHoldNs = (fuxi_cpu_tune & 16u) ? 50000000ull : 250000000ull;
-        const bool displayBound = displayTop && lightActive && dispAgeNs <= displayHoldNs;
-        // Configurable active floor (default level 4 = 401 MHz); DDR bandwidth is held by CpuFreqProbe mem_bcm during framing.
-        const unsigned activeFloor = floor > activeMin ? floor : activeMin;
-        uint64_t quiet = 0;
-        if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
-        if (active || lightActive) idleSince = t;
-        const bool gpuTouchPend = __atomic_exchange_n(&gGpuTouchPending, 0u, __ATOMIC_ACQ_REL) != 0u;
-        if (boostAbs && ((&native_hid_input_events && native_hid_input_events[6] != touches) || gpuTouchPend)) {
-            if (&native_hid_input_events) touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            uint64_t holdAbs=0;
-            nanoseconds_to_absolutetime((uint64_t)(fuxi_touch_hold_ms < 400 ? 400 : fuxi_touch_hold_ms)*1000000,&holdAbs);
-            touchEnd = t + (holdAbs<boostAbs?holdAbs:boostAbs);
-        }
-        if (&sheng_thermal_boost_snapshot) {
-            ShengThermalBoostSnapshot tsnap = {};
-            if (sheng_thermal_boost_snapshot(&tsnap)) {
-                uint64_t thermNowNs = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time(), &thermNowNs);
-                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull)) {
-                    lastThermalCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, tsnap.pressure_level,
-                                                                 kGpuTop, thermalCapEn ? 1 : 0);
+        const uint32_t powerMode = sheng_power_read_mode();
+        const bool extActive = &native_external_display_active &&
+            __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0;
+        const bool panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
+        const uint32_t thermLevel = &sheng_thermal_pressure_level
+            ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
+        const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
+            sheng_sched_has_active_gpu_render();
+        cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
+        const bool brightSaveOn = (&sheng_bright_save != nullptr &&
+            __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
+        sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
+        gDcvsDisplayWake = cfg.display_wake;
+        if (active) {
+            idleSince = t;
+            if (idle) {
+                idle = false;
+                if (cfg.allow_boost) {
+                    wakeEnd = t + wakeAbs;
+                    native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
                 }
             }
         }
-        const unsigned thermalCap = lastThermalCap;
-        if (active && idle) {
-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+        const uint32_t nowHid = hidActivity();
+        if (nowHid != hidCount) {
+            hidCount = nowHid;
+            if (boostAbs && cfg.allow_boost) {
+                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                touchEnd = t + boostAbs;
+            }
         }
-        const bool nowScreenOff = !__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
-        const sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
-            kGpuMHz, kGpuTop, cur, nowScreenOff ? 1u : floor, nowScreenOff ? 1u : activeFloor, thermalCap, down, hold,
-            sumBusy, sumNs, runNs, need, peak, quiet,
-            lightActive ? 1 : 0, spanActive ? 1 : 0, (!nowScreenOff && displayBound) ? 1 : 0,
-            (!nowScreenOff && t < touchEnd) ? 1 : 0, (!nowScreenOff && t < wakeEnd) ? 1 : 0);
-        const unsigned want = (nowScreenOff && !active) ? 1u : dec.want, reason = dec.reason;
-        down = dec.down;
-        const bool rested = dec.rested != 0;
-        if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
-        if (rested) idle = true;
+        uint64_t quietNs = 0;
+        if (!spanActive && t >= idleSince) absolutetime_to_nanoseconds(t - idleSince, &quietNs);
+        const uint64_t dispWait = __atomic_load_n(&gDcvsLastDisplayWait, __ATOMIC_RELAXED);
+        uint64_t dispAgeNs = UINT64_MAX;
+        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        int32_t gpuMc = SHENG_GPU_THERMAL_NONE;
+        if (&sheng_thermal_boost_snapshot) {
+            ShengThermalBoostSnapshot tsnap = {};
+            if (sheng_thermal_boost_snapshot(&tsnap)) {
+                uint64_t nowNs = 0;
+                absolutetime_to_nanoseconds(t, &nowNs);
+                if (nowNs < tsnap.sample_ns) nowNs = tsnap.sample_ns;
+                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, nowNs, 2000000000ull))
+                    gpuMc = tsnap.gpu_mc;
+                else if (dcvsState.cooling)
+                    gpuMc = cfg.max_mc; /* hold active cooldown on stale sampler snapshot */
+            }
+        } else if (&native_thermal_info && native_thermal_info[0] == 2 && &native_thermal_now) {
+            gpuMc = native_thermal_now[SHENG_GPU_THERMAL_GROUP_GPU];
+        }
+        const ShengGpuDcvsInput dcvsIn = {
+            cur, hold, spanActive, active, busyActive,
+            sumBusy, sumNs, need, peak, runNs, quietNs, dispAgeNs,
+            t < touchEnd, t < wakeEnd, gpuMc
+        };
+        const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &dcvsIn, &dcvsState);
+        if (dec.display_boosted) __atomic_fetch_add(&native_gpu_dcvs_extra[2], 1u, __ATOMIC_RELAXED);
+        if (dec.warm_capped) __atomic_fetch_add(&native_gpu_dcvs_extra[3], 1u, __ATOMIC_RELAXED);
+        if (dec.cooling_sample) __atomic_fetch_add(&native_gpu_dcvs_extra[4], 1u, __ATOMIC_RELAXED);
+        // Idle only after `idleNs` (400 ms default): prevents CPU stutters or inter-frame gaps from sawtoothing GPU/DDR down to L3.
+        if (dec.rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
+        if (dec.rested) idle = true;
+        const unsigned want = dec.want, reason = dec.reason;
         if (want != cur) {
             const bool voted = gpuVote(want);
             const uint32_t slot = native_gpu_dcvs_log_count & 255;
@@ -2072,7 +2989,26 @@ void gpuDcvsThread(void *, wait_result_t) {
             native_gpu_dcvs_reasons[voted ? reason : 8] = native_gpu_dcvs_reasons[voted ? reason : 8] + 1;
             if (voted) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
-            down = 0;
+            dcvsState.down = 0;
+        }
+        if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagLoadKeepalive)) {
+            const uint32_t gpuBusyNowPm = sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u;
+            const bool pausedNow = ifpcFlag(kIfpcFlagPaused);
+            const bool wantPause = sheng_gpu_ifpc_should_pause(
+                cur, cfg.floor, gpuBusyNowPm, activeGpuRender ? 1 : 0,
+                panelOff ? 1 : 0, quietNs, pausedNow ? 1 : 0) != 0;
+            if (wantPause && !pausedNow) ifpcPauseForLoad();
+            else if (!wantPause && pausedNow) ifpcResumeFromLoad();
+        }
+        eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
+        if (tracePerf || cur != cfg.floor || active || ringPending || (cfg.allow_boost && (t < touchEnd || t < wakeEnd)) ||
+            (sleepMs > 16 && busyNs >= 160000ull)) {
+            floorIdleSince = t;
+            sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, false, tracePerf);
+        } else {
+            uint64_t floorQuietNs = 0;
+            absolutetime_to_nanoseconds(t - floorIdleSince, &floorQuietNs);
+            sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, floorQuietNs >= 500000000ull, tracePerf);
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
@@ -2088,96 +3024,6 @@ void startGpuDcvs() {
     thread_t thread = nullptr;
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
-   // fuxi: display power hook (fuxi_gpu_display_power)
-// fuxi stat probe (`fuxi-stat=0` turns it off): every 5 s one serial line with the CPU load over those 5 s (host_statistics
-// HOST_CPU_LOAD_INFO deltas: user / system / idle of all cores), the memory split (HOST_VM_INFO64, MiB) and the GPU busy share
-// and clock the frequency governor measures (native_gpu_dcvs[4] is its busy % over the last 10 s, [1] its level).
-extern "C" kern_return_t host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *);
-extern "C" kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t, mach_msg_type_number_t *);
-extern "C" host_t host_self(void);
-extern "C" volatile uint32_t native_gpu_dcvs[15];
-extern "C" char native_cpufreq_row[120] __attribute__((weak));
-extern "C" void sheng_cpufreq_poll(void) __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_direct[] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_swapstat[] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_anim[] __attribute__((weak));
-extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak));
-extern "C" volatile uint32_t native_thermal_over[3] __attribute__((weak));
-extern "C" volatile uint8_t native_legacy_cadence[2][1024] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_cadence_n[2] __attribute__((weak));
-extern "C" volatile uint64_t native_legacy_ev_t[128] __attribute__((weak));
-extern "C" volatile uint8_t native_legacy_ev_c[128] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_ev_n __attribute__((weak)), native_legacy_ev_stop __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_late[2][3] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_frame_info[8] __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_present_lead_us __attribute__((weak));
-extern "C" volatile uint32_t native_legacy_panel_off;
-extern "C" volatile int32_t native_backlight_stats[16];
-extern "C" void idle599_tasks(void);
-extern "C" volatile int32_t native_battery_stats[16];
-void fuxiStatThread(void *, wait_result_t) {
-    host_cpu_load_info_data_t prev = {};
-    mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
-    host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&prev, &n);
-    uint64_t last = mach_absolute_time();
-    uint32_t prior = native_legacy_direct[0];
-    const bool showTasks=(bootArg("fuxi-stat",0)&2u)!=0;
-    for (unsigned sample=0;;++sample) {
-        IOSleep(2000);
-        uint64_t now = mach_absolute_time(), span = 0, stamp = 0;
-        absolutetime_to_nanoseconds(now-last,&span);
-        absolutetime_to_nanoseconds(now,&stamp);
-        uint32_t flips = native_legacy_direct[0];
-        unsigned fps = span ? (unsigned)(((flips-prior)*1000000000ull + span/2)/span) : 0;
-        prior=flips; last=now;
-        host_cpu_load_info_data_t cur = {};
-        n = HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cur, &n) != KERN_SUCCESS) continue;
-        const uint64_t u = cur.cpu_ticks[CPU_STATE_USER] - prev.cpu_ticks[CPU_STATE_USER] + cur.cpu_ticks[CPU_STATE_NICE] - prev.cpu_ticks[CPU_STATE_NICE];
-        const uint64_t s = cur.cpu_ticks[CPU_STATE_SYSTEM] - prev.cpu_ticks[CPU_STATE_SYSTEM];
-        const uint64_t i = cur.cpu_ticks[CPU_STATE_IDLE] - prev.cpu_ticks[CPU_STATE_IDLE];
-        prev = cur;
-        const uint64_t all = u + s + i ? u + s + i : 1;
-        vm_statistics64_data_t vm = {};
-        mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
-        host_statistics64(host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vn);
-        const uint64_t pg = PAGE_SIZE, mib = 1024 * 1024;
-        const uint64_t freeM = (uint64_t)vm.free_count * pg / mib, actM = (uint64_t)vm.active_count * pg / mib,
-                       inactM = (uint64_t)vm.inactive_count * pg / mib, wireM = (uint64_t)vm.wire_count * pg / mib,
-                       compM = (uint64_t)vm.compressor_page_count * pg / mib, totM = max_mem / mib;
-        const unsigned lvl = native_gpu_dcvs[1] < 9 ? native_gpu_dcvs[1] : 0;
-        printf("[fuxi-stat] cpu %llu%% (usr %llu%% sys %llu%%) | mem used %lluM / %lluM (free %llu act %llu inact %llu wired %llu compr %llu) | gpu busy %u%% %u MHz (lvl %u) | fps %u\n",
-               (u + s) * 100 / all, u * 100 / all, s * 100 / all, totM - freeM, totM, freeM, actM, inactM, wireM, compM,
-               native_gpu_dcvs[0] ? native_gpu_dcvs[4] : 0, kGpuMHz[lvl], lvl, fps);
-        if (&native_thermal_now[0]) printf("[fuxi-temp] %d %d %d %d %d %d %d %d mC | over %x %x %x\n", native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
-               native_thermal_now[3], native_thermal_now[4], native_thermal_now[5], native_thermal_now[6], native_thermal_now[7],
-               native_thermal_over[0], native_thermal_over[1], native_thermal_over[2]);   // r387
-        const auto elapsed = __atomic_exchange_n(&idleWindowNs,0,__ATOMIC_RELAXED);
-        const auto busy = __atomic_exchange_n(&idleBusyNs,0,__ATOMIC_RELAXED);
-        printf("[idle-display] on=%d gpu_ns=%llu window_ns=%llu\n",
-               (int)__atomic_load_n(&gGpuDisplayPowered,__ATOMIC_ACQUIRE),busy,elapsed);
-        printf("[idle-panel] blank=%u backlight=%d\n", __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE),native_backlight_stats[2]);
-        auto b = native_battery_stats;
-        printf("[idle-pack] %d %d %d %d %d %d %d\n",b[0],b[1],b[2],b[3],b[4],b[5],b[6]);
-        printf("[poll626] ms=%llu mode=%u cpu=%u gpu=%u\n",stamp/1000000ull,
-               __atomic_load_n(&fuxi_idle626,__ATOMIC_RELAXED),
-               __atomic_exchange_n(&fuxi_cpu_polls626,0u,__ATOMIC_RELAXED),
-               __atomic_exchange_n(&gpuPoll626,0u,__ATOMIC_RELAXED));
-        if (!(sample%5)) {
-            char row630[512]={};
-            if(armcpu_stats_row(1,row630,sizeof(row630))) printf("[idle630] %s\n",row630);
-        }
-        if (sample%5 || !showTasks) continue;
-        printf("[idle-start] %u ms=%llu\n",sample,stamp/1000000ull);
-        idle599_tasks();
-        printf("[idle-end] %u\n",sample);
-    }
-}
-void startFuxiStat() {
-    if (!bootArg("fuxi-stat", 0)) return;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(fuxiStatThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-}
 void heartbeat();
 volatile bool gHeartbeatThread;
 void heartbeatThread(void *, wait_result_t) {heartbeat();}
@@ -2191,21 +3037,34 @@ void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
+    static const char kArgHbMmio[] GP_RO_CONST = "gpu-hb-mmio";
+    const bool hbMmioAllowed = bootArg(kArgHbMmio, 0) != 0;
     for (unsigned t = 0;; t += 2) {
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+            IOSleep(200);
+            continue;
+        }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
-        if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
+        const bool userPublished = __atomic_load_n(&gGpuUserPublished, __ATOMIC_ACQUIRE) != 0u;
+        const bool gxSafe = (!userPublished || hbMmioAllowed) &&
+                            !ifpcFlag(kIfpcFlagWanted) && gxOn() && gmuAhbClean() &&
+                            native_gpu_fault_irq[0] == 0u && native_gpu_restart[1] == 0u;
+        if (gxSafe && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
             // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
             // Rows are 47 characters, so IB bases show their low 24 bits.
-            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
+            static const char kFmtHbStall[] GP_RO_CONST = "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x";
+            static const char kFmtHbStat[] GP_RO_CONST = "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x";
+            static const char kFmtHbSqe[] GP_RO_CONST = "Q br %x %08x bv %x %08x";
+            snprintf(row, sizeof row, kFmtHbStall, t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
                      gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
                      gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
             // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
             // CP_INTERRUPT_STATUS 0x823, CP_PROTECT_STATUS for BR/BV (0x824 / 0xa61) and the GPU context bank FSR (a terminated
             // translation fault does not stall the SMMU, so STATUS3 alone cannot rule one out).
             char stall[64];
-            snprintf(stall, sizeof stall, "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x", gpuRd(0x0211), gpuRd(0x0212),
+            snprintf(stall, sizeof stall, kFmtHbStat, gpuRd(0x0211), gpuRd(0x0212),
                      gpuRd(0x0213), gpuRd(0x0823), gpuRd(0x0824), gpuRd(0x0a61), gpuFsr(), gActlr, gActlrSet, gSacr);
             setRow(3, stall);
             // Row 2: each thread's SQE PC and the header of the packet it is on. a6xx_cp_hw_err_irq() reads CP_SQE_STAT_DATA after
@@ -2213,15 +3072,18 @@ void heartbeat() {
             uint32_t sqe[4];
             gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
             gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
-            snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
+            snprintf(stall, sizeof stall, kFmtHbSqe, sqe[0], sqe[1], sqe[2], sqe[3]);
             setRow(2, stall);
-        } else if (gxOn()) {
+            // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
+            // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
+        } else if (gxSafe) {
             // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.
             if (native_adreno_coherence[0]) {
                 char sample[64];
                 // C<samples> m<samples with differing values> and the first such sample (else the newest).
                 const unsigned at = native_adreno_coherence[4] ? 5 : 1;
-                snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x", native_adreno_coherence[0], native_adreno_coherence[4],
+                static const char kFmtHbCoh[] GP_RO_CONST = "C%u m%u c%x u%x v%x";
+                snprintf(sample, sizeof sample, kFmtHbCoh, native_adreno_coherence[0], native_adreno_coherence[4],
                          native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
                 setRow(2, sample);
             }
@@ -2229,17 +3091,31 @@ void heartbeat() {
             // s<CB0 FSR> G<global GFSR at +0x48>: does the GPU fault through its context after the secure-mode exit?
             const uint32_t gfsr = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
             // q<GPU interrupts handled> u<unhandled SPIs>
-            snprintf(row, sizeof row, "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu", t, gpuRd(A740_RBBM_STATUS),
+            static const char kFmtHbLive[] GP_RO_CONST = "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu";
+            snprintf(row, sizeof row, kFmtHbLive, t, gpuRd(A740_RBBM_STATUS),
                      gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
                      mem ? mem[1] : 0, info, gpuFsr(), gfsr, gIrqCount,
                      (unsigned long long)(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0));
+        } else if (native_gpu_fault_irq[0] != 0u) {
+            static const char kFmtHbFault[] GP_RO_CONST = "H%u flt#%u st=%x gx=%x ahb=%x r0=%x/%x";
+            snprintf(row, sizeof row, kFmtHbFault, t, native_gpu_fault_irq[0], native_gpu_fault_irq[1],
+                     native_gpu_fault_irq[3], native_gpu_fault_irq[5], native_gpu_fault_irq[6], native_gpu_fault_irq[7]);
+        } else if (ifpcFlag(kIfpcFlagWanted) || userPublished) {
+            uint32_t gxSt = 3u;
+            gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gxSt);
+            const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+            static const char kFmtHbIfpc[] GP_RO_CONST = "H%u ifpc gx%x f%x g%x q%u";
+            static const char kFmtHbPub[] GP_RO_CONST = "H%u pub gx%x f%x g%x q%u";
+            snprintf(row, sizeof row, ifpcFlag(kIfpcFlagWanted) ? kFmtHbIfpc : kFmtHbPub,
+                     t, gxSt, mem ? mem[1] : 0u, info, gIrqCount);
         } else {
-            snprintf(row, sizeof row, "H%u gx-off g%x", t, info);
+            static const char kFmtHbOff[] GP_RO_CONST = "H%u gx-off g%x";
+            snprintf(row, sizeof row, kFmtHbOff, t, info);
         }
         setRow(4, row);
         metalRows();
         registerExecObserver();
-        if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
+        if (!(gxSafe && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
         if (t == 4 || t == 40 || t == 120) ipiSelfTest();
         IOSleep(2000);
     }
@@ -2259,7 +3135,7 @@ void gpuOn() {
     // a6xx_gmu_set_initial_freq -> a6xx_hfi_set_freq: {ack_type 1 (blocking), freq index, bw index}. `gpu-perf=<n>` picks the
     // GPU OPP (1 = 220 MHz ... 8 = 680 MHz, default 1) and the bandwidth level that OPP's opp-peak-kBps names; the bandwidth vote is
     // also the DDR floor while the GPU is on (no GPU DCVS changes either afterwards).
-    unsigned perf = 8, bw = 1;   // fuxi round 301: 550 MHz fixed (680 hung at round 300) (was 220 MHz; runtime DCVS stays off, it froze the phone)
+    unsigned perf = 1, bw = 1;
     PE_parse_boot_argn("gpu-perf", &perf, sizeof(perf));
     perf = ShengGmuPerfVote ? ShengGmuPerfVote(perf, &bw) : 1;
     if (!ShengGmuPerfVote) bw = 1;
@@ -2269,6 +3145,10 @@ void gpuOn() {
     size_t count = 0;
     g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
     g[1] = error;
+    if (!g[0] && !error) {
+        if (!gGpuHfiLock) gGpuHfiLock = IOLockAlloc();
+        __atomic_store_n(&gGpuHfiReady, 1u, __ATOMIC_RELEASE);
+    }
     native_gpu_power_stage = 0x82;
     if (!g[0]) {
         // hw_init: a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits: request 30, ack 31, 10 ms at 100 us.
@@ -2293,9 +3173,11 @@ void gpuOn() {
         g[7] = rd(ShengGmuGpu, kGbifHalt);
     }
     // X v<vote status>/<fw error> o<ack polls, 101 = none> x<gx before>><after> c<GX GDSCR> R<RBBM_STATUS> H<GBIF_HALT>
-    if (gx) snprintf(row, sizeof row, "X v%u/%x o%u x%x>%x c%08x R%08x H%x P%u/%u", g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
+    static const char kFmtGxOn[] GP_RO_CONST = "X v%u/%x o%u x%x>%x c%08x R%08x H%x P%u/%u";
+    static const char kFmtGxOff[] GP_RO_CONST = "X v%u/%x o%u x%x>%x c%08x gx-off P%u/%u";
+    if (gx) snprintf(row, sizeof row, kFmtGxOn, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
                       native_gpu_perf_vote[0], native_gpu_perf_vote[1]);
-    else snprintf(row, sizeof row, "X v%u/%x o%u x%x>%x c%08x gx-off P%u/%u", g[0], g[1], g[2], g[3], g[4], g[5],
+    else snprintf(row, sizeof row, kFmtGxOff, g[0], g[1], g[2], g[3], g[4], g[5],
                    native_gpu_perf_vote[0], native_gpu_perf_vote[1]);
     setRow(5, row);
     native_gpu_power_stage = gx ? 0x87 : 0x8f;
@@ -2350,7 +3232,7 @@ void gmuColdStart(const gpb_result &r) {
     d.io.barrier(d.io.cookie);
     uint32_t before[4], after[4];
     readGmuState(before);
-    const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
+    static const ShengGmuStartupLimits limits GP_RO_CONST = {1000, 100, 50000, 2000000};
     setRow(7, "S running");
     native_gpu_power_stage = 0x72;
     const ShengGmuStatus status = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
@@ -2359,20 +3241,23 @@ void gmuColdStart(const gpb_result &r) {
     const ShengGmuResult &l = gColdResult.load;
     const AdrenoHfiStartupResult &p = gColdResult.protocol;
     // GPU1: state before > after (SYSRESET/TCM_RET/RSC busy/HFI status); running firmware reads 0/1/0/1
-    snprintf(row, sizeof row, "GPU m7 G%x/%x/%x/%x>G%x/%x/%x/%x", before[0], before[1], before[2], before[3], after[0],
+    static const char kFmtM7[] GP_RO_CONST = "GPU m7 G%x/%x/%x/%x>G%x/%x/%x/%x";
+    static const char kFmtProt[] GP_RO_CONST = "P%u g%u k%x e%x t%u n%u %llums s%u h%x r%x";
+    static const char kFmtLoad[] GP_RO_CONST = "S%u ph%u h%u f%x H%x r%u%u a%x c%x v%u";
+    snprintf(row, sizeof row, kFmtM7, before[0], before[1], before[2], before[3], after[0],
              after[1], after[2], after[3]);
     setRow(4, row);
     // GPU3: P<protocol status> g<stage> k<acknowledged stage mask> e<firmware error> t<transport> n<published commands>
     //   <elapsed ms> s<skipped response packets> h<first skipped header> r<its return header> (int-013: P8 t6 on the
     //   first reply, which the old exact-header match rejected)
     const AdrenoHfi &q = gColdDevice.hfi;
-    snprintf(row, sizeof row, "P%u g%u k%x e%x t%u n%u %llums s%u h%x r%x", gColdResult.protocol_status, p.stage,
+    snprintf(row, sizeof row, kFmtProt, gColdResult.protocol_status, p.stage,
              p.acknowledged_stages, p.firmware_error, p.transport_status, p.published_commands,
              static_cast<unsigned long long>(p.elapsed_us / 1000), q.skipped, q.skipped_header, q.skipped_ret);
     setRow(6, row);
     // GPU4: S<ShengGmuStatus> ph<load phase> h<hash ok> f<FW_INIT_RESULT> H<HFI status> r<FW ready>/<HFI ready>
     //   a<AO fault status> c<GMU2HOST info> v<reset verified>
-    snprintf(row, sizeof row, "S%u ph%u h%u f%x H%x r%u%u a%x c%x v%u", status, l.phase, l.complete_hash_verified,
+    snprintf(row, sizeof row, kFmtLoad, status, l.phase, l.complete_hash_verified,
              l.firmware_init_result, l.hfi_status, l.firmware_ready_observed, l.hfi_ready_observed, l.ao_fault_status,
              l.cm3_fault_status, l.reset_verified);
     setRow(7, row);
@@ -2388,8 +3273,10 @@ void gmuPrerequisites(const gpb_result &r) {
     gpb_read_gmu_clocks(&io, &scratch, &k);
     // K p<PLL1 MODE> o<OPMODE> l<L_VAL> g<gmu root off><cfg> h<hub root off><cfg>
     //   b<cx_gmu><cxo><hub_cx_int><demet><gcc axi><gcc memnoc> v<GPLL0 vote bits 15/16>
+    static const char kFmtClk[] GP_RO_CONST = "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x";
+    static const char kFmtClkOn[] GP_RO_CONST = "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x";
     if (!k.done) snprintf(row, sizeof row, "K skip");
-    else snprintf(row, sizeof row, "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x", k.pll1_mode, k.pll1_opmode,
+    else snprintf(row, sizeof row, kFmtClk, k.pll1_mode, k.pll1_opmode,
                   k.pll1_l, k.gmu_cmd >> 31, k.gmu_cfg & 0x7ff, k.hub_cmd >> 31, k.hub_cfg & 0x7ff,
                   gpb_branch_digit(k.cx_gmu), gpb_branch_digit(k.cxo), gpb_branch_digit(k.hub_cx_int),
                   gpb_branch_digit(k.demet), gpb_branch_digit(k.axi), gpb_branch_digit(k.memnoc), (k.gpll0_vote >> 15) & 3);
@@ -2400,12 +3287,12 @@ void gmuPrerequisites(const gpb_result &r) {
         native_gpu_power_stage = 0x61;
         gpb_gmu_clock_on &o = native_gpu_gmu_clock_on;
         gpb_gmu_clocks_on(&io, &scratch, &k, &o);
-        snprintf(row, sizeof row, "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x", o.step, o.failed, o.lock_polls, o.hub_polls,
+        snprintf(row, sizeof row, kFmtClkOn, o.step, o.failed, o.lock_polls, o.hub_polls,
                  o.gmu_polls, o.pll1_mode, o.pll1_opmode, o.hub_cfg & 0x7ff, o.gmu_cfg & 0x7ff);
         setRow(5, row);
         gpb_gmu_clocks after;
         gpb_read_gmu_clocks(&io, &scratch, &after);
-        snprintf(row, sizeof row, "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x", after.pll1_mode, after.pll1_opmode,
+        snprintf(row, sizeof row, kFmtClk, after.pll1_mode, after.pll1_opmode,
                  after.pll1_l, after.gmu_cmd >> 31, after.gmu_cfg & 0x7ff, after.hub_cmd >> 31, after.hub_cfg & 0x7ff,
                  gpb_branch_digit(after.cx_gmu), gpb_branch_digit(after.cxo), gpb_branch_digit(after.hub_cx_int),
                  gpb_branch_digit(after.demet), gpb_branch_digit(after.axi), gpb_branch_digit(after.memnoc),
@@ -2427,11 +3314,36 @@ void gmuPrerequisites(const gpb_result &r) {
         memcpy(&version, gCmdDb, 4);
         memcpy(&magic, gCmdDb + 4, 4);
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
+            static const char kArgGpuAcd[] GP_RO_CONST = "gpu-acd";
+            static const char kArgGpuIfpc[] GP_RO_CONST = "gpu-ifpc";
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
-            gVoteInputs.enable_acd = 1;   // fuxi r309: ACD on (the OPPs carry qcom,opp-acd-level; 475 MHz and up hung without it)
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
-            if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
+            if (parse == ShengGmuDbSuccess) {
+                // Linux a6xx_gmu.c (a6xx_gmu_rpmh_acd_init): notify AOSS over QMP before enabling GMU ACD.
+                // Default ON; fail closed to acd=0 if AOSS QMP fails so GMU never runs ACD without AOSS droop setup.
+                bool acdWanted = bootArg(kArgGpuAcd, 1) != 0;
+                if (acdWanted) {
+                    const int qmpRc = &fuxi_adsp_qmp_send
+                        ? fuxi_adsp_qmp_send("{class: gpu, res: acd, val: 1}")
+                        : -38;
+                    if (qmpRc == 0) {
+                        printf("[fuxi-gpu] aoss qmp acd=1 ok\n");
+                    } else {
+                        printf("[fuxi-gpu] aoss qmp acd=1 failed rc=%d -> acd disabled\n", qmpRc);
+                        acdWanted = false;
+                    }
+                }
+                gVoteInputs.enable_acd = acdWanted ? 1u : 0u;
+                // Unify IFPC eligibility gate once here so GMU HFI feature enable matches gpuStart() arming.
+                const bool ifpcWanted = bootArg(kArgGpuIfpc, 1) != 0 &&
+                                        bootArg("gpu-preempt", 1) != 0 &&
+                                        bootArg("gpu-perf", 0) != 1;
+                ifpcSetFlag(kIfpcFlagWanted, ifpcWanted);
+                gVoteInputs.enable_ifpc = ifpcWanted ? 1u : 0u;
+                native_gpu_ifpc[0] = ifpcWanted ? 1u : 0u;
+                build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
+            }
         } else parse = 8;
     }
     // GMU state words, only with the GMU clock and the GPUCC AHB clock already running (nothing here enables them).
@@ -2492,7 +3404,11 @@ void probeThread(void *, wait_result_t) {
     PE_parse_boot_argn("gpu-power", &mode, sizeof mode);
     {unsigned us = 0; if (PE_parse_boot_argn("gpu-pause-us", &us, sizeof us) && us >= 20 && us <= 100000) gPauseUs = us;}
     if (mode > 9) mode = 9;
-    {unsigned delayMs = 0; PE_parse_boot_argn("gpu-delay-ms", &delayMs, sizeof delayMs); if (delayMs) IOSleep(delayMs);}
+    {
+        unsigned delayMs = 0;
+        PE_parse_boot_argn("gpu-delay-ms", &delayMs, sizeof delayMs);
+        if (delayMs) IOSleep(delayMs);
+    }
     native_gpu_power_stage = 1;
     unsigned have = 0;
     for (unsigned w = 0; w < 5; ++w) {
@@ -2516,11 +3432,6 @@ void probeThread(void *, wait_result_t) {
         gmuPrerequisites(native_gpu_power_result);
     native_gpu_probe_done = 1;
 }
-}
-
-extern "C" void fuxi_gpu_display_power(bool on) {
-    __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gGpuWakeEv);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {
