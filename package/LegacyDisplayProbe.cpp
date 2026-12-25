@@ -478,10 +478,11 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
         PE_Video anchorVideo = {};
         if (!PE_current_console(&anchorVideo) && anchorVideo.v_depth == 32 &&
             anchorVideo.v_rowBytes <= 65536 &&
-            anchorVideo.v_width == width && anchorVideo.v_height == height &&
+            anchorVideo.v_width && anchorVideo.v_height &&
             anchorVideo.v_baseAddr == mapping->getPhysicalAddress() && !anchorVideo.v_rotate) {
             mapping->retain();
-            if (boot_progress_pulse_anchor(mapping->getVirtualAddress(), mapping->getLength(), width, height,
+            if (boot_progress_pulse_anchor(mapping->getVirtualAddress(), mapping->getLength(),
+                                           (uint32_t)anchorVideo.v_width, (uint32_t)anchorVideo.v_height,
                                            (unsigned)anchorVideo.v_rowBytes))
                 diagnosticAnchorMapping = mapping;
             else
@@ -491,17 +492,17 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     if (!usbScreenshotMapping) {
         PE_Video shotVideo = {};
         if (!PE_current_console(&shotVideo) && shotVideo.v_depth == 32 &&
-            shotVideo.v_rowBytes >= (uint64_t)width * 4 && shotVideo.v_rowBytes <= 65536 &&
-            shotVideo.v_width == width && shotVideo.v_height == height &&
+            shotVideo.v_width && shotVideo.v_height &&
+            shotVideo.v_rowBytes >= (uint64_t)shotVideo.v_width * 4 && shotVideo.v_rowBytes <= 65536 &&
             shotVideo.v_baseAddr == mapping->getPhysicalAddress() && !shotVideo.v_rotate) {
             struct qcom_usb_framebuffer fb = {};
             fb.pixels = reinterpret_cast<const volatile uint8_t *>(mapping->getVirtualAddress());
             fb.bytes = mapping->getLength();
-            fb.width = width;
-            fb.height = height;
+            fb.width = (uint32_t)shotVideo.v_width;
+            fb.height = (uint32_t)shotVideo.v_height;
             fb.stride = (uint32_t)shotVideo.v_rowBytes;
             fb.format = QCOM_USB_BGRA8888;
-            const size_t rgbBytes = (size_t)width * (size_t)height * 3u;
+            const size_t rgbBytes = (size_t)fb.width * (size_t)fb.height * 3u;
             IOBufferMemoryDescriptor *shotBuf =
                 IOBufferMemoryDescriptor::withCapacity(rgbBytes, kIODirectionInOut);
             if (shotBuf && shotBuf->getBytesNoCopy()) {
@@ -535,7 +536,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
     PE_Video video = {};
     if (enabled < 1 || enabled > 3 || phase != 4 || unitScaleChosen || PE_current_console(&video) ||
-        video.v_width != width || video.v_height != height || video.v_rotate ||
+        !video.v_width || !video.v_height || !width || !height || video.v_rotate ||
         mapping->getPhysicalAddress() != video.v_baseAddr) return false;
     unitScaleChosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!unitScaleChosen || !publishOrMatchWord(unitScaleChosen, "display-scale", enabled, unitScaleAdded) ||

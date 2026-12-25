@@ -7,6 +7,7 @@
 //   4  start sensing, arm TLMM GPIO 25 falling-edge IRQ (GIC SPI 32+208), drain FIFO, publish contacts to NativeHidInput
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <string.h>
@@ -49,8 +50,136 @@ extern volatile uint32_t native_touch_edge_stats[4];
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
 extern int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
+extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_legacy_formats[10];
+extern volatile int32_t native_dpu9_stats[8];
+extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint64_t native_legacy_c2_stats[8];
+extern volatile uint32_t native_legacy_swap_validation_calls;
+extern volatile uint32_t native_legacy_swap_accepted_count;
+extern volatile uint32_t native_legacy_swap_rejected_count;
+extern volatile uint32_t native_legacy_swap_validation_reason;
+extern bool native_adreno_both_rings_fences(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+extern void fuxi_hid_send_wake_pulse(void);
 volatile uint32_t fuxi_ttw_enabled = 1;
 volatile uint32_t fuxi_rtw_enabled = 1;
+}
+
+namespace {
+struct TtwState {
+    uint32_t asleep;
+    uint32_t downActive;
+    uint32_t tapCount;
+    uint32_t wakePulses;
+    int32_t downX, downY;
+    int32_t tap1X, tap1Y;
+    uint64_t sleepNs;
+    uint64_t downNs;
+    uint64_t tap1Ns;
+    uint64_t lastWakeNs;
+};
+static TtwState gTtw;
+static IOSimpleLock *gTtwLock = nullptr;
+
+static uint64_t ttwNowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+static IOSimpleLock *ttwEnsureLock() {
+    IOSimpleLock *lk = __atomic_load_n(&gTtwLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOSimpleLock *fresh = IOSimpleLockAlloc();
+    if (!fresh) return nullptr;
+    IOSimpleLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gTtwLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOSimpleLockFree(fresh);
+    return expected;
+}
+static bool ttwOnTouch(uint32_t prevContacts, uint32_t n, int32_t x, int32_t y, uint32_t *outWakeCount, bool *outSuppress) {
+    *outWakeCount = 0;
+    *outSuppress = false;
+    IOSimpleLock *lk = ttwEnsureLock();
+    if (!lk) return false;
+    const uint64_t now = ttwNowNs();
+    const bool enabled = (__atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE) != 0);
+    bool doWake = false;
+    const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(lk);
+    if (gTtw.asleep) {
+        *outSuppress = true;
+        if (enabled && (now >= gTtw.sleepNs + 250000000ull) && (now >= gTtw.lastWakeNs + 1000000000ull)) {
+            if (prevContacts == 0 && n == 1) {
+                gTtw.downActive = 1;
+                gTtw.downX = x;
+                gTtw.downY = y;
+                gTtw.downNs = now;
+            } else if (n > 1) {
+                gTtw.downActive = 0;
+                gTtw.tapCount = 0;
+            } else if (n == 0 && gTtw.downActive) {
+                gTtw.downActive = 0;
+                const int32_t dx = x - gTtw.downX;
+                const int32_t dy = y - gTtw.downY;
+                const int32_t adx = dx < 0 ? -dx : dx;
+                const int32_t ady = dy < 0 ? -dy : dy;
+                if ((now - gTtw.downNs) <= 400000000ull && adx <= 1500 && ady <= 1500) {
+                    if (gTtw.tapCount == 1 && (now - gTtw.tap1Ns) <= 500000000ull) {
+                        const int32_t tdx = gTtw.downX - gTtw.tap1X;
+                        const int32_t tdy = gTtw.downY - gTtw.tap1Y;
+                        const int32_t atdx = tdx < 0 ? -tdx : tdx;
+                        const int32_t atdy = tdy < 0 ? -tdy : tdy;
+                        if (atdx <= 2000 && atdy <= 2000) {
+                            gTtw.tapCount = 0;
+                            gTtw.asleep = 0;
+                            gTtw.lastWakeNs = now;
+                            gTtw.wakePulses++;
+                            *outWakeCount = gTtw.wakePulses;
+                            doWake = true;
+                        } else {
+                            gTtw.tapCount = 1;
+                            gTtw.tap1X = gTtw.downX;
+                            gTtw.tap1Y = gTtw.downY;
+                            gTtw.tap1Ns = now;
+                        }
+                    } else {
+                        gTtw.tapCount = 1;
+                        gTtw.tap1X = gTtw.downX;
+                        gTtw.tap1Y = gTtw.downY;
+                        gTtw.tap1Ns = now;
+                    }
+                } else {
+                    gTtw.tapCount = 0;
+                }
+            }
+        }
+    }
+    IOSimpleLockUnlockEnableInterrupt(lk, ist);
+    return doWake;
+}
+}  // namespace
+
+extern "C" void fuxi_touch_display_power(bool on) {
+    IOSimpleLock *lk = ttwEnsureLock();
+    if (!lk) return;
+    const uint64_t now = ttwNowNs();
+    const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(lk);
+    if (on) {
+        gTtw.asleep = 0;
+        gTtw.downActive = 0;
+        gTtw.tapCount = 0;
+    } else if (!gTtw.asleep) {
+        gTtw.asleep = 1;
+        gTtw.downActive = 0;
+        gTtw.tapCount = 0;
+        gTtw.sleepNs = now;
+    }
+    IOSimpleLockUnlockEnableInterrupt(lk, ist);
+    printf("[fuxi-touch] display_power=%u ttw=%u\n", on ? 1u : 0u, __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE));
+}
+
+extern "C" {
 }
 
 namespace {
@@ -389,6 +518,26 @@ static void gestureThread(void *, wait_result_t) {
             }
             continue;
         }
+        if (x0 == 0x7ff5) {
+            const volatile uint32_t *d = native_legacy_direct;
+            const volatile uint32_t *f = native_legacy_formats;
+            const volatile int32_t *s = native_dpu9_stats;
+            const volatile uint32_t *sw = native_legacy_swapstat;
+            uint32_t r0s = 0, r0h = 0, r1s = 0, r1h = 0;
+            const bool haveGpu = native_adreno_both_rings_fences(&r0s, &r0h, &r1s, &r1h);
+            printf("[fuxi-dpu-probe] flips=%u map=%u fail=%u late=%u drop=%u fb=%u boot=%u fence=%u(to=%u slow=%u) | dpu9=%d/%d/%d/%d/%d/%d/%d/%d | fmt=%u/%u/%u/rej=%u(0x%x)/dir=%u\n",
+                   d[0], d[1], d[2], d[3], d[6], d[7], d[8], d[9], d[12], d[13],
+                   (int)s[0], (int)s[1], (int)s[2], (int)s[3], (int)s[4], (int)s[5], (int)s[6], (int)s[7],
+                   f[0], f[1], f[2], f[3], f[4], f[5]);
+            printf("[fuxi-gpu-probe] have=%u r0=%u/%u r1=%u/%u | sw=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u maxd=%u | val=%u(acc=%u rej=%u why=%u) | c2=%llu/%llu/%llu/%llu\n",
+                   haveGpu ? 1u : 0u, r0s, r0h, r1s, r1h,
+                   sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7], sw[8], sw[9], sw[10], sw[11], sw[15],
+                   native_legacy_swap_validation_calls, native_legacy_swap_accepted_count,
+                   native_legacy_swap_rejected_count, native_legacy_swap_validation_reason,
+                   (unsigned long long)native_legacy_c2_stats[0], (unsigned long long)native_legacy_c2_stats[1],
+                   (unsigned long long)native_legacy_c2_stats[2], (unsigned long long)native_legacy_c2_stats[3]);
+            continue;
+        }
         if (x0 == 0x7ff6) {
             __atomic_store_n(&fuxi_ttw_enabled, (uint32_t)(y0 ? 1 : 0), __ATOMIC_RELEASE);
             __atomic_store_n(&fuxi_rtw_enabled, (uint32_t)(x1 ? 1 : 0), __ATOMIC_RELEASE);
@@ -674,7 +823,17 @@ static bool drain(Session &s) {
                 native_touch_contacts = n;
                 if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
                 native_touch_frames = native_touch_frames + 1;
-                publish(s, n, pts);
+                uint32_t ttwWakeNum = 0;
+                bool ttwSuppress = false;
+                const bool ttwWake = ttwOnTouch(prevContacts, n, native_touch_last_x, native_touch_last_y, &ttwWakeNum, &ttwSuppress);
+                if (ttwWake) {
+                    printf("[fuxi-touch] double-tap wake #%u at raw=(%d,%d)\n", ttwWakeNum, native_touch_last_x, native_touch_last_y);
+                    if (&fuxi_cpufreq_touch_wake) fuxi_cpufreq_touch_wake();
+                    if (&fuxi_gpu_touch_wake) fuxi_gpu_touch_wake();
+                    fuxi_hid_send_wake_pulse();
+                } else if (!ttwSuppress) {
+                    publish(s, n, pts);
+                }
                 if ((n != prevContacts) && (s.loggedEvents < 16 || (n >= 2 && s.loggedEvents < 32))) {
                     ++s.loggedEvents;
                     printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
@@ -802,6 +961,7 @@ extern "C" void fuxi_touch_sleep_quiesce(void) {
 }
 
 extern "C" void native_touch_probe(void) {
+    (void)ttwEnsureLock();
     unsigned stage = 0;
     if (!PE_parse_boot_argn("fuxi-touch", &stage, sizeof stage) || stage < 1 || native_touch_stage_req) return;
     if (stage > 4) stage = 4;

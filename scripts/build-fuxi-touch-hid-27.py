@@ -513,37 +513,38 @@ def main():
     bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
     adsp_objects.append(OUT / 'AdspFirmware.o')
-    # Baseband (SM8550 MPSS + IPA v5.5 + iOS 27 CommCenter/Mav25 bridge from yigezhong011-ops/ios-fuxi + DSDS).
-    bb_dir = pkg / 'baseband'
-    FUXI_MODEM_CONST_TO_DATA = {
-        'FuxiModemProbe', 'FuxiModemRmtfs', 'FuxiModemTftp', 'ModemGlink', 'modem_qrtr',
-        'fuxi_modem', 'fuxi_ipa', 'FuxiModemFirmware', 'FuxiRpmhCorner', 'FuxiModemStubs', 'coachz_baseband',
-    }
-    def modem_const_to_data(stem, obj):
-        if stem in FUXI_MODEM_CONST_TO_DATA:
-            tmp = Path(str(obj) + '.r.o')
-            run(['xcrun', 'ld', '-r', '-arch', 'arm64e',
-                 '-rename_section', '__DATA', '__const', '__DATA', '__data', str(obj), '-o', str(tmp)])
-            tmp.replace(obj)
-    plat_dir = ROOT / 'kits/Sm8550Platform'
-    modem_inc = ['-I', bb_dir, '-I', pkg, '-I', plat_dir, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-Wno-error', '-w']
-    for src_name in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp', 'coachz_baseband.cpp'):
-        src_p = bb_dir / src_name
-        dst = OUT / ('bb_' + src_p.stem + '.o')
-        compile_from_record(cxx_rec, src_p, dst, extra=modem_inc, is_cpp=True)
-        modem_const_to_data(src_p.stem, dst)
-        if src_p.stem == 'coachz_baseband':
-            late = OUT / 'bb_coachz_baseband.late.o'
+    # Pure-kernel QcomSdx70Baseband (UniXNU/QcomSdx70Baseband PR #23: SDX70 MPSS + IPA v5.5 + CommCenter + DSDS) + ModemProbe.
+    sdx70_dir = Path('/Users/kerfand/UniXNU-Fuxi-iOS27/work/QcomSdx70Baseband')
+    require((sdx70_dir / 'transport/QcomSdx70Mpss.cpp').is_file(), f'missing {sdx70_dir}/transport/QcomSdx70Mpss.cpp')
+    bb_out = OUT / 'qcom-sdx70-baseband'
+    bb_out.mkdir(parents=True, exist_ok=True)
+    bb_inc = [
+        '-DCBS_CHIP_ID=0x001F30E1u',
+        '-I', sdx70_dir / 'include', '-I', sdx70_dir / 'transport',
+        '-I', sdx70_dir / 'ipa', '-I', sdx70_dir / 'commcenter', '-I', sdx70_dir / 'ims',
+        '-I', pkg, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-Wno-error', '-w',
+    ]
+    for src_p, stem, is_late in (
+        (sdx70_dir / 'transport/QcomSdx70Mpss.cpp', 'QcomSdx70Mpss', False),
+        (sdx70_dir / 'commcenter/coachz_baseband.cpp', 'coachz_baseband', True),
+        (pkg / 'ModemProbe.cpp', 'ModemProbe', False),
+    ):
+        dst = bb_out / (stem + '.o')
+        compile_from_record(cxx_rec, src_p, dst, extra=bb_inc, is_cpp=True)
+        if is_late:
+            late = bb_out / (stem + '.late.o')
             run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-                 '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp', dst, late])
+                 f'--globalize-symbol=__GLOBAL__sub_I_{src_p.name}', dst, late])
             dst = late
         adsp_objects.append(dst)
-    for src_name in ('ModemGlink.c', 'modem_qrtr.c', 'fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'FuxiModemStubs.c'):
-        src_p = bb_dir / src_name
-        dst = OUT / ('bb_' + src_p.stem + '.o')
-        rec = bsd_rec if src_name in ('fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c') else c_rec
-        compile_from_record(rec, src_p, dst, extra=modem_inc, is_cpp=False)
-        modem_const_to_data(src_p.stem, dst)
+    for src_p in (
+        sdx70_dir / 'transport/QcomQrtr.c',
+        sdx70_dir / 'transport/QcomRmtfs.c',
+        sdx70_dir / 'transport/QcomTftp.c',
+        sdx70_dir / 'ipa/QcomIpaSmmu.c',
+    ):
+        dst = bb_out / ('sdx70_' + src_p.stem + '.o')
+        compile_from_record(c_rec, src_p, dst, extra=[*bb_inc, '-DKERNEL=1'], is_cpp=False)
         adsp_objects.append(dst)
     # fuxi r351: the SSC sensors manager (scyx2611/fuxi-ios fuxi_sensors.c) goes through the VFS and the BSD headers as well
     compile_from_record(bsd_rec, pkg / 'fuxi_sensors.c', OUT / 'fuxi_sensors.o', extra=adsp_inc + ['-Oz'], is_cpp=False)
@@ -576,6 +577,7 @@ def main():
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_FuxiAppleH16CamIn.cpp',
          cam_out / 'FuxiAppleH16CamIn.o', cam_out / 'FuxiAppleH16CamIn.late.o'])
+    compile_from_record(cxx_rec, pkg / 'FuxiMmRails.cpp', cam_out / 'FuxiMmRails.o', extra=cam_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'CameraProbe.cpp', cam_out / 'CameraProbe.o', extra=cam_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', extra=cam_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -584,6 +586,7 @@ def main():
         *cam_objects,
         cam_out / 'QcomCameraDarwin.o',
         cam_out / 'FuxiAppleH16CamIn.late.o',
+        cam_out / 'FuxiMmRails.o',
         cam_out / 'CameraProbe.o',
         OUT / 'FuxiCameraService.late.o',
     ]

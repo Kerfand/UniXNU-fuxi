@@ -39,8 +39,7 @@ for source in sources:
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    opt = '-O3' if source.name == 'QcomCamIsp.c' else '-Oz'
-    cmd += [opt, '-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only'] + ['-I' + str(d) for d in includes]
+    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only'] + ['-I' + str(d) for d in includes]
     (out / (source.stem + '.command.json')).write_text(json.dumps(cmd, indent=2) + '\n')
     result = subprocess.run(cmd, cwd=recipe['directory'], text=True, capture_output=True)
     (out / (source.stem + '.log')).write_text(result.stdout + result.stderr)

@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* PMIC GLINK battery manager codec & snapshot mapping for Xiaomi 13 (fuxi, SM8550). */
+/* The battery manager the audio DSP runs (PMIC GLINK, channel "PMIC_RTR_ADSP_APPS"): messages start with a 12-byte header (owner, type,
+ * opcode); a property read is a request {battery 0, property, 0} answered by {property, value, result}; the DSP also sends notifications
+ * when something changed. This is the message codec, the refresh cycle (one request in flight, the next one only when it is answered
+ * or the owner's timer gives up on it) and the mapping to what iOS reads from a power source. No I/O, no waits: the owner sends the
+ * bytes and feeds back what arrives. Charging itself stays with the DSP firmware; settings written here are keyboard attachment and the USB input current
+ * limit on a computer's port, which the firmware keeps low until the host side asks for more (as a USB device stack does once the
+ * port configured it). */
 #ifndef SHENG_BATTMGR_H
 #define SHENG_BATTMGR_H
 #include <stdint.h>
@@ -7,144 +13,87 @@
 extern "C" {
 #endif
 
-#define SHENG_BATTMGR_OWNER 32778u
+#define SHENG_BATTMGR_OWNER 32778u  /* the battery manager; 32779 is the USB-C port manager on the same channel */
 #define SHENG_BATTMGR_TYPE_REQUEST 1u
 #define SHENG_BATTMGR_TYPE_NOTIFY 2u
 #define SHENG_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define SHENG_BATTMGR_OP_NOTIFICATION 0x07u
 #define SHENG_BATTMGR_OP_BATTERY_GET 0x30u
-#define SHENG_BATTMGR_OP_BATTERY_SET 0x31u
 #define SHENG_BATTMGR_OP_USB_GET 0x32u
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
-#define SHENG_BATTMGR_OP_WLS_GET 0x34u
-#define SHENG_BATTMGR_OP_BOARD_GET 0x50u
+#define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
-#define SHENG_BATTMGR_PROP_THERMAL_LEVEL 10u
-#define SHENG_BATTMGR_PROP_THERMAL_FCC_LIMIT 11u /* ADSP thermal_fcc_ua ceiling (uA), NOT level count */
-#define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX SHENG_BATTMGR_PROP_THERMAL_FCC_LIMIT
-#define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u
-#define SHENG_BATTMGR_FCC_MIN_UA 300000u
-#define SHENG_BATTMGR_FCC_DEFAULT_UA 12200000u /* Xiaomi 13 67 W MiPPS max FCC */
-#define SHENG_BATTMGR_SHUTDOWN_MV 3150         /* Official MiCode fuxi shutdown-voltage */
-#define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u  /* Official fuxi num_thermal_levels = 16 (0..15) */
-#define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
-#define SHENG_BATTMGR_WLS_THERMAL_LEVEL 0x47u  /* XM_PROP_WLSCHARGE_CONTROL_LIMIT (0..15) */
-#define SHENG_BATTMGR_SMART_CHG 0x70u
-#define SHENG_SMART_CHG_NAV_ENABLE 0x03u
-#define SHENG_SMART_CHG_NAV_DISABLE 0x02u
-#define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
-#define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
-#define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
-#define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
-#define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
-#define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
-#define SHENG_AC_DEBOUNCE_STEP_MS 500u
-#define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
-#define SHENG_AC_DEBOUNCE_CONFIRMS 2u
 
+/* The fields one refresh reads, in order (at most 32: valid has a bit per field). */
 enum {
-    BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge,
-    BmUsbOnline, BmUsbType, BmUsbVoltage, BmUsbCurrent,
-    BmWlsOnline, BmWlsVoltage, BmWlsCurrent, BmWlsMax,
-    BmTimeToEmpty, BmTimeToFull, BmGauge1Remaining, BmGauge1Full, BmFull, BmDesign,
+    BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge, BmUsbOnline, BmUsbType, BmUsbVoltage,
+    BmUsbCurrent, BmTimeToEmpty, BmTimeToFull, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmFull, BmDesign,
     BmCycles,
-    BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent,
-    BmRealType, BmPowerMax, BmPdVerified, BmAuthentic, BmInputSuspend, BmSmartChg,
-    BmHealth, BmSoh, BmThermalLevelMax, BmFields
+    /* the charger's state: port type as charger detection saw it, input current limit and the most the port offers (uA), charge type,
+     * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
+     * authentication of both cells, input suspended */
+    BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmFields
 };
 
 typedef struct {
     int32_t value[BmFields];
-    uint64_t valid;
-    uint64_t charge_known;
+    uint32_t valid;               /* bit per field in the latest refresh */
+    uint32_t charge_known;        /* last successful status/USB-online readings survive transient errors */
     uint8_t cursor, in_flight, enabled, slow_due;
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
-    uint32_t refresh_wanted;
-    int last_timeout;
+    uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
+    int last_timeout;             /* the field the last timeout skipped, -1 none */
+    /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's; the port type the
+     * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
+     * (the firmware's, or -60 timed out) */
     uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
-    uint8_t charge_limit_pct;
-    uint8_t charge_suspended_by_us;
-    uint8_t charge_limit_faulted;
-    uint8_t smart_chg_mode;
-    uint8_t smart_chg_applied_pct;
-    uint8_t smart_chg_clear_stage;
-    int8_t suspend_wanted, suspend_acked, suspend_in_flight;
-    uint8_t suspend_tries, suspend_verify_pending;
-    uint32_t suspend_in_flight_val;
-    uint32_t suspend_sets;
-    int32_t suspend_result;
-    int8_t thermal_wanted, thermal_acked, thermal_in_flight;
-    uint8_t thermal_tries;
-    uint32_t thermal_sets;
-    int32_t thermal_result;
-    int8_t wls_thermal_wanted, wls_thermal_acked, wls_thermal_in_flight;
-    uint8_t wls_thermal_tries;
-    uint32_t wls_thermal_sets;
-    int32_t wls_thermal_result;
-    uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
-    uint8_t fcc_tries;
-    uint32_t fcc_sets;
-    int32_t fcc_result;
+    int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
+    uint8_t keyboard_tries;
+    uint32_t keyboard_sets;
+    int32_t keyboard_result;
 } ShengBattmgr;
 
+/* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
+ * board's two fuel gauges (remaining over full, both summed) when they answer, else from the battery's capacity property; the board
+ * reports the current with discharge positive, the power source with charge positive. */
 typedef struct {
-    int present, external, usb_online, wireless, charging, charge_inhibited, fully_charged, warn, critical;
-    int percent;
-    int charge_known;
-    int external_known, status_known;
-    int voltage_mv, current_ma;
-    int temperature, temperature_valid;
+    int present, external, charging, fully_charged, critical;
+    int percent;                  /* 0..100 */
+    int charge_known;             /* percent comes from a reading, not a default */
+    int external_known, status_known; /* unknown charger state must not publish a disconnect */
+    int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
+    int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
     int raw_mah, full_mah, design_mah, cycles;
-    int time_to_empty_min, time_to_full_min;
-    uint32_t adapter_family;
+    int time_to_empty_min, time_to_full_min;  /* -1 unknown */
+    uint32_t adapter_family;      /* kIOPSFamilyCode value, 0 when no adapter */
     int adapter_mv, adapter_ma, adapter_watts;
-    int health, health_valid;
-    int soh;
-    int max_capacity_percent;
-    int health_good;
 } ShengBatterySnapshot;
 
-typedef struct {
-    int8_t effective;
-    uint8_t confirms;
-    uint8_t drop_pending;
-    uint64_t drop_start_ms;
-    uint64_t last_confirm_ms;
-} ShengAcDebounce;
-
-enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
-void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
-uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
-void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
-void sheng_battmgr_set_wls_thermal_level(ShengBattmgr *b, int level);
-void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
-int sheng_battmgr_busy(const ShengBattmgr *b);
+/* Queue the latest cover state. Calls are serialized by the battery work loop. */
+void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
+/* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
+/* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow);
+/* The next request: the latest keyboard state, a due input current limit, or the running cycle's next field; 0 when nothing is to be
+ * sent now (one in flight, or nothing due). */
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES]);
+/* The owner's request timer ran out: the field is skipped (a limit set counts as tried). */
 void sheng_battmgr_timeout(ShengBattmgr *b);
+/* A message from the channel; returns one of the Bm* results. */
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length);
+/* The power source values from the fields read so far. */
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
-
-int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah);
-const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
-
-void sheng_battmgr_ac_debounce_init(ShengAcDebounce *d);
-int sheng_battmgr_ac_debounce(ShengAcDebounce *d, int external_known, int raw_external,
-                              int ucsi_disconnected, uint64_t now_ms, int *effective_out);
-
-enum {BmPowerSame = 0, BmPowerConnected = 1, BmPowerDisconnected = 2};
-int sheng_battmgr_power_change(int *last_external, int external_known, int external);
-int sheng_battmgr_root_ac_sync(int *root_ac_sent, int external_known, int external, int has_root);
-int sheng_battmgr_should_request_user_active(int power_change, int wake_on_ac, int panel_off);
 
 #ifdef __cplusplus
 }

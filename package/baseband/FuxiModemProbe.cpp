@@ -305,10 +305,14 @@ struct Owner {
 
 /* fuxi 2026-11-26: on the heap, not in __bss (8.5 KB): the iOS 17 fileset's kernel __DATA has to end ahead of the retained kext
  * data. Owner is zero-initialised static storage (no constructor runs for it), so a zeroed allocation is the same object. */
+static Owner *gOwnerPtr;
 Owner *ownerStorage()
 {
-    static Owner *owner;
-    if (!owner) owner = static_cast<Owner *>(IOMallocZero(sizeof(Owner)));
+    Owner *owner = __atomic_load_n(&gOwnerPtr, __ATOMIC_ACQUIRE);
+    if (!owner) {
+        owner = static_cast<Owner *>(IOMallocZero(sizeof(Owner)));
+        __atomic_store_n(&gOwnerPtr, owner, __ATOMIC_RELEASE);
+    }
     return owner;
 }
 #define gOwner (*ownerStorage())
@@ -585,6 +589,8 @@ void ipccIrq(void *)
 /* fuxi 2026-11-26: one id from the ADSP's handler when the ADSP attached the shared IPCC line first. */
 extern "C" void fuxi_modem_ipcc_id(uint32_t id)
 {
+    /* Never call IOMallocZero() inside GIC IRQ context when fuxi-modem=0 (modem inactive). */
+    if (!__atomic_load_n(&gOwnerPtr, __ATOMIC_ACQUIRE)) return;
     uint32_t bits = 0;
     if (id == qcom_ipcc_id(FUXI_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_SMP2P)) {bits = kEvSmp2p; gOwner.smp2p_irqs++;}
     else if (id == qcom_ipcc_id(FUXI_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_GLINK_QMP)) {bits = kEvGlink; gOwner.glink_irqs++;}
@@ -3346,7 +3352,7 @@ int inspectRails()
  * ADSP's: fuxi-modem=1 starts the bring-up, 0 does nothing. */
 extern "C" void native_fuxi_modem_probe(void)
 {
-    unsigned mode = 15;
+    unsigned mode = 0;
     (void)PE_parse_boot_argn("fuxi-modem", &mode, sizeof mode);
     if (mode == 0) return;
     /* The UFS driver is not up when the kernel calls this, so the wait comes before the check:

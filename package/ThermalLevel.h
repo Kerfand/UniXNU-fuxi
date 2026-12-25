@@ -246,7 +246,11 @@ enum {
 static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
 static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
 static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
-static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{8, 2}, {12, 2}, {15, 2}};
+/* fuxi: charge-thermal (native_charger_stats[10], lvl 0..15) is Xiaomi's 67W charger current taper index,
+ * NOT a CPU/GPU die overtemp sensor. Cap its influence to at most MODERATE (level 1) at lvl>=14 so normal
+ * skin warmth (42-45 C while battery is ~35 C) never falsely triggers TRAPPING (level 3) CPU/GPU clamping;
+ * real hardware overtemp protection remains enforced by CPU/GPU TSENS, battery pack, XO, and DDR sensors. */
+static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{14, 2}, {20, 2}, {25, 2}};
 
 struct thermal_level_ext_input {
     int32_t batt_mc;        /* battery pack temperature in millidegrees C, or THERMAL_NONE */

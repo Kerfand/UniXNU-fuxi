@@ -142,12 +142,18 @@ void ipccIrq(void *) {
     if (bits) wake(bits);
 }
 void rscIrq(void *) {
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
-    if (!status) return;
-    wr(gRsc, kRscTcs + gLayout.irq_clear, status);
-    __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
-    native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
-    wake(kEvRsc);
+    const uint32_t raw = rd(gRsc, kRscTcs + gLayout.irq_status);
+    const uint32_t status = raw & gRscIrqBits;
+    if (status) {
+        wr(gRsc, kRscTcs + gLayout.irq_clear, status);
+        __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
+        native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
+        wake(kEvRsc);
+    } else if (raw) {
+        // Clear any stray unmasked TCS status to prevent a level-triggered SPI 5 IRQ storm.
+        const uint32_t en = rd(gRsc, kRscTcs + 0);
+        if (raw & en) wr(gRsc, kRscTcs + gLayout.irq_clear, raw & en);
+    }
 }
 
 // Waits for an event up to ms milliseconds; returns the event bits (0: the deadline passed).
@@ -548,6 +554,12 @@ void pumpSends() {
 bool gIrq;
 bool attachIrqs() {
     if (!armcpu_spi_attach) return false;
+    // Drain stale IPCC doorbells before attaching level-triggered SPI 229.
+    for (unsigned n = 0; n < 32; ++n) {
+        const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        if (id == QCOM_IPCC_NONE) break;
+        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
+    }
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
         rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
@@ -556,6 +568,14 @@ bool attachIrqs() {
     }
     if (rc == (int)kIOReturnExclusiveAccess) rc = 0;  // FuxiModemProbe holds SPI 229 and forwards via fuxi_adsp_ipcc_id
     if (rc) {fail(StDoorbells, rc); return false;}
+    // Initialize gTcs/gRscIrqBits and clear/mask stale RSC TCS interrupts before attaching level-triggered SPI 5.
+    if (gTcs < 0) {
+        gTcs = 1;
+        gRscIrqBits = 1u << gTcs;
+    }
+    wr(gRsc, kRscTcs + 0, gRscIrqBits);
+    const uint32_t staleRsc = rd(gRsc, kRscTcs + gLayout.irq_status);
+    if (staleRsc) wr(gRsc, kRscTcs + gLayout.irq_clear, staleRsc);
     if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) native_adsp_stats[15] |= 0x80 << 16;
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
@@ -938,12 +958,12 @@ static void fuxiAdspLog(void *, wait_result_t) {
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi Step 2: full ADSP + GLINK by default; adsp=1 surveys, adsp=0 disables
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // r783: re-enable ADSP with openModem step probes
     if (!mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
     thread_t thread = nullptr;
-    if (!gClientLock || kernel_thread_start_priority(adspThread, nullptr, MAXPRI_KERNEL - 3, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
+    if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
     if (mode >= 2) {
         thread_t logThread = nullptr;

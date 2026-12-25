@@ -373,14 +373,8 @@ extern "C" uint32_t sheng_backlight_lpm_scale(uint32_t level) {{
     const uint32_t scaled = (level * 4u + 2u) / 5u;
     return scaled ? scaled : 1u;
 }}
-// Safe zero/null fallbacks for optional planar IOSurface/attribute shims not yet bound in V57AP fixture;
-// 4-layer RGB/UBWC/10-bit/FP16 direct scanout runs natively and planar YUV falls back cleanly to GPU.
-extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) {{return 0;}}
-extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) {{return 0;}}
-extern "C" uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) {{return 0;}}
-extern "C" uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) {{return 0;}}
-extern "C" uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) {{return 0;}}
-extern "C" uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) {{return 0;}}
+// Planar IOSurface getters (_native_legacy_surface_plane_*) are bound to real V57AP IOSurface
+// symbols via legacy-display-24A446-v57ap.json for DPU 9.0 VIG0 + CSC10 YUV direct scanout.
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) {{return nullptr;}}
 // Safe fallbacks for optional diag / weak_import symbols rejected by arm64e.kernel static link.
 extern "C" volatile unsigned native_legacy_present_lead_us = 0;
@@ -399,8 +393,6 @@ extern "C" volatile uint32_t fuxi_trace626[256][5] = {{}}, fuxi_seq626 = 0;
 extern "C" void fuxi_bench_dark(bool) {{}}
 extern "C" void fuxi_cpufreq_touch_wake(void) {{}}
 extern "C" void fuxi_gpu_touch_wake(void) {{}}
-extern "C" void fuxi_touch_display_power(bool) {{}}
-extern "C" void fuxi_sensors_display_power(int) {{}}
 extern "C" bool qcom_dwc3_usb_host_attached(void) {{return false;}}
 extern "C" void sheng_touch_charger_changed(int) {{}}
 extern "C" void sheng_wifi_awdl_panel_power(int) {{}}

@@ -203,8 +203,33 @@ op_send(void *context, unsigned conn, uint32_t node, uint32_t port, const uint8_
 }
 
 extern volatile uint32_t fuxi_rtw_enabled __attribute__((weak_import));
+extern void fuxi_hid_send_wake_pulse(void);
+static volatile uint32_t gRtwAsleep;
 static volatile uint32_t gRtwWasFlat;
 static volatile uint32_t gRtwPending;
+static volatile uint64_t gRtwSleepNs;
+static volatile uint64_t gRtwLastWakeNs;
+
+static uint64_t rtw_now_ns(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void fuxi_sensors_display_power(int on);
+void fuxi_sensors_display_power(int on)
+{
+    if (on) {
+        __atomic_store_n(&gRtwAsleep, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gRtwPending, 0u, __ATOMIC_RELEASE);
+    } else if (!__atomic_load_n(&gRtwAsleep, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gRtwSleepNs, rtw_now_ns(), __ATOMIC_RELEASE);
+        __atomic_store_n(&gRtwPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gRtwAsleep, 1u, __ATOMIC_RELEASE);
+    }
+    printf("[sensors] display_power=%d rtw=%u\n", on, (&fuxi_rtw_enabled ? __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE) : 0u));
+}
 
 int fuxi_sensors_sleep_should_wake(void);
 int fuxi_sensors_sleep_should_wake(void)
@@ -221,11 +246,22 @@ op_sample(void *context, const SnsSample *s)
     if (s->kind == PaganiSensorAccel && (&fuxi_rtw_enabled && __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE))) {
         const int32_t ay = s->value[1];
         const int32_t az = s->value[2] < 0 ? -s->value[2] : s->value[2];
-        if (az > 49152) {
+        if (az > 36000 || ay < 8000) {
             __atomic_store_n(&gRtwWasFlat, 1u, __ATOMIC_RELEASE);
-        } else if (__atomic_load_n(&gRtwWasFlat, __ATOMIC_ACQUIRE) && ay > 29491 && az < 45875) {
+        } else if (__atomic_load_n(&gRtwWasFlat, __ATOMIC_ACQUIRE) && ay > 22000 && az < 57000) {
             __atomic_store_n(&gRtwWasFlat, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gRtwPending, 1u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gRtwAsleep, __ATOMIC_ACQUIRE)) {
+                const uint64_t now = rtw_now_ns();
+                const uint64_t sleepNs = __atomic_load_n(&gRtwSleepNs, __ATOMIC_ACQUIRE);
+                const uint64_t lastWakeNs = __atomic_load_n(&gRtwLastWakeNs, __ATOMIC_ACQUIRE);
+                if (now >= sleepNs + 250000000ull && now >= lastWakeNs + 1000000000ull) {
+                    __atomic_store_n(&gRtwAsleep, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gRtwLastWakeNs, now, __ATOMIC_RELEASE);
+                    printf("[sensors] raise-to-wake ay=%d az=%d\n", ay, az);
+                    fuxi_hid_send_wake_pulse();
+                }
+            }
         }
     }
     fuxi_sensors_hid_dispatch_sample(s->kind, s->timestamp, s->value[0], s->value[1], s->value[2]);

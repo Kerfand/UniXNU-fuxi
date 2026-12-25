@@ -68,6 +68,7 @@
  * real directory, and some packages still write there. Looking in both costs nothing.
  */
 static const char *const tweak_dirs[] = {
+	"/private/var/ngpu/lib/TweakInject",
 	"/var/jb/usr/lib/TweakInject",
 	"/var/jb/Library/MobileSubstrate/DynamicLibraries",
 };

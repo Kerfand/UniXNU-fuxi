@@ -4,8 +4,9 @@
  * as a threaded interrupt, the deferred work (autosuspend and the system error recovery), the clocks and power domains through
  * Sm8550VideoCc, the RPMh votes, and the firmware through the peripheral authentication service (PAS 9) from the Data addon.
  *
- * RPMh: on the first power-on MMCX and MXC are voted to nominal and the MM1 bus clock enabled; the votes are never lowered (one
- * fixed operating point, MVS0 at 1332 MHz, the core at 444 MHz). Nothing else is voted. */
+ * RPMh: powerOnController() acquires shared MMCX/MXC/MM1 rails via fuxi_mm_rail_get(FUXI_MM_CLIENT_VIDEO)
+ * and powerOffController() releases them via fuxi_mm_rail_put(FUXI_MM_CLIENT_VIDEO) so rails drop to 0
+ * whenever both QcomIris and FuxiCamera are idle. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -14,16 +15,17 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "AppsSmmuLock.h"
+#include "FuxiMmRails.h"
 #include "QcomIrisDevice.h"
 extern "C" {
 #include "QcomMdt.h"
-#include "QcomRpmh.h"
 #include "QcomScm.h"
 #include "ShengScm.h"
 #include "Sm8550AppsSmmu.h"
 #include "Sm8550VideoCc.h"
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
+#include "QcomIrisSession.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
@@ -48,14 +50,12 @@ volatile uint32_t native_video_fw_errors;
 }
 
 namespace {
-constexpr uint64_t kVpu = QCOM_IRIS_BASE, kRsc = 0x17a20000, kCmdDb = 0x81c60000, kCarveout = 0x9bb00000;
-constexpr uint64_t kCarveoutSize = 0x700000, kCmdDbSize = 0x20000;
+constexpr uint64_t kVpu = QCOM_IRIS_BASE, kCarveout = 0x9bb00000;
+constexpr uint64_t kCarveoutSize = 0x700000;
 /* Fixed < 4 GiB PAS metadata slot immediately after FUXI_MODEM_LOW_META (0x81480000..0x81485000),
  * well below xbl_dt_log_merged (0x81a00000) and outside XNU DRAM (>= 0x8c0000000). */
 constexpr uint64_t kVpuLowMetaBase = 0x81485000ull, kVpuLowMetaSpan = 0x10000ull;
-constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kMvs0Hz = 1332000000u, kRscTcs = 0xd00;
-constexpr unsigned kOwnedTcs = 2;                 // shared with USB and the microphone rail, under the apps SMMU lock
-constexpr uint32_t kLevelNominal = 256;           // RPMH_REGULATOR_LEVEL_NOM
+constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kMvs0Hz = 1332000000u;
 constexpr uint16_t kSids[2] = {0x1940, 0x1947};
 constexpr unsigned kPollBudget = 1000;
 const char kFirmware[] = "/private/var/ngpu/firmware/qcom/sm8550/fuxi/vpu30_4v.mbn";
@@ -165,7 +165,7 @@ struct TablePages {
 int publishTable(void *, volatile uint64_t *page, size_t bytes) {cleanToPoc(page, bytes); return 0;}
 
 struct Video {
-    Window vpu, gcc, videocc, smmu, rsc;
+    Window vpu, gcc, videocc, smmu;
     IOLock *lock;
     struct qcom_iris_core core;
     struct qcom_iris_vpu_io vpuIo;
@@ -251,52 +251,26 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
 bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
 constexpr uint32_t kSvcBoot = 0x01, kBootSetRemoteState = 0x0a, kSvcMp = 0x0c, kMpVideoVar = 0x08;
 
-// ---- RPMh: MMCX and MXC at nominal, MM1 enabled; raised once, never lowered ----
+// ---- RPMh: refcounted shared MMCX/MXC/MM1 rails via FuxiMmRails ----
 bool vote()
 {
     if (v.voted) return true;
-    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
-    Window dbw = {};
-    bool ok = db && mapWindow(dbw, kCmdDb, kCmdDbSize) && (v.rsc.va || mapWindow(v.rsc, kRsc, 0x10000));
-    if (ok) {
-        for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4);}
-        const QcomRscLayout layout = qcom_rsc_layout(rd(v.rsc, 0));
-        QcomRpmhResource mmcx, mxc, mm1;
-        uint32_t mmcxLevel = 0, mxcLevel = 0;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) && !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLevel))
-            native_video_stats[14] |= 1;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) && !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLevel))
-            native_video_stats[14] |= 2;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
-        ok = native_video_stats[14] == 7;
-        AppsSmmuLock guard;
-        if (!guard.ready()) ok = false;
-        auto send = [&](uint32_t address, uint32_t value) -> bool {
-            QcomRpmhWrite writes[16];
-            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
-            if (!n) return false;
-            for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            const uint32_t bit = 1u << kOwnedTcs;
-            bool done = false;
-            for (unsigned ms = 0; ms < 50; ++ms) {
-                if (rd(v.rsc, kRscTcs + layout.irq_status) & bit) { done = true; break; }
-                IOSleep(1);
-            }
-            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
-            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            return done;
-        };
-        if (ok) {
-            ok = send(mxc.address, mxcLevel) &&
-                 send(mmcx.address, mmcxLevel) &&
-                 // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
-                 send(mm1.address, 1u << 30 | 1u << 29 | 1u);
-        }
+    const int rc = fuxi_mm_rail_get(FUXI_MM_CLIENT_VIDEO);
+    if (rc != 0) {
+        native_video_stats[14] = (int32_t)fuxi_mm_rail_active_mask();
+        return false;
     }
-    unmap(dbw);
-    if (db) IOFreeData(db, kCmdDbSize);
-    v.voted = ok;
-    return ok;
+    v.voted = true;
+    native_video_stats[14] = (int32_t)fuxi_mm_rail_active_mask();
+    return true;
+}
+
+void unvote()
+{
+    if (!v.voted) return;
+    fuxi_mm_rail_put(FUXI_MM_CLIENT_VIDEO);
+    v.voted = false;
+    native_video_stats[14] = 0;
 }
 
 // ---- the core's platform ops ----
@@ -307,6 +281,7 @@ int powerOnController(void *)
     printf("[fuxi-vstep] cc on\n");
     if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {
         native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
+        unvote();
         return -EIO;
     }
     return 0;
@@ -324,7 +299,11 @@ void powerOffHardware(void *)
     (void)sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, false);
     sm8550_video_cc_hardware_off(&v.ccIo, &v.cc);
 }
-void powerOffController(void *) {sm8550_video_cc_controller_off(&v.ccIo, &v.cc);}
+void powerOffController(void *)
+{
+    sm8550_video_cc_controller_off(&v.ccIo, &v.cc);
+    unvote();
+}
 
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
 // iris_load_fw_to_memory (qcom_mdt_load: metadata, memory setup, segments) and iris_fw_load (authentication, content protection)
@@ -395,6 +374,7 @@ int loadFirmwareImage()
         }
         if (!rc && s.memory_size > s.file_size) zeroDevice(to + s.file_size, (size_t)(s.memory_size - s.file_size));
     }
+    if (!rc) cleanToPoc(region.va, kCarveoutSize);
     barrier();
     if (bounce) IOFreeData(bounce, kChunk);
     unmap(region);
@@ -743,6 +723,69 @@ bool start()
            v.mmu.arena.config.output_bits, v.uc.iova, region);
     return true;
 }
+void selftestInputDone(void *, struct qcom_iris_session *, const struct qcom_iris_frame *) {}
+void selftestOutputDone(void *, struct qcom_iris_session *, const struct qcom_iris_frame *) {}
+void selftestSettingsChange(void *, struct qcom_iris_session *, const struct qcom_iris_stream_info *) {}
+void selftestFailed(void *, struct qcom_iris_session *, uint32_t) {}
+int selftestSend(void *, const void *msg, uint32_t sz) { return QcomIrisDeviceSend(msg, sz); }
+int selftestAlloc(void *, uint32_t sz, uint64_t *da, void **h) { return QcomIrisDeviceAllocateInternal(sz, da, h); }
+void selftestRelease(void *, void *h) { QcomIrisDeviceReleaseInternal(h); }
+bool selftestWait(void *, struct qcom_iris_session *s, unsigned ms) { return QcomIrisDeviceWait(s, ms); }
+void selftestSignal(void *, struct qcom_iris_session *s) { QcomIrisDeviceSignal(s); }
+
+void videoSelftestThread(void *arg, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "fuxi-video-selftest");
+    const unsigned level = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
+    for (unsigned i = 0; i < 160u && native_gpu_addon_stage < 1; ++i) IOSleep(250);
+    if (native_gpu_addon_stage < 1) {
+        printf("[fuxi-video-selftest] skipped: addon stage=%d\n", native_gpu_addon_stage);
+        return;
+    }
+    IOSleep(2000);
+    IOLockLock(v.lock);
+    const int getRc = qcom_iris_core_get(&v.core);
+    int rc = getRc;
+    uint32_t codecMask = 0u;
+    if (getRc == 0) {
+        if (v.core.state != QcomIrisCoreInit) rc = qcom_iris_core_init(&v.core);
+        if (rc == 0 && level >= 2u) {
+            struct qcom_iris_session *s = IOMallocType(struct qcom_iris_session);
+            if (s) {
+                const bool enc[6] = {false, false, false, false, true, true};
+                const enum qcom_iris_codec codec[6] = {
+                    QcomIrisCodecH264, QcomIrisCodecHevc, QcomIrisCodecVp9, QcomIrisCodecAv1,
+                    QcomIrisCodecH264, QcomIrisCodecHevc,
+                };
+                const struct qcom_iris_session_ops ops = {
+                    nullptr, selftestSend, selftestAlloc, selftestRelease, selftestWait, selftestSignal,
+                    selftestInputDone, selftestOutputDone, selftestSettingsChange, selftestFailed,
+                };
+                for (unsigned i = 0; i < 6u; ++i) {
+                    bzero(s, sizeof(*s));
+                    qcom_iris_session_init(s, &ops, &v.core.header_id, &v.core.packet_id,
+                                           qcom_iris_core_session_id(&v.core), enc[i],
+                                           codec[i], v.core.num_vpp_pipe);
+                    if (qcom_iris_core_add_session(&v.core, s) == 0) {
+                        const int orc = qcom_iris_session_open(s);
+                        if (orc == 0) {
+                            codecMask |= (1u << i);
+                            (void)qcom_iris_session_close(s);
+                        }
+                        qcom_iris_core_remove_session(&v.core, s);
+                    }
+                }
+                IOFreeType(s, struct qcom_iris_session);
+            }
+        }
+        qcom_iris_core_put(&v.core);
+    }
+    note();
+    IOLockUnlock(v.lock);
+    printf("[fuxi-video-selftest] init=%d codecs=%#x/0x3f irq=%d fw=%d susp=%d err=%u ver=\"%s\"\n",
+           rc, codecMask, (int)native_video_stats[3], (int)native_video_stats[10],
+           (int)native_video_stats[8], (unsigned)native_video_fw_errors, native_video_text);
+}
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
@@ -753,6 +796,14 @@ extern "C" void sheng_video_probe(void)
     if (!enabled) return;
     if (start()) {
         if (qcom_iris_video_publish) qcom_iris_video_publish();
+        unsigned selftest = 0;
+        PE_parse_boot_argn("video-selftest", &selftest, sizeof selftest);
+        if (selftest >= 1u) {
+            thread_t stThread = nullptr;
+            if (kernel_thread_start(videoSelftestThread, reinterpret_cast<void *>(uintptr_t(selftest)), &stThread) == KERN_SUCCESS) {
+                thread_deallocate(stThread);
+            }
+        }
     } else {
         printf("[fuxi-video] failed stage=%d err=%d dom=%#x mmu=%#x\n",
                (int)native_video_stats[0], (int)native_video_stats[1],

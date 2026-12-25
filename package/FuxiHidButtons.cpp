@@ -16,7 +16,11 @@ static_assert(sizeof(IOHIDEventService) == 0xc8, "V57AP 24A446 IOHIDEventService
 extern "C" {
 void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *context);
 volatile uint32_t fuxi_buttons_hid_events;
+volatile uint32_t fuxi_buttons_wake_pulses;
 }
+
+class FuxiHidButtons;
+static FuxiHidButtons *volatile gHidButtonsInstance = nullptr;
 
 namespace {
 constexpr uint32_t kUsagePageConsumer = 0x0cu;
@@ -74,7 +78,28 @@ class FuxiHidButtons : public IOHIDEventService {
         return kIOReturnSuccess;
     }
 
+    static IOReturn wakePulseEdge(OSObject *owner, void *arg0, void *, void *, void *) {
+        FuxiHidButtons *self = OSDynamicCast(FuxiHidButtons, owner);
+        if (!self) return kIOReturnError;
+        const UInt32 down = static_cast<UInt32>(reinterpret_cast<uintptr_t>(arg0)) ? 1u : 0u;
+        if (self->lastMask & kMaskPower) return kIOReturnBusy;
+        const AbsoluteTime ts = mach_absolute_time();
+        self->dispatchKeyboardEvent(ts, kUsagePageConsumer, kUsagePower, down, 0);
+        fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
+        return kIOReturnSuccess;
+    }
+
 public:
+    bool emitWakePulse() {
+        if (!buttonLoop) return false;
+        if (buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(1)) != kIOReturnSuccess) {
+            return false;
+        }
+        IOSleep(25);
+        buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(0));
+        fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
+        return true;
+    }
     IOWorkLoop *getWorkLoop() const override { return buttonLoop; }
 
     bool handleStart(IOService *provider) override {
@@ -90,12 +115,14 @@ public:
     }
 
     void handleStop(IOService *provider) override {
+        __atomic_store_n(&gHidButtonsInstance, nullptr, __ATOMIC_RELEASE);
         fuxi_buttons_set_sink(nullptr, nullptr);
         IOHIDEventService::handleStop(provider);
     }
 
     bool start(IOService *provider) override {
         if (!IOHIDEventService::start(provider)) return false;
+        __atomic_store_n(&gHidButtonsInstance, this, __ATOMIC_RELEASE);
         fuxi_buttons_set_sink(&FuxiHidButtons::buttonNotify, this);
         return true;
     }
@@ -119,4 +146,11 @@ OSDefineMetaClassAndStructors(FuxiHidButtons, IOHIDEventService)
 
 extern "C" IOService *fuxi_hid_buttons_allocate(void) {
     return new FuxiHidButtons;
+}
+
+extern "C" void fuxi_hid_send_wake_pulse(void) {
+    FuxiHidButtons *inst = __atomic_load_n(&gHidButtonsInstance, __ATOMIC_ACQUIRE);
+    if (inst) {
+        (void)inst->emitWakePulse();
+    }
 }

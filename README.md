@@ -49,6 +49,12 @@
 
 ## 更新日志
 
+### 2026-12-25
+- **4 层 DPU 9.0 合成与状态栏/DPI 修复**：接入上游 `QcomDsiDcsDisplay`（RD_PTR 硬件 TE VBlank 帧计数，`late=0`）与 `GopFramebuffer` 4 层合成及 V57AP 平面 IOSurface 绑定，修复 [LegacyDisplayProbe.cpp](package/LegacyDisplayProbe.cpp) 虚拟画布校验并恢复 `1125×2436` 画布（`dot-pitch=431 ppi`，DPU 9.0 QSEED4 硬件缩放到 `1080×2400`，固定 120 Hz 关闭 ProMotion），状态栏时间与全局 DPI 恢复正常。
+- **双击亮屏、抬手亮屏与自动亮度设置开关**：修复 [FuxiTouchProbe.cpp](package/FuxiTouchProbe.cpp) 与 [fuxi_sensors.c](package/fuxi_sensors.c) 息屏亮屏状态机并移除阴影空桩，在 [BootDiagExport.c](package/BootDiagExport.c) 导出 `kern.fuxi_ttw` / `kern.fuxi_rtw`（`CTLFLAG_ANYBODY`），更新 [FuxiDisplayWake.m](package/jb/FuxiDisplayWake.m) 与 [inject_tweaks.c](package/jb/inject_tweaks.c)（支持内置 `/private/var/ngpu/lib/TweakInject` 注入），在「设置 -> 显示与亮度 -> 抬起唤醒」「设置 -> 辅助功能 -> 触控 -> 轻点唤醒」「设置 -> 辅助功能 -> 显示与文字大小 -> 自动亮度调节」均可见且实时生效。
+- **温控误触降频与着色器磁盘缓存修复**：修正 [ThermalLevel.h](package/ThermalLevel.h) 中 `charge-thermal` 限流档位阈值，避免快充限流档位将 CPU/GPU 误锁入 `TRAPPING` 最低频导致开机后卡顿；在 `Kerfand/NativeMetal` (`fuxi-ios27`) 恢复 PR #128 iOS `com.apple.metalfe` / 按 euid 隔离 `/var/tmp` 并启用 `0755` 跨进程系统 AIR 缓存，开机着色器重编译降为 0。
+- **稳定性、快充与基带接入进展**：修复 [AdspProbe.cpp](package/AdspProbe.cpp) / [AdspFirmware.c](package/AdspFirmware.c) 16 KiB 页边界读取与 IRQ 竞态、[BootDiagExport.c](package/BootDiagExport.c) `kern.monotonic*` sysctl；保留 67W MiPPS 快充驱动；接入上游 `QcomSdx70Baseband` + [ModemProbe.cpp](package/ModemProbe.cpp) 并优化静态 `__DATA` 占用（保持零 `__NATIVE_DATA` 段），无 SIM 卡时也可正常进入桌面。
+
 ### 2026-12-23
 - **锁屏密码支持**：参考 `melvincarroz/ios-hyper` 新增 `package/jb/FuxiPasscode.m`（注入 `SpringBoard` 与 `Preferences`），实现软件 PBKDF2-HMAC-SHA512 锁屏密码存储与验证，支持在「设置」中开启、更改、关闭密码及开机 `nopin=1` 应急解锁。
 - **2D 人脸解锁支持**：新增 `package/jb/FuxiFaceID.m` 与 `package/jb/FuxiFaceUnlockd.m`，将前置取帧适配至小米 13 `AppleCamera`（前摄 OV32C RAW10），通过 `NSBundle` 重定向加载 Vision CPU 人脸权重，自动写入 `MobileGestalt` `PearlIDCapability`，新增独立线程 BGGR RAW10 彩色实时圆形录入预览与居中锁屏面容锁图标（`SBUIProudLockIconView`）。

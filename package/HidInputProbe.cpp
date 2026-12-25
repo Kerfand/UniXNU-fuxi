@@ -32,7 +32,7 @@ extern "C" void fuxi_flash_probe(void);
 extern "C" void qcom_dsi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);
 extern "C" void fuxi_camera_probe(void);
-extern "C" void native_fuxi_modem_probe(void);
+extern "C" void fuxi_modem_probe(void);
 extern "C" void sheng_bluetooth_probe(void) __attribute__((weak_import));   // BluetoothProbe.cpp, boot-arg bluetooth=1 (round 72)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
 extern "C" void fuxi_sensor_probe(void);  // FuxiSensorProbe.cpp
@@ -223,16 +223,7 @@ void native_hid_input_probe(void) {
     // fuxi_sensor_probe(); // round 214: off again (hangs on the first reverse-RPC reply, see round 212/213)
     sheng_battery_probe();
     sheng_audio_probe();
-    {
-        unsigned modemMode = 15;
-        (void)PE_parse_boot_argn("fuxi-modem", &modemMode, sizeof modemMode);
-        if (modemMode != 0) {
-            thread_t modemThread = THREAD_NULL;
-            if (kernel_thread_start([](void *, wait_result_t) { native_fuxi_modem_probe(); }, nullptr, &modemThread) == KERN_SUCCESS && modemThread) {
-                thread_deallocate(modemThread);
-            }
-        }
-    }
+    fuxi_modem_probe();
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
