@@ -1777,6 +1777,30 @@ static int cmdExit(int argc, char **argv) {
     return gExitCode;
 }
 
+/* TMP_CAMDBG: temporary live camera debug builtin (removed after bring-up) */
+static int cmdCamdbg(int argc, char **argv) {
+    char in[160];
+    size_t pos = 0;
+    in[0] = '\0';
+    for (int i = 1; i < argc; ++i) {
+        size_t l = strlen(argv[i]);
+        if (pos + l + 2 >= sizeof(in)) break;
+        if (pos > 0) in[pos++] = ' ';
+        memcpy(in + pos, argv[i], l);
+        pos += l;
+        in[pos] = '\0';
+    }
+    char out[2048];
+    memset(out, 0, sizeof(out));
+    size_t outLen = sizeof(out) - 1;
+    if (sysctlbyname("hw.fuxi_cam_dbg", out, &outLen, pos ? in : NULL, pos ? (pos + 1) : 0) != 0) {
+        fprintf(stderr, "camdbg: sysctl hw.fuxi_cam_dbg failed: %s\n", strerror(errno));
+        return 1;
+    }
+    fputs(out, stdout);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Command dispatch, tokenizer, redirection, pipes, and chaining
 // ---------------------------------------------------------------------------
@@ -1792,6 +1816,7 @@ static const builtin_entry kBuiltins[] = {
     {"openapp",   cmdOpenApp},
     {"screenshot", cmdScreenshot},
     {"reboot-fastboot", cmdRebootFastboot},
+    {"camdbg",    cmdCamdbg},
     {"sleep",     cmdSleep},
     {"ioreg",     cmdIoreg},
     {"kill",      cmdKill},
