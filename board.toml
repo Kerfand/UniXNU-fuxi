@@ -170,6 +170,11 @@ text_fixups = [
   # hardcoded mov w0, #1; ret -> mov w0, #0; ret so WeatherUI uses native sRGB (Adreno 740 has no HW XR10).
   "dyld_shared_cache_arm64e.28,39663e8,20008052,00008052",
   "dyld_shared_cache_arm64e.28,39663f0,20008052,00008052",
+  # V57AP (24A446) CommCenter: physical-SIM-only fuxi has no eSIM/eUICC, so 22CellularPlanController
+  # getDeviceInfo never invokes its completion handler, hanging SpringBoard (copyMobileEquipmentInfo:)
+  # and Settings -> Cellular (getDeviceInfo:). Branch directly to the clean Registry-unlock epilogue.
+  "CommCenter,1792224,a00100b4,0d000014",
+  "CommCenter,911e44,400300b4,1a000014",
 ]
 # Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, timebase-user, cs-lazy,
 # armcpu-edge, armcpu-psci-idle, wifi-aspm, native-ufs-ah8, vsync-fixed, boot-payload-release,
