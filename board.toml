@@ -134,6 +134,11 @@ text_fixups = [
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
   # validation instead of raising CASecureIndicatorLayerInvalidName.
   "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # V57AP (24A446) CommCenter: physical-SIM-only fuxi has no eSIM/eUICC, so 22CellularPlanController
+  # getDeviceInfo never invokes its completion handler, hanging SpringBoard (copyMobileEquipmentInfo:)
+  # and Settings -> Cellular (getDeviceInfo:). Branch directly to the clean Registry-unlock epilogue.
+  "CommCenter,1792224,a00100b4,0d000014",
+  "CommCenter,911e44,400300b4,1a000014",
 ]
 kernel_args = [
   "debug=0x14e",

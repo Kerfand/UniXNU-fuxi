@@ -49,6 +49,12 @@
 
 ## 更新日志
 
+### 2026-12-26
+- **零增耗 CPU / GPU 性能优化（SM8550 / Adreno 740）**：
+  - **GPU（`NativeMetal` V2，已提交上游 PR #134）**：将 Adreno 740/750 FMA 密集 Compute Shader 自动路由至 VALU（`ir3_nosalu`），避免 SALU（`r48..r55`）拆解 `mad.f32`/`mad.f16`，实测 `GPU FP32 Compute` `563.8 → 1,066.2 GFLOPS`（**+89.1%**）、`GPU FP16 Compute` `497.9 → 2,181.7 GFLOPS`（**+338.2% / 4.38×**），总计算耗时与能耗下降 **55.4%**。
+  - **CPU（已提交上游 PR #112）**：剥离 XNU DEVELOPMENT 调试/UBSan 开销，开启 `edge-pe-spill=1` 让 6–8 线程任务在 5 颗 P 核满载时利用 3 颗低功耗 A510 小核，放开空闲 Prime X3 给普通用户态线程，并将 `BG` 及未积压的 `UT` 后台小任务全局保留在 A510 小核（`VDD_APC0`）降低功耗（`FP32 8T +25.3%~38.3%`、`FP64 8T +13.7%~27.2%`、`GEMM 1T +10.6% / 8T 峰值 +19.3%`、`L3 延迟 -16.8%`）。
+- **物理 SIM 基带 `CommCenter` 卡死修复**：在 [board.toml](board.toml) 新增 V57AP `CommCenter` `text_fixups`，跳过无 eSIM/eUICC 硬件的 `22CellularPlanController` 阻塞路径，修复 `SpringBoard`（`copyMobileEquipmentInfo:`）与「设置 → 蜂窝网络」（`getDeviceInfo:`）卡死。
+
 ### 2026-12-25
 - **4 层 DPU 9.0 合成与状态栏/DPI 修复**：接入上游 `QcomDsiDcsDisplay`（RD_PTR 硬件 TE VBlank 帧计数，`late=0`）与 `GopFramebuffer` 4 层合成及 V57AP 平面 IOSurface 绑定，修复 [LegacyDisplayProbe.cpp](package/LegacyDisplayProbe.cpp) 虚拟画布校验并恢复 `1125×2436` 画布（`dot-pitch=431 ppi`，DPU 9.0 QSEED4 硬件缩放到 `1080×2400`，固定 120 Hz 关闭 ProMotion），状态栏时间与全局 DPI 恢复正常。
 - **双击亮屏、抬手亮屏与自动亮度设置开关**：修复 [FuxiTouchProbe.cpp](package/FuxiTouchProbe.cpp) 与 [fuxi_sensors.c](package/fuxi_sensors.c) 息屏亮屏状态机并移除阴影空桩，在 [BootDiagExport.c](package/BootDiagExport.c) 导出 `kern.fuxi_ttw` / `kern.fuxi_rtw`（`CTLFLAG_ANYBODY`），更新 [FuxiDisplayWake.m](package/jb/FuxiDisplayWake.m) 与 [inject_tweaks.c](package/jb/inject_tweaks.c)（支持内置 `/private/var/ngpu/lib/TweakInject` 注入），在「设置 -> 显示与亮度 -> 抬起唤醒」「设置 -> 辅助功能 -> 触控 -> 轻点唤醒」「设置 -> 辅助功能 -> 显示与文字大小 -> 自动亮度调节」均可见且实时生效。

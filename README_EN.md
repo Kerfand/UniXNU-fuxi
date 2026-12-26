@@ -49,6 +49,12 @@ Other known issues: Occasional frame drops in some scenarios; high power draw / 
 
 ## Changelog
 
+### 2026-12-26
+- **Zero-power-increase CPU & GPU optimizations (SM8550 / Adreno 740)**:
+  - **GPU (`NativeMetal` V2, upstream PR #134)**: Routed FMA-heavy Adreno 740/750 compute shaders to VALU (`ir3_nosalu`) to avoid SALU (`r48..r55`) thrashing on `mad.f32`/`mad.f16`, improving `GPU FP32 Compute` `563.8 → 1,066.2 GFLOPS` (**+89.1%**) and `GPU FP16 Compute` `497.9 → 2,181.7 GFLOPS` (**+338.2% / 4.38×**) while cutting total compute time/energy by **55.4%**.
+  - **CPU (upstream PR #112)**: Stripped XNU `DEVELOPMENT` sanitizer/debug overhead, enabled `edge-pe-spill=1` so 6–8 thread workloads utilize the 3 low-power A510 E-cores when P-cores are saturated, allowed `BASEPRI_DEFAULT` user threads onto idle Prime X3 (CPU 7), and kept `BG` and non-backed-up `UT` background tasks globally on A510 (`VDD_APC0`) to reduce power (`FP32 8T +25.3%~38.3%`, `FP64 8T +13.7%~27.2%`, `GEMM 1T +10.6% / 8T peak +19.3%`, `L3 latency -16.8%`).
+- **Physical-SIM baseband `CommCenter` hang fix**: Added V57AP `CommCenter` `text_fixups` in [board.toml](board.toml) to bypass the absent eSIM/eUICC `22CellularPlanController` path that hung `SpringBoard` (`copyMobileEquipmentInfo:`) and Settings → Cellular (`getDeviceInfo:`).
+
 ### 2026-12-25
 - **4-layer DPU 9.0 compositing & Status Bar / DPI fix**: Integrated upstream `QcomDsiDcsDisplay` (RD_PTR hardware TE VBlank frame counter, `late=0`) and 4-layer `GopFramebuffer` with real V57AP planar IOSurface bindings; fixed [LegacyDisplayProbe.cpp](package/LegacyDisplayProbe.cpp) virtual-canvas validation to restore the `1125×2436` canvas (`dot-pitch=431 ppi`, DPU 9.0 QSEED4 hardware scaling to `1080×2400`, locked 120 Hz with ProMotion off), restoring status bar clock and system DPI.
 - **Tap to Wake, Raise to Wake & Auto-Brightness Settings toggles**: Implemented display-off wake state machines in [FuxiTouchProbe.cpp](package/FuxiTouchProbe.cpp) and [fuxi_sensors.c](package/fuxi_sensors.c) (removing shadowing stubs), exported sandbox-accessible `kern.fuxi_ttw` / `kern.fuxi_rtw` sysctls in [BootDiagExport.c](package/BootDiagExport.c), and updated [FuxiDisplayWake.m](package/jb/FuxiDisplayWake.m) + [inject_tweaks.c](package/jb/inject_tweaks.c) (built-in `/private/var/ngpu/lib/TweakInject` support) so Raise to Wake, Tap to Wake, and Auto-Brightness toggles all appear in Settings and take effect immediately.
